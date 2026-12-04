@@ -1,0 +1,12 @@
+# Build & packaging artifacts
+.build/
+.swiftpm/
+dist/
+*.xcodeproj/
+*.xcworkspace/
+
+# macOS system files
+.DS_Store
+._*
+*.swp
+*~

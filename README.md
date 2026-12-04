@@ -1,0 +1,134 @@
+# StageBar
+
+> 极简 macOS **混合 AI 工作台 & 原生应用四向停靠切换栏**  
+> 纯原生 Swift / AppKit / SwiftUI 打造，零第三方依赖，支持 **ACP（Agent Client Protocol）** 原生内置对话容器与进程树级资源监控。
+
+![macOS 14+](https://img.shields.io/badge/macOS-14.0%2B-007AFF?style=flat-square&logo=apple)
+![Swift](https://img.shields.io/badge/Swift-5.10%2F6-F05138?style=flat-square&logo=swift)
+![Protocol](https://img.shields.io/badge/ACP-v1%20JSON--RPC%202.0-10A37F?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
+
+![StageBar Preview](assets/preview.jpg)
+
+---
+
+## 为什么做 StageBar？
+
+在 macOS 上同时使用多个 AI 工具（Claude Code、OpenCode、Gemini CLI、Cursor 等）与常用原生软件（VS Code、Chrome、Figma、微信等）时，常见三个痛点：
+
+1. **窗口满天飞、切应用触发桌面左右滑屏动画**，打断思路；
+2. **Electron / AI 工具后台挂着一堆 Helper 子进程**，吃满内存却很难一眼察觉并一键重启；
+3. **多个本地 AI CLI Agent 分散在不同终端标签里**，缺少统一的对话、审批与运行状态视图。
+
+**StageBar** 采用更贴合 macOS 底层特性的混合架构：
+- **对支持 ACP 协议的本地 AI Agent**：内置原生 ACP 客户端容器，像标签页一样在同一个窗口内统一对话、查看工具调用、审批命令执行；
+- **对所有原生桌面 App**：通过超窄四向边缘停靠栏（左/右 `58px`、顶/底 `48px`）+ 自动避让剩余工作区 + 进程树实时监控，做到零滑屏瞬切、不遮挡、不割裂。
+
+---
+
+## 核心特性
+
+### 1. 原生 ACP（Agent Client Protocol）工作台
+- **自动扫描与真实握手验证**：启动时自动探测本机 `PATH`（兼容 Homebrew、nvm、bun、cargo、local 等常见路径）中的 ACP Agent CLI，并发送标准 JSON-RPC 2.0 `initialize` 握手包确认协议版本（`ACP v1`）与版本号。
+- **内置统一对话与审批面板**：完整支持 ACP v1 核心生命周期：
+  - `initialize` → `session/new` → `session/prompt`
+  - 流式 `session/update`（回复流、折叠思考过程、工具调用状态）
+  - 交互式权限审批 `session/request_permission`（`Allow Once` / `Allow Always` / `Deny`）
+  - `session/cancel` 中断当前回合、以及客户端 `fs/read_text_file` / `fs/write_text_file` 回调
+- **多 Agent 并行状态指示**：在边缘栏顶部独立 `ACP` 分组中用状态点实时展示各 Agent 状态（运行中 / 待审批 / 就绪 / 未连接），并同步监控每个 Agent 子进程树的内存与 CPU。
+- **原生 AI 应用识别**：自动为常用原生软件识别并标注 `ACP 宿主`（如 Zed / JetBrains）与 `AI 应用` 标签。
+
+目前内置自动探测的 ACP CLI：
+
+| Agent | 探测命令 | 启动参数 |
+| :--- | :--- | :--- |
+| **Claude Code** | `claude-code-acp` | *(无)* |
+| **OpenCode** | `opencode` | `acp` |
+| **Gemini CLI** | `gemini` | `--acp` |
+| **Codex CLI** | `codex-acp` | *(无)* |
+| **Goose** | `goose` | `acp` |
+| **Kimi CLI** | `kimi` | `acp` |
+
+### 2. 四向边缘停靠 + 自动避让剩余工作区
+- **单图标动态方向菜单**：一个按钮自动展示当前停靠方向，点击弹出菜单在 **左侧 / 右侧 / 顶部 / 底部 / 菜单栏弹出** 五种形态间一键切换。
+- **精简纯图标 / 展开详情双模式**：
+  - 左侧 / 右侧：`58px` 纯图标精简栏 ↔ `232px` 详情侧边栏；
+  - 顶部 / 底部：`48px` 纯图标横向条 ↔ `58px` 详情横向条。
+- **自动占满剩余工作区（非原生全屏）**：切换应用时自动退出系统原生全屏，并按 `Size → Position → Size` 顺序将窗口贴合至 StageBar 以外的剩余屏幕区域，不遮挡、不重叠。
+- **跨桌面检测 & 一键收拢**：自动识别落在其它桌面（Space）或系统独立全屏空间里的受管应用，标记 `在其它桌面` / `原生全屏` 并提供一键礼貌重启收拢到当前桌面（或直接退出原生全屏）。
+
+### 3. 进程树级资源监控与快捷治理
+- **精准物理内存聚合**：使用 macOS 原生 `libproc`（`proc_pidinfo` + `proc_pid_rusage` `ri_phys_footprint`）遍历进程树并结合 `.app` Bundle 路径前缀聚合所有 Helper 子进程，与系统「活动监视器」内存读数对齐。
+- **Apple Silicon 精准 CPU 计算**：通过 `mach_timebase_info` 正确换算 Mach ticks，实时展示 CPU 占用率。
+- **今日活跃使用时长**：自动统计每个受管软件当日的前台活跃时长（跨天自动重置）。
+- **菜单栏摘要与一键治理**：顶部系统菜单栏实时显示总内存与 CPU（如 `4.2G · 12%`），卡片支持按「默认 / 内存 / CPU / 时长」排序，悬浮或右键一键重启 / 退出 / 强制退出卡死进程。
+
+---
+
+## 快捷键一览
+
+| 快捷键 | 作用 |
+| :--- | :--- |
+| `⌥1` ~ `⌥9` | 全局任意界面秒切前 9 个受管原生应用 |
+| `⌥\`` | 全局隐藏 / 呼出 StageBar 停靠栏或弹窗 |
+| `↑` / `↓` + `Enter` | 弹出面板模式下上下选择并切换应用 |
+| `1` ~ `9` | 弹出面板模式下快速切换列表对应项 |
+| `Esc` | 弹出面板模式下关闭面板 |
+
+---
+
+## 构建与运行
+
+### 环境要求
+- macOS 14.0+（Apple Silicon `arm64`）
+- Xcode Command Line Tools（内置 `swiftc` 与 `codesign`）
+
+### 编译打包与启动
+
+```bash
+git clone https://github.com/randomGear/StageBar.git
+cd StageBar
+./build_app.sh
+open dist/StageBar.app
+```
+
+> 编译产物位于 `dist/StageBar.app`，也可直接拖入 `/Applications` 使用。
+
+---
+
+## 权限说明
+
+- **切换应用 / 进程监控 / ACP 工作台**：**无需任何额外系统权限**，打开即用。
+- **自动避让剩余工作区 & 自动退出系统全屏**：需要授予一次 **系统设置 → 隐私与安全性 → 辅助功能** 权限。
+  - 若你自己修改代码并重新执行 `./build_app.sh`（使用本地 ad-hoc 签名，二进制哈希会变化），需在辅助功能列表中先 `-` 删除旧条目再重新勾选一次；定版后日常使用与重启电脑均无需重复授权。
+
+---
+
+## 项目结构
+
+```text
+StageBar/
+├── Package.swift                        # SwiftPM 清单
+├── build_app.sh                         # release 编译、.app 打包与 ad-hoc 签名脚本
+├── assets/
+│   └── preview.jpg                      # 概念预览图
+└── Sources/StageBar/
+    ├── StageBarApp.swift                # 应用入口、四向停靠面板、ACP 工作台窗口与悬浮气泡
+    ├── StageStore.swift                 # 全局状态管理、定时监控调度与 ACP 会话编排
+    ├── Models.swift                     # 数据模型、停靠模式与 UserDefaults 持久化
+    ├── WindowController.swift           # LaunchServices 强力唤起、AX 窗口贴合与 Space 探测
+    ├── ProcessMonitor.swift             # libproc 进程树聚合（RAM / CPU）
+    ├── HotKeyManager.swift              # Carbon 全局快捷键 (⌥1~⌥9 / ⌥`)
+    ├── ACPDiscovery.swift               # 本机 ACP Agent CLI 扫描、实时握手探测与 AI App 分类
+    ├── ACPClient.swift                  # 原生 Swift ACP v1 JSON-RPC 2.0 引擎
+    └── Views/
+        ├── SidebarView.swift            # 四向停靠条、弹出监控面板与零延迟悬浮提示
+        ├── ACPWorkspaceView.swift       # 内置原生 ACP 多标签对话与权限审批容器
+        └── AddAppSheet.swift            # 运行中 / 已安装应用选择器
+```
+
+---
+
+## License
+
+[MIT](LICENSE)

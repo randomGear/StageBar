@@ -1,0 +1,1830 @@
+import AppKit
+import SwiftUI
+
+struct VisualEffectBackground: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .hudWindow
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        view.wantsLayer = true
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+        nsView.state = .active
+    }
+}
+
+struct FloatingTooltipBubbleView: View {
+    let info: HoverTooltipInfo
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(info.title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white)
+            if !info.detail.isEmpty {
+                Text(info.detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.84))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 300, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.black.opacity(0.86))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(0.42), radius: 10, x: 0, y: 4)
+        .padding(4)
+    }
+}
+
+struct MonitorPanelView: View {
+    @ObservedObject var store: StageStore
+    let onOpenAddApp: () -> Void
+    let onHidePanel: () -> Void
+    let onQuitStageBar: () -> Void
+
+    var body: some View {
+        ZStack {
+            VisualEffectBackground(material: .hudWindow, blendingMode: .behindWindow)
+
+            Group {
+                if store.dockPosition.isHorizontal {
+                    horizontalStripLayout
+                } else if store.dockPosition.isVerticalEdge {
+                    verticalEdgeLayout
+                } else {
+                    popoverLayout
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+        )
+    }
+
+    // MARK: - 1. Horizontal Strip Layout (Top / Bottom)
+
+    private var horizontalStripLayout: some View {
+        let compact = store.isCompactEdge
+        return HStack(spacing: compact ? 8 : 10) {
+            // Left identity + live summary
+            HStack(spacing: 6) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: compact ? 13 : 14, weight: .semibold))
+                    .foregroundStyle(.blue)
+
+                if compact {
+                    Text(store.compactTotalMemory)
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("StageBar")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("\(store.compactTotalMemory) · \(store.formattedTotalCPU)")
+                            .font(.system(size: 10, design: .rounded))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.leading, 10)
+
+            if store.sameSpaceMode && !store.hasAccessibilityPermission {
+                Button("授权避让") {
+                    store.requestAccessibility()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.orange.opacity(0.16))
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .onHover { hovering in
+                    store.showTooltip(hovering ? HoverTooltipInfo(
+                        title: "开启「辅助功能」防止窗口重叠",
+                        detail: "授权后应用窗口会自动缩放到剩余区域，不再被 StageBar 遮挡。仅重编译更新版本时需要重新勾选一次，平时无需重复授权。"
+                    ) : nil)
+                }
+            }
+
+            if !store.offSpaceApps.isEmpty {
+                Button("收拢 \(store.offSpaceApps.count)") {
+                    store.gatherAllOffSpaceApps()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.blue.opacity(0.85))
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .onHover { hovering in
+                    store.showTooltip(hovering ? HoverTooltipInfo(
+                        title: "一键收拢其它桌面应用",
+                        detail: "检测到 \(store.offSpaceApps.count) 个受管应用不在当前桌面，点击礼貌重启并收拢到此桌面。"
+                    ) : nil)
+                }
+            }
+
+            Divider()
+                .frame(height: compact ? 22 : 28)
+                .opacity(0.25)
+
+            // Center horizontal app list (ACP agents + native apps)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: compact ? 5 : 6) {
+                    if !store.acpSessions.isEmpty {
+                        ForEach(store.acpSessions) { session in
+                            ACPHorizontalChip(
+                                session: session,
+                                isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                                isCompact: compact,
+                                onSelect: { store.selectACPSession(session.id) },
+                                onTooltip: { store.showTooltip($0) }
+                            )
+                        }
+
+                        Divider()
+                            .frame(height: compact ? 20 : 24)
+                            .opacity(0.28)
+                            .padding(.horizontal, 2)
+                    }
+
+                    ForEach(store.displayedApps) { app in
+                        HorizontalAppChip(
+                            app: app,
+                            metrics: store.metrics(for: app),
+                            slotNumber: store.slotIndex(for: app),
+                            isCompact: compact,
+                            canMoveUp: store.managedApps.first != app,
+                            canMoveDown: store.managedApps.last != app,
+                            onSelect: { store.selectApp(app) },
+                            onGather: { store.gatherAppToCurrentSpace(app) },
+                            onRestart: { store.restartApp(app) },
+                            onQuit: { store.quitApp(app, force: false) },
+                            onForceQuit: { store.quitApp(app, force: true) },
+                            onMoveUp: { store.moveUp(app) },
+                            onMoveDown: { store.moveDown(app) },
+                            onRemove: { store.removeApp(app) },
+                            onTooltip: { store.showTooltip($0) }
+                        )
+                    }
+                }
+                .padding(.vertical, compact ? 4 : 6)
+            }
+
+            Divider()
+                .frame(height: compact ? 22 : 28)
+                .opacity(0.25)
+
+            // Right dock position + quick toggles
+            HStack(spacing: 4) {
+                HUDIconButton(
+                    systemName: compact ? "list.bullet" : "square.grid.2x2",
+                    isActive: false,
+                    tooltip: HoverTooltipInfo(
+                        title: compact ? "展开详情模式" : "切换为精简图标模式",
+                        detail: compact
+                            ? "点击展开以显示应用名称与实时内存/CPU 数字。"
+                            : "点击切换为纯图标精简条，减少屏幕占用。"
+                    ),
+                    onHoverChanged: { store.showTooltip($0) },
+                    action: { store.toggleCompactEdge() }
+                )
+
+                dockPositionMenuButton
+                sameSpaceButton
+                focusModeButton
+                addButton
+            }
+            .padding(.trailing, 10)
+        }
+    }
+
+    // MARK: - 2. Vertical Edge Sidebar Layout (Left / Right)
+
+    private var verticalEdgeLayout: some View {
+        let compact = store.isCompactEdge
+        return VStack(spacing: 0) {
+            if compact {
+                VStack(spacing: 6) {
+                    HUDIconButton(
+                        systemName: "list.bullet",
+                        isActive: false,
+                        tooltip: HoverTooltipInfo(
+                            title: "展开详情模式",
+                            detail: "展开侧边栏以显示应用名称、实时内存条与 CPU。"
+                        ),
+                        onHoverChanged: { store.showTooltip($0) },
+                        action: { store.toggleCompactEdge() }
+                    )
+
+                    dockPositionMenuButton
+                    sameSpaceButton
+                    focusModeButton
+                }
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+            } else {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.blue)
+                    Text("StageBar")
+                        .font(.system(size: 13, weight: .semibold))
+
+                    Spacer()
+
+                    HUDIconButton(
+                        systemName: "square.grid.2x2",
+                        isActive: false,
+                        tooltip: HoverTooltipInfo(
+                            title: "切换为精简图标模式",
+                            detail: "缩小为 58px 极简图标条，留出更多工作区宽度。"
+                        ),
+                        onHoverChanged: { store.showTooltip($0) },
+                        action: { store.toggleCompactEdge() }
+                    )
+                    dockPositionMenuButton
+                    sameSpaceButton
+                    focusModeButton
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+            }
+
+            if store.sameSpaceMode && !store.hasAccessibilityPermission {
+                if compact {
+                    Button {
+                        store.requestAccessibility()
+                    } label: {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(Color.orange.opacity(0.16))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 6)
+                    .onHover { hovering in
+                        store.showTooltip(hovering ? HoverTooltipInfo(
+                            title: "授权「辅助功能」防止窗口重叠",
+                            detail: "点击去开启权限，让受管应用自动缩放到侧边栏以外的剩余区域不再重叠。仅在更新重新编译版本后需重新勾选一次，日常使用无需重复授权。"
+                        ) : nil)
+                    }
+                } else {
+                    accessibilityBanner
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 6)
+                }
+            }
+
+            if !store.offSpaceApps.isEmpty {
+                if compact {
+                    Button {
+                        store.gatherAllOffSpaceApps()
+                    } label: {
+                        Text("收拢\(store.offSpaceApps.count)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(Color.blue.opacity(0.85))
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 6)
+                    .onHover { hovering in
+                        store.showTooltip(hovering ? HoverTooltipInfo(
+                            title: "一键收拢到当前桌面",
+                            detail: "有 \(store.offSpaceApps.count) 个应用在其它桌面，点击礼貌重启收拢到当前桌面。"
+                        ) : nil)
+                    }
+                } else {
+                    offSpaceBanner
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 6)
+                }
+            }
+
+            Divider()
+                .opacity(0.22)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(spacing: 6) {
+                    if !store.acpSessions.isEmpty {
+                        Text("ACP")
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary.opacity(0.85))
+                            .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
+                            .padding(.horizontal, compact ? 0 : 4)
+
+                        ForEach(store.acpSessions) { session in
+                            if compact {
+                                ACPCompactEdgeTile(
+                                    session: session,
+                                    isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                                    onSelect: { store.selectACPSession(session.id) },
+                                    onTooltip: { store.showTooltip($0) }
+                                )
+                            } else {
+                                ACPExpandedEdgeRow(
+                                    session: session,
+                                    isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                                    onSelect: { store.selectACPSession(session.id) },
+                                    onTooltip: { store.showTooltip($0) }
+                                )
+                            }
+                        }
+
+                        Divider()
+                            .opacity(0.22)
+                            .padding(.vertical, 2)
+
+                        Text("APPS")
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary.opacity(0.85))
+                            .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
+                            .padding(.horizontal, compact ? 0 : 4)
+                    }
+
+                    ForEach(Array(store.displayedApps.enumerated()), id: \.element.id) { index, app in
+                        if compact {
+                            CompactEdgeAppTile(
+                                app: app,
+                                metrics: store.metrics(for: app),
+                                slotNumber: store.slotIndex(for: app),
+                                canMoveUp: store.managedApps.first != app,
+                                canMoveDown: store.managedApps.last != app,
+                                onSelect: { store.selectApp(app) },
+                                onGather: { store.gatherAppToCurrentSpace(app) },
+                                onRestart: { store.restartApp(app) },
+                                onQuit: { store.quitApp(app, force: false) },
+                                onForceQuit: { store.quitApp(app, force: true) },
+                                onMoveUp: { store.moveUp(app) },
+                                onMoveDown: { store.moveDown(app) },
+                                onRemove: { store.removeApp(app) },
+                                onTooltip: { store.showTooltip($0) }
+                            )
+                        } else {
+                            MonitorAppCard(
+                                app: app,
+                                metrics: store.metrics(for: app),
+                                slotNumber: store.slotIndex(for: app),
+                                isKeyboardSelected: false,
+                                isNarrow: true,
+                                canReorder: store.sortMode == .manual,
+                                canMoveUp: store.managedApps.first != app,
+                                canMoveDown: store.managedApps.last != app,
+                                onSelect: { store.selectApp(app) },
+                                onGather: { store.gatherAppToCurrentSpace(app) },
+                                onRestart: { store.restartApp(app) },
+                                onQuit: { store.quitApp(app, force: false) },
+                                onForceQuit: { store.quitApp(app, force: true) },
+                                onMoveUp: { store.moveUp(app) },
+                                onMoveDown: { store.moveDown(app) },
+                                onRemove: { store.removeApp(app) },
+                                onTooltip: { store.showTooltip($0) }
+                            )
+                            .id(index)
+                        }
+                    }
+                }
+                .padding(.horizontal, compact ? 6 : 10)
+                .padding(.vertical, 8)
+            }
+
+            Divider()
+                .opacity(0.22)
+
+            if compact {
+                VStack(spacing: 6) {
+                    Text(store.compactTotalMemory)
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                    addButton
+                }
+                .padding(.vertical, 8)
+            } else {
+                VStack(spacing: 7) {
+                    HStack {
+                        Text("\(store.compactTotalMemory) · CPU \(store.formattedTotalCPU)")
+                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        HUDIconButton(
+                            systemName: "eye.slash",
+                            isActive: false,
+                            tooltip: HoverTooltipInfo(
+                                title: "暂时隐藏侧边栏 (⌥`)",
+                                detail: "随时再按 ⌥` 或点顶部菜单栏图标重新呼出。"
+                            ),
+                            onHoverChanged: { store.showTooltip($0) },
+                            action: onHidePanel
+                        )
+                    }
+
+                    Button {
+                        onOpenAddApp()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("添加常用应用")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            }
+        }
+    }
+
+    // MARK: - 3. Popover Layout (Menu Bar Dropdown)
+
+    private var popoverLayout: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.blue)
+                    Text("StageBar")
+                        .font(.system(size: 13.5, weight: .semibold))
+                }
+
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.green.opacity(0.9))
+                        .frame(width: 6, height: 6)
+                    Text("\(store.runningCount)/\(store.managedApps.count)")
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    Text(store.formattedTotalMemory)
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    Text("CPU \(store.formattedTotalCPU)")
+                }
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.white.opacity(0.07))
+                .clipShape(Capsule())
+
+                Spacer()
+
+                HStack(spacing: 3) {
+                    dockPositionMenuButton
+                    sameSpaceButton
+                    focusModeButton
+                    menuBarStatsButton
+                    pinButton
+                    addButton
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+
+            controlsRow
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+
+            if store.sameSpaceMode && !store.hasAccessibilityPermission {
+                accessibilityBanner
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
+
+            if !store.offSpaceApps.isEmpty {
+                offSpaceBanner
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
+
+            if !store.acpSessions.isEmpty {
+                popoverACPBar
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
+
+            Divider()
+                .opacity(0.22)
+
+            if store.displayedApps.isEmpty {
+                emptyStateView
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 6) {
+                            ForEach(Array(store.displayedApps.enumerated()), id: \.element.id) { index, app in
+                                MonitorAppCard(
+                                    app: app,
+                                    metrics: store.metrics(for: app),
+                                    slotNumber: store.slotIndex(for: app),
+                                    isKeyboardSelected: index == store.selectedIndex,
+                                    isNarrow: false,
+                                    canReorder: store.sortMode == .manual,
+                                    canMoveUp: store.managedApps.first != app,
+                                    canMoveDown: store.managedApps.last != app,
+                                    onSelect: { store.selectApp(app) },
+                                    onGather: { store.gatherAppToCurrentSpace(app) },
+                                    onRestart: { store.restartApp(app) },
+                                    onQuit: { store.quitApp(app, force: false) },
+                                    onForceQuit: { store.quitApp(app, force: true) },
+                                    onMoveUp: { store.moveUp(app) },
+                                    onMoveDown: { store.moveDown(app) },
+                                    onRemove: { store.removeApp(app) },
+                                    onTooltip: { store.showTooltip($0) }
+                                )
+                                .id(app.id)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    }
+                    .onChange(of: store.selectedIndex) { _, newIndex in
+                        let apps = store.displayedApps
+                        if newIndex >= 0 && newIndex < apps.count {
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                proxy.scrollTo(apps[newIndex].id, anchor: .center)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider()
+                .opacity(0.22)
+
+            HStack(spacing: 8) {
+                Text("⌥` 呼出/收起 · ⌥1~9 瞬切 · ↑↓回车 切换")
+                    .font(.system(size: 10.5, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Button("退出") {
+                    onQuitStageBar()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+        }
+    }
+
+    // MARK: - Shared Controls
+
+    private var popoverACPBar: some View {
+        HStack(spacing: 6) {
+            Text("ACP")
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .foregroundStyle(.blue)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.blue.opacity(0.16))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(store.acpSessions) { session in
+                        ACPHorizontalChip(
+                            session: session,
+                            isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                            isCompact: false,
+                            onSelect: { store.selectACPSession(session.id) },
+                            onTooltip: { store.showTooltip($0) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private var dockPositionMenuButton: some View {
+        DockPositionMenuButton(
+            currentPosition: store.dockPosition,
+            onSelect: { store.setDockPosition($0) },
+            onHoverChanged: { store.showTooltip($0) }
+        )
+    }
+
+    private var sameSpaceButton: some View {
+        HUDIconButton(
+            systemName: "rectangle.inset.filled",
+            isActive: store.sameSpaceMode,
+            tooltip: HoverTooltipInfo(
+                title: store.sameSpaceMode ? "自动占满剩余工作区（已开启）" : "自动占满剩余工作区（已关闭）",
+                detail: "切换应用时自动退出系统全屏，并将应用贴合到 StageBar 以外的剩余屏幕空间，零滑屏切换。"
+            ),
+            onHoverChanged: { store.showTooltip($0) },
+            action: { store.toggleSameSpaceMode() }
+        )
+    }
+
+    private var focusModeButton: some View {
+        HUDIconButton(
+            systemName: store.focusMode ? "eye.slash.fill" : "eye.slash",
+            isActive: store.focusMode,
+            tooltip: HoverTooltipInfo(
+                title: store.focusMode ? "专注隐藏（已开启）" : "专注隐藏（已关闭）",
+                detail: "切换到某个应用时，自动隐藏列表里的其他受管应用，保持桌面清爽。"
+            ),
+            onHoverChanged: { store.showTooltip($0) },
+            action: { store.toggleFocusMode() }
+        )
+    }
+
+    private var menuBarStatsButton: some View {
+        HUDIconButton(
+            systemName: "menubar.rectangle",
+            isActive: store.showMenuBarStats,
+            tooltip: HoverTooltipInfo(
+                title: store.showMenuBarStats ? "菜单栏指标（已显示）" : "菜单栏指标（已隐藏）",
+                detail: "在屏幕顶部系统菜单栏实时显示受管应用的总内存与 CPU 占用。"
+            ),
+            onHoverChanged: { store.showTooltip($0) },
+            action: { store.toggleShowMenuBarStats() }
+        )
+    }
+
+    private var pinButton: some View {
+        HUDIconButton(
+            systemName: store.isPinned ? "pin.fill" : "pin",
+            isActive: store.isPinned,
+            tooltip: HoverTooltipInfo(
+                title: store.isPinned ? "固定悬浮（已固定）" : "固定悬浮（用完自动收起）",
+                detail: "固定后点击面板外部不会自动关闭，并可拖动到桌面任意位置。"
+            ),
+            onHoverChanged: { store.showTooltip($0) },
+            action: { store.togglePin() }
+        )
+    }
+
+    private var addButton: some View {
+        HUDIconButton(
+            systemName: "plus",
+            isActive: false,
+            tooltip: HoverTooltipInfo(
+                title: "添加常用应用",
+                detail: "从正在运行或已安装的 Mac 软件中添加/管理监控与快切列表。"
+            ),
+            onHoverChanged: { store.showTooltip($0) },
+            action: onOpenAddApp
+        )
+    }
+
+    private var controlsRow: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("筛选应用...", text: $store.searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                if !store.searchText.isEmpty {
+                    Button {
+                        store.searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.07))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+
+            HStack(spacing: 2) {
+                ForEach(AppSortMode.allCases, id: \.self) { mode in
+                    Button {
+                        store.setSortMode(mode)
+                    } label: {
+                        Text(mode.rawValue)
+                            .font(.system(size: 10.5, weight: store.sortMode == mode ? .semibold : .regular))
+                            .foregroundStyle(store.sortMode == mode ? Color.white : Color.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(store.sortMode == mode ? Color.blue.opacity(0.75) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2)
+            .background(Color.white.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+        }
+    }
+
+    private var accessibilityBanner: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.orange)
+            Text("开启辅助功能以自动贴合剩余工作区")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.primary.opacity(0.9))
+                .lineLimit(1)
+            Spacer()
+            Button("授权") {
+                store.requestAccessibility()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Color.orange.opacity(0.18))
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.orange.opacity(0.3), lineWidth: 0.8)
+        )
+    }
+
+    private var offSpaceBanner: some View {
+        let count = store.offSpaceApps.count
+        let allFullScreen = store.offSpaceApps.allSatisfy {
+            store.spaceStatusByBundleID[$0.bundleIdentifier] == .inNativeFullScreen
+        }
+
+        return HStack(spacing: 6) {
+            Image(systemName: "rectangle.stack.badge.play")
+                .font(.system(size: 11))
+                .foregroundStyle(.blue)
+
+            Text(allFullScreen
+                 ? "\(count) 个应用在系统全屏"
+                 : "\(count) 个应用在其它桌面")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.92))
+                .lineLimit(1)
+
+            Spacer()
+
+            Button(allFullScreen ? "退全屏" : "一键收拢") {
+                store.gatherAllOffSpaceApps()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Color.blue.opacity(0.85))
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.blue.opacity(0.14))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.blue.opacity(0.32), lineWidth: 0.8)
+        )
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 10) {
+            Spacer()
+            Image(systemName: "app.badge.checkmark")
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(.secondary)
+            Text(store.searchText.isEmpty ? "还没有添加常用应用" : "没有匹配的应用")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+            if store.searchText.isEmpty {
+                Button("添加常用应用") {
+                    onOpenAddApp()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Horizontal App Chip (Top / Bottom Dock Strip)
+
+private struct HorizontalAppChip: View {
+    let app: ManagedApp
+    let metrics: AppMetrics
+    let slotNumber: Int?
+    let isCompact: Bool
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+
+    let onSelect: () -> Void
+    let onGather: () -> Void
+    let onRestart: () -> Void
+    let onQuit: () -> Void
+    let onForceQuit: () -> Void
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+    let onRemove: () -> Void
+    let onTooltip: (HoverTooltipInfo?) -> Void
+
+    @State private var isHovered = false
+
+    private var isOffSpace: Bool {
+        metrics.spaceStatus == .onOtherSpace || metrics.spaceStatus == .inNativeFullScreen
+    }
+
+    private var memColor: Color {
+        if metrics.memoryGB >= 3.0 { return .red }
+        if metrics.memoryGB >= 1.5 { return .orange }
+        return .secondary
+    }
+
+    private var chipBackground: Color {
+        if metrics.isFrontmost { return Color.blue.opacity(0.22) }
+        return isHovered ? Color.white.opacity(0.11) : Color.white.opacity(0.05)
+    }
+
+    private var chipBorderColor: Color {
+        if metrics.isFrontmost { return Color.blue.opacity(0.8) }
+        if isOffSpace { return Color.orange.opacity(0.45) }
+        return Color.white.opacity(isHovered ? 0.18 : 0.07)
+    }
+
+    private var dotColor: Color {
+        guard metrics.isRunning else { return Color.gray.opacity(0.45) }
+        return isOffSpace ? Color.orange : Color.green
+    }
+
+    private func buildTooltip() -> HoverTooltipInfo {
+        var detailParts: [String] = []
+        if metrics.isRunning {
+            detailParts.append("内存 \(metrics.formattedMemory)")
+            detailParts.append("CPU \(metrics.formattedCPU)")
+            if metrics.processCount > 1 { detailParts.append("\(metrics.processCount) 进程") }
+            if !metrics.formattedDuration.isEmpty { detailParts.append("今日 \(metrics.formattedDuration)") }
+        } else {
+            detailParts.append("未运行，点击启动")
+        }
+        if metrics.spaceStatus == .onOtherSpace {
+            detailParts.append("当前在其它桌面")
+        } else if metrics.spaceStatus == .inNativeFullScreen {
+            detailParts.append("当前在系统全屏")
+        }
+        let shortcutStr = slotNumber.map { " (⌥\($0))" } ?? ""
+        return HoverTooltipInfo(
+            title: "\(app.name)\(shortcutStr)",
+            detail: detailParts.joined(separator: " · ") + "（右键可重启/退出）"
+        )
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            chipMainButton
+            chipGatherButton
+        }
+        .padding(.horizontal, isCompact ? 6 : 9)
+        .padding(.vertical, isCompact ? 4 : 5)
+        .background(chipBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(chipBorderColor, lineWidth: metrics.isFrontmost ? 1.3 : 0.8)
+        )
+        .onHover { hovering in
+            isHovered = hovering
+            onTooltip(hovering ? buildTooltip() : nil)
+        }
+        .contextMenu {
+            chipContextMenu
+        }
+    }
+
+    private var chipMainButton: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 7) {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(nsImage: app.icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: isCompact ? 28 : 26, height: isCompact ? 28 : 26)
+                        .opacity(metrics.isRunning ? 1.0 : 0.55)
+
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                        .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                }
+
+                if !isCompact {
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        HStack(spacing: 4) {
+                            Text(app.name)
+                                .font(.system(size: 12, weight: metrics.isFrontmost ? .semibold : .medium))
+                                .foregroundStyle(metrics.isRunning ? .primary : .secondary)
+                                .lineLimit(1)
+
+                            if let slot = slotNumber {
+                                Text("⌥\(slot)")
+                                    .font(.system(size: 9, design: .rounded))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        HStack(spacing: 4) {
+                            Text(metrics.compactMemory)
+                                .foregroundStyle(memColor)
+                            if metrics.isRunning {
+                                Text("· \(metrics.formattedCPU)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .font(.system(size: 9.5, design: .rounded))
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var chipGatherButton: some View {
+        if isOffSpace {
+            Button(action: onGather) {
+                Text(metrics.spaceStatus == .inNativeFullScreen ? "退全屏" : "收拢")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.blue.opacity(0.85))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private var chipContextMenu: some View {
+        Button("切换到前台并铺满剩余区域", action: onSelect)
+        if metrics.isRunning {
+            Button("收拢到当前桌面（重启）", action: onGather)
+            Divider()
+            Button("重启应用", action: onRestart)
+            Button("退出应用", action: onQuit)
+            Button("强制退出（卡死时）", action: onForceQuit)
+        }
+        if canMoveUp || canMoveDown {
+            Divider()
+            if canMoveUp { Button("左移一位", action: onMoveUp) }
+            if canMoveDown { Button("右移一位", action: onMoveDown) }
+        }
+        Divider()
+        Button("从列表移除", role: .destructive, action: onRemove)
+    }
+}
+
+// MARK: - Compact Vertical Edge Tile (68px Left/Right Mode)
+
+private struct CompactEdgeAppTile: View {
+    let app: ManagedApp
+    let metrics: AppMetrics
+    let slotNumber: Int?
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+
+    let onSelect: () -> Void
+    let onGather: () -> Void
+    let onRestart: () -> Void
+    let onQuit: () -> Void
+    let onForceQuit: () -> Void
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+    let onRemove: () -> Void
+    let onTooltip: (HoverTooltipInfo?) -> Void
+
+    @State private var isHovered = false
+
+    private var isOffSpace: Bool {
+        metrics.spaceStatus == .onOtherSpace || metrics.spaceStatus == .inNativeFullScreen
+    }
+
+    private var memColor: Color {
+        if metrics.memoryGB >= 3.0 { return .red }
+        if metrics.memoryGB >= 1.5 { return .orange }
+        return .secondary
+    }
+
+    private var tileBackground: Color {
+        if metrics.isFrontmost { return Color.blue.opacity(0.20) }
+        return isHovered ? Color.white.opacity(0.10) : Color.white.opacity(0.04)
+    }
+
+    private var tileBorderColor: Color {
+        if metrics.isFrontmost { return Color.blue.opacity(0.8) }
+        if isOffSpace { return Color.orange.opacity(0.45) }
+        return Color.white.opacity(isHovered ? 0.16 : 0.05)
+    }
+
+    private var dotColor: Color {
+        guard metrics.isRunning else { return Color.gray.opacity(0.45) }
+        return isOffSpace ? Color.orange : Color.green
+    }
+
+    private func buildTooltip() -> HoverTooltipInfo {
+        let shortcutStr = slotNumber.map { " (⌥\($0))" } ?? ""
+        var parts: [String] = metrics.isRunning
+            ? ["内存 \(metrics.formattedMemory)", "CPU \(metrics.formattedCPU)"]
+            : ["未运行"]
+        if !metrics.formattedDuration.isEmpty { parts.append("今日 \(metrics.formattedDuration)") }
+        if metrics.spaceStatus == .onOtherSpace { parts.append("在其它桌面（右键可收拢）") }
+        switch ACPDiscovery.classifyNativeApp(app) {
+        case .acpClient(let label):
+            parts.append("[\(label)]")
+        case .aiApp(let label, _):
+            parts.append("[\(label)]")
+        case .standard:
+            break
+        }
+        return HoverTooltipInfo(title: "\(app.name)\(shortcutStr)", detail: parts.joined(separator: " · "))
+    }
+
+    var body: some View {
+        Button(action: onSelect) {
+            tileContent
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+            onTooltip(hovering ? buildTooltip() : nil)
+        }
+        .contextMenu {
+            tileContextMenu
+        }
+    }
+
+    private var tileContent: some View {
+        VStack(spacing: 3) {
+            ZStack(alignment: .bottomTrailing) {
+                Image(nsImage: app.icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 28, height: 28)
+                    .opacity(metrics.isRunning ? 1.0 : 0.55)
+
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7.5, height: 7.5)
+                    .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+            }
+
+            if metrics.isRunning {
+                Text(metrics.compactMemory)
+                    .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(memColor)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .background(tileBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(tileBorderColor, lineWidth: metrics.isFrontmost ? 1.3 : 0.8)
+        )
+    }
+
+    @ViewBuilder
+    private var tileContextMenu: some View {
+        Button("切换到前台并铺满剩余区域", action: onSelect)
+        if metrics.isRunning {
+            Button("收拢到当前桌面（重启）", action: onGather)
+            Divider()
+            Button("重启应用", action: onRestart)
+            Button("退出应用", action: onQuit)
+            Button("强制退出（卡死时）", action: onForceQuit)
+        }
+        if canMoveUp || canMoveDown {
+            Divider()
+            if canMoveUp { Button("上移一位", action: onMoveUp) }
+            if canMoveDown { Button("下移一位", action: onMoveDown) }
+        }
+        Divider()
+        Button("从列表移除", role: .destructive, action: onRemove)
+    }
+}
+
+// MARK: - Full Vertical App Card (Expanded Left/Right & Popover)
+
+private struct MonitorAppCard: View {
+    let app: ManagedApp
+    let metrics: AppMetrics
+    let slotNumber: Int?
+    let isKeyboardSelected: Bool
+    let isNarrow: Bool
+    let canReorder: Bool
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+
+    let onSelect: () -> Void
+    let onGather: () -> Void
+    let onRestart: () -> Void
+    let onQuit: () -> Void
+    let onForceQuit: () -> Void
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+    let onRemove: () -> Void
+    let onTooltip: (HoverTooltipInfo?) -> Void
+
+    @State private var isHovered = false
+
+    private var barColor: Color {
+        if metrics.memoryGB >= 3.0 { return .red }
+        if metrics.memoryGB >= 1.5 { return .orange }
+        return .blue
+    }
+
+    private var isOffSpace: Bool {
+        metrics.spaceStatus == .onOtherSpace || metrics.spaceStatus == .inNativeFullScreen
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            mainButtonContent
+            trailingActions
+        }
+        .padding(.horizontal, isNarrow ? 8 : 10)
+        .padding(.vertical, isNarrow ? 7 : 8)
+        .background(cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: isKeyboardSelected || metrics.isFrontmost ? 1.2 : 0.8)
+        )
+        .overlay(alignment: .leading) {
+            if metrics.isFrontmost {
+                Capsule()
+                    .fill(Color.blue)
+                    .frame(width: 3, height: 26)
+                    .padding(.leading, 2)
+            }
+        }
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+            if !hovering {
+                onTooltip(nil)
+            }
+        }
+        .contextMenu {
+            contextMenuContent
+        }
+    }
+
+    @ViewBuilder
+    private var contextMenuContent: some View {
+        Button("切换到前台并铺满剩余区域", action: onSelect)
+        if metrics.isRunning {
+            Button("收拢到当前桌面（重启）", action: onGather)
+            Divider()
+            Button("重启应用", action: onRestart)
+            Button("退出应用", action: onQuit)
+            Button("强制退出（卡死时）", action: onForceQuit)
+        }
+        if canReorder && (canMoveUp || canMoveDown) {
+            Divider()
+            if canMoveUp { Button("上移一位", action: onMoveUp) }
+            if canMoveDown { Button("下移一位", action: onMoveDown) }
+        }
+        Divider()
+        Button("从监控列表移除", role: .destructive, action: onRemove)
+    }
+
+    private var mainButtonContent: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 9) {
+                appIconWithDot
+                appMetricsColumn
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var appIconWithDot: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Image(nsImage: app.icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: isNarrow ? 28 : 32, height: isNarrow ? 28 : 32)
+                .opacity(metrics.isRunning ? 1.0 : 0.55)
+
+            Circle()
+                .fill(metrics.isRunning ? (isOffSpace ? Color.orange : Color.green) : Color.gray.opacity(0.45))
+                .frame(width: 7.5, height: 7.5)
+                .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1.1))
+        }
+    }
+
+    private var appMetricsColumn: some View {
+        VStack(alignment: .leading, spacing: 3.5) {
+            titleRow
+            memoryProgressBar
+            statsRow
+        }
+    }
+
+    private var titleRow: some View {
+        HStack(spacing: 4) {
+            Text(app.name)
+                .font(.system(size: isNarrow ? 12.5 : 13, weight: metrics.isFrontmost ? .semibold : .medium))
+                .foregroundStyle(metrics.isRunning ? .primary : .secondary)
+                .lineLimit(1)
+
+            if !isNarrow {
+                statusBadge
+            }
+
+            Spacer(minLength: 2)
+
+            if !isHovered && !isOffSpace, let slot = slotNumber {
+                Text("⌥\(slot)")
+                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        if metrics.spaceStatus == .onOtherSpace {
+            Text("在其它桌面")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.orange.opacity(0.16))
+                .clipShape(Capsule())
+        } else if metrics.spaceStatus == .inNativeFullScreen {
+            Text("原生全屏")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.orange.opacity(0.16))
+                .clipShape(Capsule())
+        } else if metrics.isRunning && metrics.processCount > 1 {
+            Text("\(metrics.processCount) 进程")
+                .font(.system(size: 9.5, design: .rounded))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.white.opacity(0.07))
+                .clipShape(Capsule())
+        }
+    }
+
+    private var memoryProgressBar: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.08))
+                Capsule()
+                    .fill(barColor.opacity(metrics.isRunning ? 0.85 : 0))
+                    .frame(width: geo.size.width * metrics.memoryBarRatio)
+            }
+        }
+        .frame(height: 3)
+    }
+
+    private var statsRow: some View {
+        HStack(spacing: 6) {
+            Text(isNarrow ? metrics.compactMemory : metrics.formattedMemory)
+                .foregroundStyle(metrics.isRunning ? (barColor == .blue ? .secondary : barColor) : .secondary)
+                .fontWeight(metrics.memoryGB >= 1.5 ? .semibold : .regular)
+
+            if metrics.isRunning {
+                Text(isNarrow ? metrics.formattedCPU : "CPU \(metrics.formattedCPU)")
+                    .foregroundStyle(metrics.cpuPercent >= 50 ? .orange : .secondary)
+            }
+
+            if !metrics.formattedDuration.isEmpty {
+                Text(isNarrow ? metrics.formattedDuration : "今日 \(metrics.formattedDuration)")
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+        }
+        .font(.system(size: 10, design: .rounded))
+        .lineLimit(1)
+    }
+
+    @ViewBuilder
+    private var trailingActions: some View {
+        if isOffSpace && !isHovered {
+            Button(action: onGather) {
+                Text(metrics.spaceStatus == .inNativeFullScreen ? "退全屏" : "收拢")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(Color.blue.opacity(0.85))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+        } else if isHovered && metrics.isRunning {
+            HStack(spacing: 3) {
+                if isOffSpace {
+                    Button(action: onGather) {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 22, height: 22)
+                            .background(Color.blue.opacity(0.85))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        onTooltip(hovering ? HoverTooltipInfo(
+                            title: metrics.spaceStatus == .inNativeFullScreen ? "退出系统全屏" : "收拢到当前桌面（重启）",
+                            detail: metrics.spaceStatus == .inNativeFullScreen
+                                ? "退出 \(app.name) 的原生全屏并贴合剩余工作区。"
+                                : "礼貌重启 \(app.name)，让它重新打开在当前桌面里。"
+                        ) : nil)
+                    }
+                }
+
+                Button(action: onRestart) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    onTooltip(hovering ? HoverTooltipInfo(
+                        title: "重启 \(app.name)",
+                        detail: "礼貌退出后重新启动，适合处理卡顿或内存泄漏。"
+                    ) : nil)
+                }
+
+                Button(action: onQuit) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.red.opacity(0.85))
+                        .frame(width: 22, height: 22)
+                        .background(Color.red.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    onTooltip(hovering ? HoverTooltipInfo(
+                        title: "退出 \(app.name)",
+                        detail: "正常退出以释放内存（右键菜单可强制退出）。"
+                    ) : nil)
+                }
+            }
+            .transition(.opacity)
+        }
+    }
+
+    private var cardBackground: Color {
+        if isKeyboardSelected { return Color.blue.opacity(0.20) }
+        if metrics.isFrontmost { return Color.blue.opacity(0.14) }
+        if isHovered { return Color.white.opacity(0.10) }
+        return Color.white.opacity(0.045)
+    }
+
+    private var borderColor: Color {
+        if isKeyboardSelected { return Color.blue.opacity(0.8) }
+        if metrics.isFrontmost { return Color.blue.opacity(0.6) }
+        if isOffSpace { return Color.orange.opacity(0.35) }
+        return Color.white.opacity(isHovered ? 0.16 : 0.06)
+    }
+}
+
+private struct HUDIconButton: View {
+    let systemName: String
+    let isActive: Bool
+    let tooltip: HoverTooltipInfo
+    let onHoverChanged: (HoverTooltipInfo?) -> Void
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isActive ? Color.blue : Color.secondary)
+                .frame(width: 24, height: 24)
+                .background(
+                    isActive
+                        ? Color.blue.opacity(0.18)
+                        : (hovered ? Color.white.opacity(0.10) : Color.clear)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering in
+            hovered = isHovering
+            onHoverChanged(isHovering ? tooltip : nil)
+        }
+        .onChange(of: tooltip) { _, newTip in
+            if hovered {
+                onHoverChanged(newTip)
+            }
+        }
+    }
+}
+
+private final class MenuActionHandler: NSObject {
+    let handler: () -> Void
+    init(_ handler: @escaping () -> Void) {
+        self.handler = handler
+    }
+    @objc func invoke() {
+        handler()
+    }
+}
+
+private struct DockPositionMenuButton: View {
+    let currentPosition: DockPosition
+    let onSelect: (DockPosition) -> Void
+    let onHoverChanged: (HoverTooltipInfo?) -> Void
+
+    @State private var hovered = false
+
+    private var tooltip: HoverTooltipInfo {
+        HoverTooltipInfo(
+            title: "停靠方向：\(currentPosition.rawValue)",
+            detail: "点击选择停靠位置（左侧 / 右侧 / 顶部 / 底部 / 菜单栏弹出）。"
+        )
+    }
+
+    var body: some View {
+        Button {
+            onHoverChanged(nil)
+            showDirectionMenu()
+        } label: {
+            Image(systemName: currentPosition.symbolName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color.secondary)
+                .frame(width: 24, height: 24)
+                .background(hovered ? Color.white.opacity(0.10) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering in
+            hovered = isHovering
+            onHoverChanged(isHovering ? tooltip : nil)
+        }
+        .onChange(of: currentPosition) { _, _ in
+            if hovered {
+                onHoverChanged(tooltip)
+            }
+        }
+    }
+
+    private func showDirectionMenu() {
+        let menu = NSMenu()
+        var retainedHandlers: [MenuActionHandler] = []
+
+        let edgePositions: [(DockPosition, String)] = [
+            (.left, "停靠在屏幕左侧"),
+            (.right, "停靠在屏幕右侧"),
+            (.top, "停靠在屏幕顶部"),
+            (.bottom, "停靠在屏幕底部")
+        ]
+
+        for (pos, title) in edgePositions {
+            let item = NSMenuItem(title: title, action: #selector(MenuActionHandler.invoke), keyEquivalent: "")
+            let handler = MenuActionHandler { onSelect(pos) }
+            retainedHandlers.append(handler)
+            item.target = handler
+            item.representedObject = handler
+            item.state = (pos == currentPosition) ? .on : .off
+            item.image = NSImage(systemSymbolName: pos.symbolName, accessibilityDescription: pos.rawValue)
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+
+        let popItem = NSMenuItem(title: "菜单栏弹出模式", action: #selector(MenuActionHandler.invoke), keyEquivalent: "")
+        let popHandler = MenuActionHandler { onSelect(.popover) }
+        retainedHandlers.append(popHandler)
+        popItem.target = popHandler
+        popItem.representedObject = popHandler
+        popItem.state = (currentPosition == .popover) ? .on : .off
+        popItem.image = NSImage(systemSymbolName: DockPosition.popover.symbolName, accessibilityDescription: "弹出")
+        menu.addItem(popItem)
+
+        withExtendedLifetime(retainedHandlers) {
+            _ = menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
+    }
+}
+
+// MARK: - ACP Sidebar / Strip Tiles
+
+private func acpDotColor(for state: ACPAgentRunState) -> Color {
+    switch state {
+    case .disconnected: return .gray.opacity(0.55)
+    case .connecting: return .yellow
+    case .ready: return .green
+    case .thinking: return .blue
+    case .needsApproval: return .orange
+    case .error: return .red
+    }
+}
+
+@MainActor
+private func acpTooltip(for session: ACPSessionController) -> HoverTooltipInfo {
+    var parts: [String] = [session.agent.badgeText, "状态：\(session.runState.label)"]
+    if !session.agent.versionText.isEmpty {
+        parts.append("v\(session.agent.versionText)")
+    }
+    if session.childPID != nil {
+        parts.append("内存 \(session.formattedMemory) · CPU \(session.formattedCPU)")
+    }
+    parts.append("点击打开内置 ACP 工作台")
+    return HoverTooltipInfo(title: "\(session.agent.displayName) (ACP Agent)", detail: parts.joined(separator: " · "))
+}
+
+private struct ACPCompactEdgeTile: View {
+    @ObservedObject var session: ACPSessionController
+    let isActive: Bool
+    let onSelect: () -> Void
+    let onTooltip: (HoverTooltipInfo?) -> Void
+
+    @State private var isHovered = false
+
+    private var tileBG: Color {
+        if isActive { return Color.blue.opacity(0.24) }
+        return isHovered ? Color.white.opacity(0.11) : Color.blue.opacity(0.08)
+    }
+
+    private var tileBorder: Color {
+        if isActive { return Color.blue.opacity(0.85) }
+        if session.runState == .needsApproval { return Color.orange.opacity(0.8) }
+        return Color.white.opacity(isHovered ? 0.22 : 0.10)
+    }
+
+    var body: some View {
+        Button(action: onSelect) {
+            VStack(spacing: 2) {
+                ZStack(alignment: .bottomTrailing) {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: session.agent.symbolName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.blue)
+                            .frame(width: 28, height: 28)
+                            .background(Color.blue.opacity(0.16))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                        Text("ACP")
+                            .font(.system(size: 6.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 2.5)
+                            .padding(.vertical, 0.5)
+                            .background(Color.blue.opacity(0.9))
+                            .clipShape(Capsule())
+                            .offset(x: 4, y: -3)
+                    }
+
+                    Circle()
+                        .fill(acpDotColor(for: session.runState))
+                        .frame(width: 7.5, height: 7.5)
+                        .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                }
+
+                Text(session.runState == .needsApproval ? "审批" : (session.childPID != nil ? session.formattedMemory.replacingOccurrences(of: " ", with: "") : "ACP"))
+                    .font(.system(size: 8, weight: .medium, design: .rounded))
+                    .foregroundStyle(session.runState == .needsApproval ? Color.orange : Color.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(tileBG)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(tileBorder, lineWidth: isActive ? 1.4 : 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+            onTooltip(hovering ? acpTooltip(for: session) : nil)
+        }
+    }
+}
+
+private struct ACPExpandedEdgeRow: View {
+    @ObservedObject var session: ACPSessionController
+    let isActive: Bool
+    let onSelect: () -> Void
+    let onTooltip: (HoverTooltipInfo?) -> Void
+
+    @State private var isHovered = false
+
+    private var badgeColor: Color {
+        session.agent.isVerified ? Color.green : Color.blue
+    }
+
+    private var subtitleText: String {
+        if session.childPID != nil {
+            return "\(session.runState.label) · \(session.formattedMemory) · \(session.formattedCPU)"
+        }
+        return "\(session.runState.label) · 点击打开对话"
+    }
+
+    private var rowBackground: Color {
+        if isActive { return Color.blue.opacity(0.22) }
+        return isHovered ? Color.white.opacity(0.10) : Color.blue.opacity(0.06)
+    }
+
+    private var rowBorder: Color {
+        if isActive { return Color.blue.opacity(0.8) }
+        if session.runState == .needsApproval { return Color.orange.opacity(0.75) }
+        return Color.white.opacity(0.08)
+    }
+
+    var body: some View {
+        Button(action: onSelect) {
+            rowContent
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+            onTooltip(hovering ? acpTooltip(for: session) : nil)
+        }
+    }
+
+    private var rowContent: some View {
+        HStack(spacing: 8) {
+            ZStack(alignment: .bottomTrailing) {
+                Image(systemName: session.agent.symbolName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.blue)
+                    .frame(width: 28, height: 28)
+                    .background(Color.blue.opacity(0.16))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                Circle()
+                    .fill(acpDotColor(for: session.runState))
+                    .frame(width: 7.5, height: 7.5)
+                    .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(session.agent.displayName)
+                        .font(.system(size: 12.5, weight: isActive ? .semibold : .medium))
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Text(session.agent.badgeText)
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                        .foregroundStyle(badgeColor)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(badgeColor.opacity(0.16))
+                        .clipShape(Capsule())
+                }
+
+                Text(subtitleText)
+                    .font(.system(size: 10, design: .rounded))
+                    .foregroundStyle(session.runState == .needsApproval ? Color.orange : Color.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(rowBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(rowBorder, lineWidth: isActive ? 1.3 : 0.8)
+        )
+    }
+}
+
+private struct ACPHorizontalChip: View {
+    @ObservedObject var session: ACPSessionController
+    let isActive: Bool
+    let isCompact: Bool
+    let onSelect: () -> Void
+    let onTooltip: (HoverTooltipInfo?) -> Void
+
+    @State private var isHovered = false
+
+    private var chipBG: Color {
+        if isActive { return Color.blue.opacity(0.24) }
+        return isHovered ? Color.white.opacity(0.12) : Color.blue.opacity(0.08)
+    }
+
+    private var chipBorder: Color {
+        if isActive { return Color.blue.opacity(0.85) }
+        if session.runState == .needsApproval { return Color.orange.opacity(0.75) }
+        return Color.blue.opacity(0.25)
+    }
+
+    var body: some View {
+        Button(action: onSelect) {
+            chipContent
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+            onTooltip(hovering ? acpTooltip(for: session) : nil)
+        }
+    }
+
+    private var chipContent: some View {
+        HStack(spacing: 6) {
+            ZStack(alignment: .bottomTrailing) {
+                Image(systemName: session.agent.symbolName)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.blue)
+                    .frame(width: 26, height: 26)
+                    .background(Color.blue.opacity(0.18))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                Circle()
+                    .fill(acpDotColor(for: session.runState))
+                    .frame(width: 7, height: 7)
+                    .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+            }
+
+            if !isCompact {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(session.agent.displayName)
+                            .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                            .lineLimit(1)
+                        Text("ACP")
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(.blue)
+                    }
+                    Text(session.runState.label)
+                        .font(.system(size: 9.5, design: .rounded))
+                        .foregroundStyle(session.runState == .needsApproval ? Color.orange : Color.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, isCompact ? 6 : 8)
+        .padding(.vertical, 4)
+        .background(chipBG)
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(chipBorder, lineWidth: isActive ? 1.3 : 0.8)
+        )
+    }
+}
