@@ -139,6 +139,7 @@ enum AppStorage {
     private static let showMenuBarStatsKey = "StageBar.showMenuBarStats.v1"
     private static let dockPositionKey = "StageBar.dockPosition.v1"
     private static let compactEdgeKey = "StageBar.compactEdge.v2"
+    private static let acpExpandedKey = "StageBar.acpExpanded.v1"
     private static let usageKey = "StageBar.dailyUsage.v1"
 
     static func todayKey() -> String {
@@ -227,6 +228,14 @@ enum AppStorage {
 
     static func saveCompactEdge(_ compact: Bool) {
         UserDefaults.standard.set(compact, forKey: compactEdgeKey)
+    }
+
+    static func loadACPExpanded() -> Bool {
+        UserDefaults.standard.bool(forKey: acpExpandedKey)
+    }
+
+    static func saveACPExpanded(_ expanded: Bool) {
+        UserDefaults.standard.set(expanded, forKey: acpExpandedKey)
     }
 
     static func loadTodayUsage() -> [String: TimeInterval] {

@@ -10,6 +10,7 @@ final class StageStore: ObservableObject {
     @Published var acpSessions: [ACPSessionController] = []
     @Published var activeACPSessionID: String? = nil
     @Published var isACPWorkspaceVisible: Bool = false
+    @Published var isACPExpanded: Bool
     @Published var focusMode: Bool
     @Published var sameSpaceMode: Bool
     @Published var hasAccessibilityPermission: Bool = false
@@ -49,6 +50,7 @@ final class StageStore: ObservableObject {
         self.showMenuBarStats = AppStorage.loadShowMenuBarStats()
         self.dockPosition = AppStorage.loadDockPosition()
         self.isCompactEdge = AppStorage.loadCompactEdge()
+        self.isACPExpanded = AppStorage.loadACPExpanded()
         self.usageToday = AppStorage.loadTodayUsage()
         self.hasAccessibilityPermission = WindowController.isAccessibilityTrusted()
         self.frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
@@ -91,11 +93,51 @@ final class StageStore: ObservableObject {
         }
     }
 
+    var hasACPSlot: Bool {
+        !acpSessions.isEmpty
+    }
+
     var activeACPSession: ACPSessionController? {
         if let id = activeACPSessionID, let match = acpSessions.first(where: { $0.id == id }) {
             return match
         }
         return acpSessions.first
+    }
+
+    var aggregateACPState: ACPAgentRunState {
+        if acpSessions.contains(where: { $0.runState == .needsApproval }) { return .needsApproval }
+        if acpSessions.contains(where: { $0.runState == .thinking }) { return .thinking }
+        if acpSessions.contains(where: { $0.runState == .connecting }) { return .connecting }
+        if acpSessions.contains(where: { $0.runState == .ready }) { return .ready }
+        if let errSession = acpSessions.first(where: {
+            if case .error = $0.runState { return true }
+            return false
+        }) {
+            return errSession.runState
+        }
+        return .disconnected
+    }
+
+    var acpApprovalCount: Int {
+        acpSessions.filter { $0.runState == .needsApproval }.count
+    }
+
+    var acpTotalMemoryBytes: UInt64 {
+        acpSessions.reduce(0) { $0 &+ $1.memoryBytes }
+    }
+
+    var acpCompactMemory: String {
+        let bytes = acpTotalMemoryBytes
+        guard bytes > 0 else { return "\(acpSessions.count)代理" }
+        let gb = Double(bytes) / (1024.0 * 1024.0 * 1024.0)
+        if gb >= 1.0 { return String(format: "%.1fG", gb) }
+        let mb = Double(bytes) / (1024.0 * 1024.0)
+        return String(format: "%.0fM", max(1, mb))
+    }
+
+    func toggleACPExpanded() {
+        isACPExpanded.toggle()
+        AppStorage.saveACPExpanded(isACPExpanded)
     }
 
     var offSpaceApps: [ManagedApp] {
@@ -157,8 +199,10 @@ final class StageStore: ObservableObject {
     }
 
     func slotIndex(for app: ManagedApp) -> Int? {
-        guard let idx = managedApps.firstIndex(of: app), idx < 9 else { return nil }
-        return idx + 1
+        let offset = hasACPSlot ? 1 : 0
+        guard let idx = managedApps.firstIndex(of: app) else { return nil }
+        let slot = idx + 1 + offset
+        return slot <= 9 ? slot : nil
     }
 
     private func currentWorkspaceRect() -> NSRect {
@@ -261,14 +305,35 @@ final class StageStore: ObservableObject {
     }
 
     func selectSlot(_ index: Int) {
-        guard index >= 0 && index < managedApps.count else { return }
-        selectApp(managedApps[index])
+        if hasACPSlot {
+            if index == 0 {
+                openDefaultACPWorkspace()
+                return
+            }
+            let appIndex = index - 1
+            guard appIndex >= 0 && appIndex < managedApps.count else { return }
+            selectApp(managedApps[appIndex])
+        } else {
+            guard index >= 0 && index < managedApps.count else { return }
+            selectApp(managedApps[index])
+        }
     }
 
     func selectDisplayed(at index: Int) {
-        let apps = displayedApps
-        guard index >= 0 && index < apps.count else { return }
-        selectApp(apps[index])
+        if hasACPSlot && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if index == 0 {
+                openDefaultACPWorkspace()
+                return
+            }
+            let apps = displayedApps
+            let appIndex = index - 1
+            guard appIndex >= 0 && appIndex < apps.count else { return }
+            selectApp(apps[appIndex])
+        } else {
+            let apps = displayedApps
+            guard index >= 0 && index < apps.count else { return }
+            selectApp(apps[index])
+        }
     }
 
     func selectHighlighted() {

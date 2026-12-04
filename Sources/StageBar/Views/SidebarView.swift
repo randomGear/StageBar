@@ -148,18 +148,28 @@ struct MonitorPanelView: View {
                 .frame(height: compact ? 22 : 28)
                 .opacity(0.25)
 
-            // Center horizontal app list (ACP agents + native apps)
+            // Center horizontal app list (Collapsible ACP hub [⌥1] + native apps [⌥2...])
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: compact ? 5 : 6) {
                     if !store.acpSessions.isEmpty {
-                        ForEach(store.acpSessions) { session in
-                            ACPHorizontalChip(
-                                session: session,
-                                isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
-                                isCompact: compact,
-                                onSelect: { store.selectACPSession(session.id) },
-                                onTooltip: { store.showTooltip($0) }
-                            )
+                        ACPHorizontalHubChip(
+                            store: store,
+                            isCompact: compact,
+                            onOpenWorkspace: { store.openDefaultACPWorkspace() },
+                            onToggleExpand: { store.toggleACPExpanded() },
+                            onTooltip: { store.showTooltip($0) }
+                        )
+
+                        if store.isACPExpanded {
+                            ForEach(store.acpSessions) { session in
+                                ACPHorizontalChip(
+                                    session: session,
+                                    isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                                    isCompact: compact,
+                                    onSelect: { store.selectACPSession(session.id) },
+                                    onTooltip: { store.showTooltip($0) }
+                                )
+                            }
                         }
 
                         Divider()
@@ -336,39 +346,49 @@ struct MonitorPanelView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 6) {
                     if !store.acpSessions.isEmpty {
-                        Text("ACP")
-                            .font(.system(size: 9, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.secondary.opacity(0.85))
-                            .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
-                            .padding(.horizontal, compact ? 0 : 4)
+                        if compact {
+                            ACPCompactHubTile(
+                                store: store,
+                                onOpenWorkspace: { store.openDefaultACPWorkspace() },
+                                onToggleExpand: { store.toggleACPExpanded() },
+                                onTooltip: { store.showTooltip($0) }
+                            )
 
-                        ForEach(store.acpSessions) { session in
-                            if compact {
-                                ACPCompactEdgeTile(
-                                    session: session,
-                                    isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
-                                    onSelect: { store.selectACPSession(session.id) },
-                                    onTooltip: { store.showTooltip($0) }
-                                )
-                            } else {
-                                ACPExpandedEdgeRow(
-                                    session: session,
-                                    isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
-                                    onSelect: { store.selectACPSession(session.id) },
-                                    onTooltip: { store.showTooltip($0) }
-                                )
+                            if store.isACPExpanded {
+                                ForEach(store.acpSessions) { session in
+                                    ACPCompactEdgeTile(
+                                        session: session,
+                                        isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                                        onSelect: { store.selectACPSession(session.id) },
+                                        onTooltip: { store.showTooltip($0) }
+                                    )
+                                }
+                            }
+                        } else {
+                            ACPExpandedHubCard(
+                                store: store,
+                                isNarrow: true,
+                                onOpenWorkspace: { store.openDefaultACPWorkspace() },
+                                onToggleExpand: { store.toggleACPExpanded() },
+                                onTooltip: { store.showTooltip($0) }
+                            )
+
+                            if store.isACPExpanded {
+                                ForEach(store.acpSessions) { session in
+                                    ACPExpandedEdgeRow(
+                                        session: session,
+                                        isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                                        onSelect: { store.selectACPSession(session.id) },
+                                        onTooltip: { store.showTooltip($0) }
+                                    )
+                                    .padding(.leading, 8)
+                                }
                             }
                         }
 
                         Divider()
                             .opacity(0.22)
                             .padding(.vertical, 2)
-
-                        Text("APPS")
-                            .font(.system(size: 9, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.secondary.opacity(0.85))
-                            .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
-                            .padding(.horizontal, compact ? 0 : 4)
                     }
 
                     ForEach(Array(store.displayedApps.enumerated()), id: \.element.id) { index, app in
@@ -604,27 +624,27 @@ struct MonitorPanelView: View {
     // MARK: - Shared Controls
 
     private var popoverACPBar: some View {
-        HStack(spacing: 6) {
-            Text("ACP")
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
-                .foregroundStyle(.blue)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(Color.blue.opacity(0.16))
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+        VStack(spacing: 6) {
+            ACPExpandedHubCard(
+                store: store,
+                isNarrow: false,
+                onOpenWorkspace: { store.openDefaultACPWorkspace() },
+                onToggleExpand: { store.toggleACPExpanded() },
+                onTooltip: { store.showTooltip($0) }
+            )
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
+            if store.isACPExpanded {
+                VStack(spacing: 5) {
                     ForEach(store.acpSessions) { session in
-                        ACPHorizontalChip(
+                        ACPExpandedEdgeRow(
                             session: session,
                             isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
-                            isCompact: false,
                             onSelect: { store.selectACPSession(session.id) },
                             onTooltip: { store.showTooltip($0) }
                         )
                     }
                 }
+                .padding(.leading, 12)
             }
         }
     }
@@ -1822,5 +1842,311 @@ private struct ACPHorizontalChip: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(chipBorder, lineWidth: isActive ? 1.3 : 0.8)
         )
+    }
+}
+
+// MARK: - Unified Collapsible ACP Hub (Slot ⌥1)
+
+@MainActor
+private func acpHubTooltip(for store: StageStore) -> HoverTooltipInfo {
+    let names = store.acpSessions.map(\.agent.displayName).joined(separator: " / ")
+    var detail = "共 \(store.acpSessions.count) 个 ACP 代理（\(names)）· 按 ⌥1 秒切内置 ACP 工作台"
+    if store.acpApprovalCount > 0 {
+        detail = "\(store.acpApprovalCount) 个代理等待审批 · " + detail
+    }
+    return HoverTooltipInfo(title: "ACP AI 工作台 (⌥1)", detail: detail)
+}
+
+private struct ACPCompactHubTile: View {
+    @ObservedObject var store: StageStore
+    let onOpenWorkspace: () -> Void
+    let onToggleExpand: () -> Void
+    let onTooltip: (HoverTooltipInfo?) -> Void
+
+    @State private var isHovered = false
+
+    private var aggState: ACPAgentRunState { store.aggregateACPState }
+    private var isActive: Bool { store.isACPWorkspaceVisible }
+
+    private var tileBG: Color {
+        if isActive { return Color.blue.opacity(0.24) }
+        return isHovered ? Color.white.opacity(0.11) : Color.blue.opacity(0.10)
+    }
+
+    private var tileBorder: Color {
+        if isActive { return Color.blue.opacity(0.85) }
+        if aggState == .needsApproval { return Color.orange.opacity(0.8) }
+        return Color.blue.opacity(0.32)
+    }
+
+    var body: some View {
+        VStack(spacing: 3) {
+            Button(action: onOpenWorkspace) {
+                VStack(spacing: 2) {
+                    ZStack(alignment: .bottomTrailing) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "sparkles.rectangle.stack.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.blue)
+                                .frame(width: 28, height: 28)
+                                .background(Color.blue.opacity(0.18))
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                            Text("⌥1")
+                                .font(.system(size: 6.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 2.5)
+                                .padding(.vertical, 0.5)
+                                .background(Color.blue.opacity(0.92))
+                                .clipShape(Capsule())
+                                .offset(x: 4, y: -3)
+                        }
+
+                        Circle()
+                            .fill(acpDotColor(for: aggState))
+                            .frame(width: 7.5, height: 7.5)
+                            .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                    }
+
+                    Text(store.acpApprovalCount > 0 ? "审批" : "ACP")
+                        .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(store.acpApprovalCount > 0 ? Color.orange : Color.primary.opacity(0.85))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 6)
+                .padding(.bottom, 3)
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onToggleExpand) {
+                HStack(spacing: 2) {
+                    Image(systemName: store.isACPExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                    Text("\(store.acpSessions.count)")
+                        .font(.system(size: 8, weight: .semibold, design: .rounded))
+                }
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 2.5)
+                .background(Color.white.opacity(0.06))
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                onTooltip(hovering ? HoverTooltipInfo(
+                    title: store.isACPExpanded ? "折叠 ACP 代理列表" : "展开 ACP 代理列表",
+                    detail: "展开后可单独查看并直达每个 ACP Agent（共 \(store.acpSessions.count) 个）。"
+                ) : nil)
+            }
+        }
+        .background(tileBG)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(tileBorder, lineWidth: isActive ? 1.4 : 0.9)
+        )
+        .onHover { hovering in
+            isHovered = hovering
+            onTooltip(hovering ? acpHubTooltip(for: store) : nil)
+        }
+    }
+}
+
+private struct ACPExpandedHubCard: View {
+    @ObservedObject var store: StageStore
+    let isNarrow: Bool
+    let onOpenWorkspace: () -> Void
+    let onToggleExpand: () -> Void
+    let onTooltip: (HoverTooltipInfo?) -> Void
+
+    @State private var isHovered = false
+
+    private var aggState: ACPAgentRunState { store.aggregateACPState }
+    private var isActive: Bool { store.isACPWorkspaceVisible }
+
+    private var subtitleText: String {
+        if store.acpApprovalCount > 0 {
+            return "\(store.acpApprovalCount) 个待审批 · \(store.acpSessions.count) 代理"
+        }
+        return "\(store.acpSessions.count) 个代理 · \(store.acpCompactMemory)"
+    }
+
+    private var cardBG: Color {
+        if isActive { return Color.blue.opacity(0.22) }
+        return isHovered ? Color.white.opacity(0.11) : Color.blue.opacity(0.08)
+    }
+
+    private var cardBorder: Color {
+        if isActive { return Color.blue.opacity(0.85) }
+        if aggState == .needsApproval { return Color.orange.opacity(0.75) }
+        return Color.blue.opacity(0.30)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: onOpenWorkspace) {
+                HStack(spacing: 8) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(systemName: "sparkles.rectangle.stack.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.blue)
+                            .frame(width: 28, height: 28)
+                            .background(Color.blue.opacity(0.18))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                        Circle()
+                            .fill(acpDotColor(for: aggState))
+                            .frame(width: 7.5, height: 7.5)
+                            .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text("ACP 工作台")
+                                .font(.system(size: isNarrow ? 12.5 : 13, weight: .semibold))
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text("⌥1")
+                                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(Color.blue.opacity(0.85))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+
+                        Text(subtitleText)
+                            .font(.system(size: 10, design: .rounded))
+                            .foregroundStyle(store.acpApprovalCount > 0 ? Color.orange : Color.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onToggleExpand) {
+                Image(systemName: store.isACPExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 26)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                onTooltip(hovering ? HoverTooltipInfo(
+                    title: store.isACPExpanded ? "折叠 ACP 代理列表" : "展开 ACP 代理列表",
+                    detail: "点击展开或收起各个本地 ACP Agent 子项。"
+                ) : nil)
+            }
+        }
+        .padding(.horizontal, isNarrow ? 8 : 10)
+        .padding(.vertical, 7)
+        .background(cardBG)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: isActive ? 1.3 : 0.9)
+        )
+        .onHover { hovering in
+            isHovered = hovering
+            onTooltip(hovering ? acpHubTooltip(for: store) : nil)
+        }
+    }
+}
+
+private struct ACPHorizontalHubChip: View {
+    @ObservedObject var store: StageStore
+    let isCompact: Bool
+    let onOpenWorkspace: () -> Void
+    let onToggleExpand: () -> Void
+    let onTooltip: (HoverTooltipInfo?) -> Void
+
+    @State private var isHovered = false
+
+    private var aggState: ACPAgentRunState { store.aggregateACPState }
+    private var isActive: Bool { store.isACPWorkspaceVisible }
+
+    private var chipBG: Color {
+        if isActive { return Color.blue.opacity(0.24) }
+        return isHovered ? Color.white.opacity(0.12) : Color.blue.opacity(0.10)
+    }
+
+    private var chipBorder: Color {
+        if isActive { return Color.blue.opacity(0.85) }
+        if aggState == .needsApproval { return Color.orange.opacity(0.8) }
+        return Color.blue.opacity(0.32)
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onOpenWorkspace) {
+                HStack(spacing: 6) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(systemName: "sparkles.rectangle.stack.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.blue)
+                            .frame(width: 26, height: 26)
+                            .background(Color.blue.opacity(0.18))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                        Circle()
+                            .fill(acpDotColor(for: aggState))
+                            .frame(width: 7, height: 7)
+                            .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                    }
+
+                    if !isCompact {
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 4) {
+                                Text("ACP")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text("⌥1")
+                                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 0.5)
+                                    .background(Color.blue.opacity(0.85))
+                                    .clipShape(RoundedRectangle(cornerRadius: 3.5))
+                            }
+                            Text(store.acpApprovalCount > 0 ? "\(store.acpApprovalCount) 待审批" : "\(store.acpSessions.count) 代理")
+                                .font(.system(size: 9.5, design: .rounded))
+                                .foregroundStyle(store.acpApprovalCount > 0 ? Color.orange : Color.secondary)
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onToggleExpand) {
+                Image(systemName: store.isACPExpanded ? "chevron.left" : "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 24)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                onTooltip(hovering ? HoverTooltipInfo(
+                    title: store.isACPExpanded ? "折叠 ACP 代理" : "展开 ACP 代理",
+                    detail: "点击展开或收起各个本地 ACP Agent。"
+                ) : nil)
+            }
+        }
+        .padding(.leading, isCompact ? 5 : 8)
+        .padding(.trailing, 5)
+        .padding(.vertical, 4)
+        .background(chipBG)
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(chipBorder, lineWidth: isActive ? 1.3 : 0.9)
+        )
+        .onHover { hovering in
+            isHovered = hovering
+            onTooltip(hovering ? acpHubTooltip(for: store) : nil)
+        }
     }
 }
