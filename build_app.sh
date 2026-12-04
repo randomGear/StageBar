@@ -37,6 +37,9 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 if [[ -f "$ROOT_DIR/assets/AppIcon.icns" ]]; then
   cp "$ROOT_DIR/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
+if [[ -f "$ROOT_DIR/assets/MenuBarIcon.png" ]]; then
+  cp "$ROOT_DIR/assets/MenuBarIcon.png" "$APP_BUNDLE/Contents/Resources/MenuBarIcon.png"
+fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -58,9 +61,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.7.4</string>
+    <string>0.7.5</string>
     <key>CFBundleVersion</key>
-    <string>12</string>
+    <string>13</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

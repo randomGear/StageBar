@@ -21,6 +21,26 @@ struct VisualEffectBackground: NSViewRepresentable {
     }
 }
 
+struct StageBarBrandMark: View {
+    var size: CGFloat = 16
+
+    var body: some View {
+        if let url = Bundle.main.url(forResource: "MenuBarIcon", withExtension: "png"),
+           let nsImg = NSImage(contentsOf: url) {
+            Image(nsImage: nsImg)
+                .renderingMode(.template)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: size, height: size)
+                .foregroundStyle(.blue)
+        } else {
+            Image(systemName: "square.stack.3d.up.fill")
+                .font(.system(size: size * 0.82, weight: .semibold))
+                .foregroundStyle(.blue)
+        }
+    }
+}
+
 struct FloatingTooltipBubbleView: View {
     let info: HoverTooltipInfo
 
@@ -86,9 +106,7 @@ struct MonitorPanelView: View {
         return HStack(spacing: compact ? 8 : 10) {
             // Left identity + live summary
             HStack(spacing: 6) {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .font(.system(size: compact ? 13 : 14, weight: .semibold))
-                    .foregroundStyle(.blue)
+                StageBarBrandMark(size: compact ? 16 : 18)
 
                 if compact {
                     Text(store.compactTotalMemory)
@@ -255,9 +273,7 @@ struct MonitorPanelView: View {
                 .padding(.bottom, 8)
             } else {
                 HStack(spacing: 4) {
-                    Image(systemName: "square.stack.3d.up.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.blue)
+                    StageBarBrandMark(size: 16)
                     Text("StageBar")
                         .font(.system(size: 13, weight: .semibold))
 
@@ -495,9 +511,7 @@ struct MonitorPanelView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
-                    Image(systemName: "square.stack.3d.up.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.blue)
+                    StageBarBrandMark(size: 16)
                     Text("StageBar")
                         .font(.system(size: 13.5, weight: .semibold))
                 }
