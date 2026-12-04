@@ -144,9 +144,18 @@ open dist/StageBar.app
 
 ```text
 StageBar/
+├── AGENTS.md                            # AI Agent / 贡献者协作规范与避坑指南
 ├── Package.swift                        # SwiftPM 清单
 ├── build_app.sh                         # release 编译、.app 打包与 ad-hoc 签名脚本
+├── package_release.sh                   # .dmg / .zip / SHA256SUMS 打包脚本
+├── install.sh                           # 一键安装脚本
+├── docs/
+│   ├── ARCHITECTURE.md                  # 技术架构、协议与状态存储说明
+│   ├── ROADMAP.md                       # v0.8.0+ 迭代路线图与验收标准
+│   └── APPLE_PRODUCT_REVIEW.md          # Apple HIG 产品评审与 macOS 生态指南
 ├── assets/
+│   ├── AppIcon.icns                     # 应用图标（Apple HIG squircle）
+│   ├── MenuBarIcon.png                  # 菜单栏矢量模板图标
 │   ├── shot-acp-workspace.png           # 左侧精简栏 + 内置 ACP 工作台实图
 │   ├── shot-sidebar-popover.png         # 展开侧边栏 + 菜单栏弹出监控面板实图
 │   └── shot-horizontal-bars.png         # 顶部/底部横向切换条实图
@@ -164,6 +173,16 @@ StageBar/
         ├── ACPWorkspaceView.swift       # 内置原生 ACP 多标签对话与权限审批容器
         └── AddAppSheet.swift            # 运行中 / 已安装应用选择器
 ```
+
+---
+
+## 开发与规划文档
+
+欢迎贡献代码或使用 AI Coding Agent 协作开发，推荐按以下顺序阅读：
+- [AGENTS.md](AGENTS.md) — 构建命令、工程约束、macOS 避坑记录与已否决方案
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 核心模块、ACP v1 协议与 `UserDefaults` 存储规范
+- [docs/ROADMAP.md](docs/ROADMAP.md) — `v0.8.0+` 详细任务清单与验收标准
+- [docs/APPLE_PRODUCT_REVIEW.md](docs/APPLE_PRODUCT_REVIEW.md) — Apple HIG 评审报告与 macOS 分发生态指南
 
 ---
 
