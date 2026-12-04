@@ -85,13 +85,33 @@
 
 ---
 
-## 构建与运行
+## 安装与部署
 
 ### 环境要求
 - macOS 14.0+（Apple Silicon `arm64`）
-- Xcode Command Line Tools（内置 `swiftc` 与 `codesign`）
 
-### 编译打包与启动
+### 方式一：一行命令一键安装（推荐）
+
+自动下载最新 Release、校验 SHA-256、安装到 `/Applications/StageBar.app` 并自动清理未公证隔离属性：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/randomGear/StageBar/main/install.sh | bash
+```
+
+### 方式二：直接下载 `.dmg` / `.zip` 安装包
+
+前往 [GitHub Releases](https://github.com/randomGear/StageBar/releases/latest) 下载：
+- **`StageBar-vX.Y.Z-macos-arm64.dmg`**：双击打开后将 `StageBar.app` 拖入 `Applications` 文件夹；
+- **`StageBar-vX.Y.Z-macos-arm64.zip`**：解压后移入 `/Applications`。
+
+> **首次打开若提示「无法验证开发者 / 已损坏」**（本项目采用本地 ad-hoc 签名，未经过付费 Apple 公证），请在终端执行一次放行命令后即可正常双击打开：
+> ```bash
+> xattr -cr /Applications/StageBar.app
+> ```
+
+### 方式三：从源码本地编译打包
+
+需安装 Xcode Command Line Tools（内置 `swiftc` 与 `codesign`）：
 
 ```bash
 git clone https://github.com/randomGear/StageBar.git
@@ -100,7 +120,11 @@ cd StageBar
 open dist/StageBar.app
 ```
 
-> 编译产物位于 `dist/StageBar.app`，也可直接拖入 `/Applications` 使用。
+如需本地打包 `.dmg` 与 `.zip` 发布产物：
+
+```bash
+./package_release.sh
+```
 
 ---
 

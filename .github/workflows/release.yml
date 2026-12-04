@@ -1,0 +1,51 @@
+name: Release macOS Package
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.7.1)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build StageBar.app
+        run: |
+          chmod +x build_app.sh package_release.sh
+          ./build_app.sh
+          codesign --verify --deep --strict dist/StageBar.app
+
+      - name: Package DMG, ZIP and SHA256SUMS
+        run: |
+          ./package_release.sh "${{ steps.meta.outputs.tag }}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: StageBar ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/StageBar-${{ steps.meta.outputs.tag }}-macos-arm64.dmg
+            dist/StageBar-${{ steps.meta.outputs.tag }}-macos-arm64.zip
+            dist/SHA256SUMS.txt
