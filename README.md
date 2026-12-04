@@ -8,7 +8,9 @@
 ![Protocol](https://img.shields.io/badge/ACP-v1%20JSON--RPC%202.0-10A37F?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
-![StageBar Preview](assets/preview.jpg)
+![StageBar 左侧精简图标栏 + 内置 ACP 工作台](assets/shot-acp-workspace.png)
+
+> 左侧 `58px` 精简图标栏 + 右侧内置原生 ACP 工作台（支持多 Agent 标签、工具调用、交互式权限审批与子进程 RAM/CPU 监控）
 
 ---
 
@@ -50,6 +52,11 @@
 | **Kimi CLI** | `kimi` | `acp` |
 
 ### 2. 四向边缘停靠 + 自动避让剩余工作区
+
+![StageBar 展开侧边栏与菜单栏弹出监控面板](assets/shot-sidebar-popover.png)
+
+![StageBar 顶部与底部横向切换条](assets/shot-horizontal-bars.png)
+
 - **单图标动态方向菜单**：一个按钮自动展示当前停靠方向，点击弹出菜单在 **左侧 / 右侧 / 顶部 / 底部 / 菜单栏弹出** 五种形态间一键切换。
 - **精简纯图标 / 展开详情双模式**：
   - 左侧 / 右侧：`58px` 纯图标精简栏 ↔ `232px` 详情侧边栏；
@@ -111,7 +118,9 @@ StageBar/
 ├── Package.swift                        # SwiftPM 清单
 ├── build_app.sh                         # release 编译、.app 打包与 ad-hoc 签名脚本
 ├── assets/
-│   └── preview.jpg                      # 概念预览图
+│   ├── shot-acp-workspace.png           # 左侧精简栏 + 内置 ACP 工作台实图
+│   ├── shot-sidebar-popover.png         # 展开侧边栏 + 菜单栏弹出监控面板实图
+│   └── shot-horizontal-bars.png         # 顶部/底部横向切换条实图
 └── Sources/StageBar/
     ├── StageBarApp.swift                # 应用入口、四向停靠面板、ACP 工作台窗口与悬浮气泡
     ├── StageStore.swift                 # 全局状态管理、定时监控调度与 ACP 会话编排

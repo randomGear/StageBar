@@ -482,17 +482,13 @@ struct MonitorPanelView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                 }
 
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Circle()
                         .fill(Color.green.opacity(0.9))
                         .frame(width: 6, height: 6)
-                    Text("\(store.runningCount)/\(store.managedApps.count)")
-                    Text("·")
-                        .foregroundStyle(.tertiary)
-                    Text(store.formattedTotalMemory)
-                    Text("·")
-                        .foregroundStyle(.tertiary)
-                    Text("CPU \(store.formattedTotalCPU)")
+                    Text("\(store.runningCount)/\(store.managedApps.count) · \(store.compactTotalMemory) · \(store.formattedTotalCPU)")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .font(.system(size: 11, weight: .medium, design: .rounded))
                 .foregroundStyle(.secondary)

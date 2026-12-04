@@ -387,7 +387,7 @@ private struct ACPActiveSessionPane: View {
                 Spacer()
                 ForEach(perm.options) { opt in
                     let isAllow = opt.kind.contains("allow") || opt.optionId.lowercased().contains("allow")
-                    let isOnce = opt.kind == "allow_once" || opt.optionId.lowercased().contains("once")
+                    let isOnce = opt.kind == "allow_once" || (isAllow && opt.optionId.lowercased().contains("once"))
                     Button(opt.name) {
                         session.respondToPermission(opt)
                     }
