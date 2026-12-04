@@ -22,6 +22,7 @@ final class StageStore: ObservableObject {
     @Published var frontmostBundleID: String?
     @Published var searchText: String = ""
     @Published var selectedIndex: Int = 0
+    @Published var recentSpaceSwitchWarning: String? = nil
 
     var workspaceRectProvider: (() -> NSRect)?
     var onDockLayoutChanged: (() -> Void)?
@@ -35,6 +36,10 @@ final class StageStore: ObservableObject {
     private let monitorQueue = DispatchQueue(label: "com.stagebar.monitor", qos: .utility)
     private var monitorTimer: Timer?
     private var isSampling = false
+
+    private var knownOnCurrentSpaceBundleIDs = Set<String>()
+    private var lastStageBarSwitch: (appName: String, timestamp: Date)? = nil
+    private var warningClearWorkItem: DispatchWorkItem? = nil
 
     private var usageToday: [String: TimeInterval] = [:]
     private var usageDateKey: String = AppStorage.todayKey()
@@ -147,6 +152,16 @@ final class StageStore: ObservableObject {
         }
     }
 
+    var onCurrentSpaceCount: Int {
+        managedApps.filter { app in
+            spaceStatusByBundleID[app.bundleIdentifier] == .onCurrentSpace
+        }.count
+    }
+
+    var allRunningOnCurrentSpace: Bool {
+        runningCount > 0 && offSpaceApps.isEmpty
+    }
+
     var runningCount: Int {
         managedApps.filter { metricsByBundleID[$0.bundleIdentifier]?.isRunning == true }.count
     }
@@ -220,6 +235,7 @@ final class StageStore: ObservableObject {
 
     func selectApp(_ app: ManagedApp) {
         onTooltipChanged?(nil)
+        lastStageBarSwitch = (app.name, Date())
         if focusMode && isACPWorkspaceVisible {
             onHideACPWorkspace?()
         }
@@ -508,7 +524,23 @@ final class StageStore: ObservableObject {
     }
 
     func refreshSpaceStatuses() {
-        spaceStatusByBundleID = WindowController.detectSpaceStatuses(for: managedApps)
+        let detected = WindowController.detectSpaceStatuses(
+            for: managedApps,
+            knownOnCurrentSpace: knownOnCurrentSpaceBundleIDs
+        )
+        for (bid, status) in detected {
+            if status == .onCurrentSpace {
+                knownOnCurrentSpaceBundleIDs.insert(bid)
+            } else if status == .onOtherSpace || status == .inNativeFullScreen || status == .notRunning {
+                knownOnCurrentSpaceBundleIDs.remove(bid)
+            }
+        }
+        spaceStatusByBundleID = detected
+    }
+
+    func dismissSpaceSwitchWarning() {
+        warningClearWorkItem?.cancel()
+        recentSpaceSwitchWarning = nil
     }
 
     private func notifyMenuBar() {
@@ -546,7 +578,21 @@ final class StageStore: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshSpaceStatuses()
+                guard let self else { return }
+                self.knownOnCurrentSpaceBundleIDs.removeAll()
+                if let recent = self.lastStageBarSwitch,
+                   Date().timeIntervalSince(recent.timestamp) <= 1.4 {
+                    self.recentSpaceSwitchWarning = "刚才发生了切桌面：「\(recent.appName)」在别的桌面，点「一键收拢」可归到同一桌面"
+                    self.warningClearWorkItem?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        Task { @MainActor [weak self] in
+                            self?.recentSpaceSwitchWarning = nil
+                        }
+                    }
+                    self.warningClearWorkItem = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: work)
+                }
+                self.refreshSpaceStatuses()
             }
         }
 

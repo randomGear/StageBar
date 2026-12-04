@@ -156,10 +156,24 @@ struct MonitorPanelView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 7))
                 .onHover { hovering in
                     store.showTooltip(hovering ? HoverTooltipInfo(
-                        title: "一键收拢其它桌面应用",
-                        detail: "检测到 \(store.offSpaceApps.count) 个受管应用不在当前桌面，点击礼貌重启并收拢到此桌面。"
+                        title: "检测到 \(store.offSpaceApps.count) 个应用在其它桌面",
+                        detail: "不在同一桌面的应用切换时会触发 macOS 滑屏动画。点击此处可一键礼貌重启并收拢到当前桌面。"
                     ) : nil)
                 }
+            } else if store.allRunningOnCurrentSpace {
+                Text("同桌面")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.green.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .onHover { hovering in
+                        store.showTooltip(hovering ? HoverTooltipInfo(
+                            title: "✓ 所有已运行应用均在当前桌面",
+                            detail: "同桌面切换不会触发 macOS 滑屏动画。"
+                        ) : nil)
+                    }
             }
 
             Divider()
@@ -327,6 +341,44 @@ struct MonitorPanelView: View {
                 }
             }
 
+            if let warning = store.recentSpaceSwitchWarning {
+                if compact {
+                    Button {
+                        store.dismissSpaceSwitchWarning()
+                    } label: {
+                        Text("切屏!")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.16))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 5)
+                    .onHover { hovering in
+                        store.showTooltip(hovering ? HoverTooltipInfo(title: "检测到刚才发生了桌面切换", detail: warning) : nil)
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.left.arrow.right.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                        Text(warning)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                }
+            }
+
             if !store.offSpaceApps.isEmpty {
                 if compact {
                     Button {
@@ -353,6 +405,40 @@ struct MonitorPanelView: View {
                     offSpaceBanner
                         .padding(.horizontal, 10)
                         .padding(.bottom, 6)
+                }
+            } else if store.allRunningOnCurrentSpace {
+                if compact {
+                    Text("同屏")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.green)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 3.5)
+                        .background(Color.green.opacity(0.13))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 6)
+                        .onHover { hovering in
+                            store.showTooltip(hovering ? HoverTooltipInfo(
+                                title: "✓ 全部在当前桌面",
+                                detail: "当前运行的 \(store.runningCount) 个受管应用都在同一个桌面，切换不会滑屏。"
+                            ) : nil)
+                        }
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.green)
+                        Text("全部在当前桌面（零滑屏切换）")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.green)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.green.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
                 }
             }
 
@@ -1105,7 +1191,16 @@ private struct CompactEdgeAppTile: View {
             ? ["内存 \(metrics.formattedMemory)", "CPU \(metrics.formattedCPU)"]
             : ["未运行"]
         if !metrics.formattedDuration.isEmpty { parts.append("今日 \(metrics.formattedDuration)") }
-        if metrics.spaceStatus == .onOtherSpace { parts.append("在其它桌面（右键可收拢）") }
+        switch metrics.spaceStatus {
+        case .onCurrentSpace:
+            parts.append("✓ 当前桌面（同桌面瞬切）")
+        case .onOtherSpace:
+            parts.append("⚠️ 在其它桌面（点击会切桌面，右键可收拢）")
+        case .inNativeFullScreen:
+            parts.append("⚠️ 原生全屏独立桌面（点击或右键可退全屏）")
+        default:
+            break
+        }
         switch ACPDiscovery.classifyNativeApp(app) {
         case .acpClient(let label):
             parts.append("[\(label)]")
@@ -1147,9 +1242,9 @@ private struct CompactEdgeAppTile: View {
             }
 
             if metrics.isRunning {
-                Text(metrics.compactMemory)
-                    .font(.system(size: 8.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(memColor)
+                Text(isOffSpace ? "异屏" : metrics.compactMemory)
+                    .font(.system(size: 8.5, weight: isOffSpace ? .bold : .medium, design: .rounded))
+                    .foregroundStyle(isOffSpace ? Color.orange : memColor)
                     .lineLimit(1)
             }
         }

@@ -25,9 +25,13 @@ final class WindowController {
     }
 
     /// Detects whether each managed app has windows on the current Space, another Space, or native Full-Screen.
-    static func detectSpaceStatuses(for managedApps: [ManagedApp]) -> [String: AppSpaceStatus] {
-        let onScreenPids = normalWindowPIDs(options: [.optionOnScreenOnly, .excludeDesktopElements])
-        let allWindowPids = normalWindowPIDs(options: [.optionAll, .excludeDesktopElements])
+    /// `knownOnCurrentSpace` remembers apps that were confirmed on the active Space before Focus Mode hid them.
+    static func detectSpaceStatuses(
+        for managedApps: [ManagedApp],
+        knownOnCurrentSpace: Set<String> = []
+    ) -> [String: AppSpaceStatus] {
+        let onScreenPids = normalWindowPIDs(options: [.optionOnScreenOnly, .excludeDesktopElements], requireOnScreenFlag: true)
+        let allWindowPids = normalWindowPIDs(options: [.optionAll, .excludeDesktopElements], requireOnScreenFlag: false)
         let axTrusted = isAccessibilityTrusted()
 
         var result: [String: AppSpaceStatus] = [:]
@@ -40,7 +44,11 @@ final class WindowController {
             }
 
             if primary.isHidden {
-                result[app.bundleIdentifier] = .hiddenOrNoWindow
+                if knownOnCurrentSpace.contains(app.bundleIdentifier) {
+                    result[app.bundleIdentifier] = .onCurrentSpace
+                } else {
+                    result[app.bundleIdentifier] = .hiddenOrNoWindow
+                }
                 continue
             }
 
@@ -143,7 +151,7 @@ final class WindowController {
     /// Fits all managed apps currently visible on the active Space into `workspaceRect` so none overlap StageBar.
     static func fitAllVisibleManagedApps(_ managedApps: [ManagedApp], to workspaceRect: NSRect) {
         guard isAccessibilityTrusted() else { return }
-        let onScreenPids = normalWindowPIDs(options: [.optionOnScreenOnly, .excludeDesktopElements])
+        let onScreenPids = normalWindowPIDs(options: [.optionOnScreenOnly, .excludeDesktopElements], requireOnScreenFlag: true)
         for app in managedApps {
             let instances = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleIdentifier)
             guard !instances.isEmpty else { continue }
@@ -298,7 +306,7 @@ final class WindowController {
         )
     }
 
-    private static func normalWindowPIDs(options: CGWindowListOption) -> Set<pid_t> {
+    private static func normalWindowPIDs(options: CGWindowListOption, requireOnScreenFlag: Bool) -> Set<pid_t> {
         guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
@@ -308,9 +316,18 @@ final class WindowController {
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t else {
                 continue
             }
+            // Ignore invisible / transparent overlay windows (common in Electron / Chrome / WeChat)
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.05 {
+                continue
+            }
+            if requireOnScreenFlag {
+                if let onScreen = info[kCGWindowIsOnscreen as String] as? Bool, !onScreen {
+                    continue
+                }
+            }
             if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                let rect = CGRect(dictionaryRepresentation: boundsDict),
-               rect.width >= 120 && rect.height >= 120 {
+               rect.width >= 200 && rect.height >= 160 {
                 pids.insert(pid)
             }
         }
