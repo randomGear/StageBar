@@ -1,4 +1,8 @@
-# StageBar
+<p align="center">
+  <img src="assets/icon.png" width="96" height="96" alt="StageBar Icon" />
+</p>
+
+<h1 align="center">StageBar</h1>
 
 > 极简 macOS **混合 AI 工作台 & 原生应用四向停靠切换栏**  
 > 纯原生 Swift / AppKit / SwiftUI 打造，零第三方依赖，支持 **ACP（Agent Client Protocol）** 原生内置对话容器与进程树级资源监控。
