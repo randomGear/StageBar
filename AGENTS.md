@@ -41,12 +41,52 @@ open dist/StageBar.app
 scripts/setup_signing_cert.sh
 ```
 
-**发版流程（当用户明确要求发新版时）**：
-1. 更新 `build_app.sh` 中的 `CFBundleShortVersionString`（如 `0.9.0`）与递增 `CFBundleVersion`（如 `16`）。
-2. 如新增了系统框架（例如 `ServiceManagement`），必须在 `build_app.sh` 的 `swiftc` 参数中显式加上 `-framework ServiceManagement`（并同步到 `Package.swift`）。
-3. 运行 `./build_app.sh && codesign --verify --deep --strict dist/StageBar.app` 确保 **0 错误、0 警告**。
-4. `git commit` → `git tag v0.9.0` → `git push origin main --tags`（推送 `v*` tag 会自动触发 `.github/workflows/release.yml` 在 `macos-15` 上构建并发布 GitHub Release）。
-5. **Release 的签名身份必须与用户已安装版本保持一致**，否则应用内更新会弹「签名身份有变化」确认框、确认后权限需要重新授予。要在 CI 上发签名版，先在仓库 Secrets 配置 `SIGN_CERT_BASE64` / `SIGN_CERT_PASSWORD` / `SIGN_IDENTITY`（生成方法见 `scripts/setup_signing_cert.sh` 末尾说明）；未配置时工作流自动退回 ad-hoc，不会失败。**任何证书私钥（`.p12` / `.pem` / `.key`）严禁提交进仓库**（`.gitignore` 已忽略）。
+**发版流程（当用户明确要求发新版时；`v0.8.0` 已按此流程实测走通）**：
+
+*A. 一次性准备（已在本机与仓库完成，换机器 / 换证书时才需要重做）*
+
+1. **本机证书**：`SIGN_P12_OUT=~/.stagebar-signing.p12 scripts/setup_signing_cert.sh` 生成 10 年期自签名证书「StageBar Dev Signer」并信任用于代码签名；`./build_app.sh` 之后会自动检测到它（输出 `identity: StageBar Dev Signer (from login keychain)`）。证书已存在时脚本不做任何改动，`--force` 才重新生成。
+2. **`.p12` 的密码**：脚本把它写进 `~/.stagebar-signing.p12.password`，并在**输出的最末尾**单独打印。**务必保存**：`.p12` 生成后无法改密码，密码丢了只能 `--force` 重新生成证书，所有已安装用户都要重新授权一次。
+3. **CI Secrets**（仓库 Settings → Secrets and variables → Actions，三个都要）：`SIGN_CERT_BASE64`（`base64 -i ~/.stagebar-signing.p12`）、`SIGN_CERT_PASSWORD`（即 `.password` 文件的内容）、`SIGN_IDENTITY`（`StageBar Dev Signer`）。用 `gh` 一次性配好，密码不需要经手：
+   ```bash
+   printf '%s' "$(base64 -i ~/.stagebar-signing.p12)" | gh secret set SIGN_CERT_BASE64 --repo randomGear/StageBar
+   gh secret set SIGN_CERT_PASSWORD --repo randomGear/StageBar < ~/.stagebar-signing.p12.password
+   gh secret set SIGN_IDENTITY --repo randomGear/StageBar --body "StageBar Dev Signer"
+   ```
+   **这三个 Secret 含私钥，上传前必须征得仓库所有者同意。** 未配置时 Release 工作流自动退回 ad-hoc 签名，不会失败。
+
+*B. 每次发版*
+
+1. **先改版本号**：`build_app.sh` 中的 `CFBundleShortVersionString` 与递增的 `CFBundleVersion`。**CI 不会从标签推版本号**——标签是 `v0.9.0` 而文件里还是 `0.8.0`，已安装 `0.8.0` 的用户不会被提示更新。
+2. 如新增了系统框架，在 `build_app.sh` 的 `swiftc` 参数里显式加上 `-framework X`（并同步到 `Package.swift`）。
+3. 本地验证：`./build_app.sh && codesign --verify --deep --strict dist/StageBar.app` 确保 **0 错误、0 警告**，且输出里的 `identity:` 是 `StageBar Dev Signer`（**不是** ad-hoc——这通常意味着本机证书或信任丢了）。
+4. `git commit` → `git tag vX.Y.Z` → `git push origin main --tags`。推送 `v*` tag 会触发 `.github/workflows/release.yml` 在 `macos-15` 上构建并用 Secret 里的证书签名。
+5. 盯 CI：`gh run watch --repo randomGear/StageBar`（约 1.5 分钟）。失败时看日志：`gh run view <run-id> --repo randomGear/StageBar --log-failed`。
+6. 核对 Release：`gh release view vX.Y.Z --repo randomGear/StageBar` 应有三个产物——`StageBar-vX.Y.Z-macos-arm64.zip`、`.dmg`、`SHA256SUMS.txt`。应用内更新按 ZIP 的资产名取包并核对 `SHA256SUMS.txt`，**这三个文件名不可改**。
+
+*C. 验证签名版确实发布成功*（CI 日志会把身份名显示成 `***`，所以要下载下来看）
+
+```bash
+D=$(mktemp -d) && gh release download vX.Y.Z --repo randomGear/StageBar --pattern '*.zip' --pattern SHA256SUMS.txt --dir "$D" \
+  && (cd "$D" && grep 'macos-arm64.zip' SHA256SUMS.txt | shasum -a 256 -c -) \
+  && ditto -x -k "$D"/StageBar-v*-macos-arm64.zip "$D/x" \
+  && codesign --verify --deep --strict "$D/x/StageBar.app" \
+  && codesign -dv --verbose=2 "$D/x/StageBar.app" 2>&1 | grep Authority=
+```
+最后一行应是 `Authority=StageBar Dev Signer`；没有 `Authority=` 行就是 ad-hoc。
+
+*D. 排障（都是实际踩过的）*
+
+| 现象 | 原因 | 处理 |
+| :--- | :--- | :--- |
+| CI 在「Prepare code-signing identity」失败，`SecKeychainItemImport: MAC verification failed during PKCS12 import (wrong password?)` | `SIGN_CERT_PASSWORD` 与 `.p12` 不匹配（不是文件损坏） | 用 `.password` 文件重设该 Secret，再 `gh run rerun <run-id> --repo randomGear/StageBar --failed`；标签和提交不用动 |
+| CI 在同一处的 `no identity found` / 「不是有效的代码签名身份」 | Secret 里的 `.p12` 与 `SIGN_IDENTITY` 不匹配，或证书没有代码签名扩展用途 | 重新生成证书并重传三个 Secret |
+| 本地 `./build_app.sh` 输出 `Ad-hoc signing` 与提示 | 钥匙串里没有受信任的 `StageBar Dev Signer` | `security find-identity -v -p codesigning` 查看；重跑 `scripts/setup_signing_cert.sh`。登录钥匙串文件丢失后需**注销重新登录**让系统重建它，不要 `security create-keychain` 手动建 |
+| 应用内更新弹「签名身份有变化」 | Release 的签名身份与已安装版本不同（Secret 被删、或 `--force` 换过证书） | 这是预期的保护。继续更新后需重新授予辅助功能 / 屏幕录制 |
+| `gh: command not found` / `brew: command not found`，但文件明明在 `/opt/homebrew/bin` | `~/.zprofile` 丢失，`PATH` 里没有 Homebrew | 新建 `~/.zprofile`，内容一行：`eval "$(/opt/homebrew/bin/brew shellenv)"`，然后**重开终端** |
+| `git push` 报 `could not read Username` | git 没有凭据助手（`gh` 的凭据存放在钥匙串里） | `gh auth login`（如已掉登录）→ `gh auth setup-git` |
+
+**E. 安全红线**：任何证书私钥（`.p12` / `.pem` / `.key` / `.password`）严禁提交进仓库（`.gitignore` 已忽略）；不要读取、打印或把私钥内容贴进对话 / 日志。**证书丢失 = 所有用户权限重置**，所以要同时保留钥匙串里的身份和导出的 `.p12`（含密码）两份。
 
 ---
 
@@ -127,6 +167,8 @@ scripts/setup_signing_cert.sh
 
 `v0.8.0`（Build 15）已于 2026-12-05 打包发布，包含 **P0-1 / P0-2 / P0-3**（状态注记见 [docs/ROADMAP.md](docs/ROADMAP.md)，实现说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §2.3–2.9）、原属 `v0.9.0` 但提前实现的 **P1-0（全桌面运行中抽屉）**（ROADMAP 的 P1-0 状态注记、ARCHITECTURE §2.11），以及路线图之外新增的 **受管应用拖拽排序**（ARCHITECTURE §2.13）、**应用切换过场动画**（§2.12）、**固定自签名证书 + 应用内自动更新**（§2.14 与第 3 节）。接手时**不要重做这些**，按以下顺序推进：
 
-1. **真机验收（最高优先级）**：以下项目只能通过安装到 `/Applications` 后人工操作确认——浅色 / 深色 / 各强调色下的实际观感与半透明效果；`⌘,` 偏好设置窗口、`⌘W`、⌘C / ⌘V；「开机自动启动」在 Release 构建上的登记结果；真实熄屏 / 锁屏后轮询是否暂停；切换修饰键方案后的实际按键行为；「全桌面运行中」抽屉的滑出动画、点击外部与 `Esc` 收起、接管 / 收拢 / 忽略的实际效果；真实拖拽排序手势与过场动画观感；**应用内更新的完整链路**（真实 GitHub Release 下载 → 替换 → 重启；签名身份变化时的 `NSAlert` 确认框；在挂载的 DMG 里运行时的拦截提示）与 **`scripts/setup_signing_cert.sh` 在登录钥匙串上的实际效果**（系统可能弹出授权窗口；之后重新编译是否保留辅助功能 / 屏幕录制权限）。离线 harness 无法覆盖这些：它没有 Screen Recording 权限、不能改系统信任设置、也不会真的替换 `/Applications` 里的应用。
-2. **发版**：仅当用户明确要求发新版时，按第 2 节「发版流程」递增 `build_app.sh` 的版本号与 Build（下一版为 `0.9.0` / Build `16`）。
+1. **真机验收（最高优先级）**：以下项目只能通过安装到 `/Applications` 后人工操作确认——浅色 / 深色 / 各强调色下的实际观感与半透明效果；`⌘,` 偏好设置窗口、`⌘W`、⌘C / ⌘V；「开机自动启动」在 Release 构建上的登记结果；真实熄屏 / 锁屏后轮询是否暂停；切换修饰键方案后的实际按键行为；「全桌面运行中」抽屉的滑出动画、点击外部与 `Esc` 收起、接管 / 收拢 / 忽略的实际效果；真实拖拽排序手势与过场动画观感。
+   **已在真机验证（2026-12-05，`v0.8.0` 发布时）**：`scripts/setup_signing_cert.sh` 在登录钥匙串上的实际效果（会弹系统授权窗口）；CI 签名版发布全流程；**应用内更新主链路**——`/Applications` 里装 0.7.6（证书签名）→「立即更新到 v0.8.0」→ 从 GitHub Release 下载 → 校验 → 替换 → 自动重启，装上的二进制与 Release 的 CDHash 一致，同一张证书时不弹确认框。
+   **仍未在真机验证**：签名身份变化时的 `NSAlert` 确认框（ad-hoc → 证书、或用户点「取消」的分支，只在离线 harness 里用注入的闭包测过）；在挂载的 DMG / App Translocation 里运行时的拦截提示；更新后辅助功能 / 屏幕录制开关是否确实保持开启（TCC 数据库受保护，无法用脚本读取，需要人工看一眼系统设置）。离线 harness 覆盖不了这些：它没有 Screen Recording 权限、不能改系统信任设置、也不会真的替换 `/Applications` 里的应用。
+2. **发版**：仅当用户明确要求发新版时，按第 2 节「发版流程」走（已随 `v0.8.0` 实测）：先递增 `build_app.sh` 的版本号与 Build（下一版为 `0.9.0` / Build `16`），再提交、打标签、推送，然后核对 Release 产物的签名。
 3. **之后进入 [docs/ROADMAP.md](docs/ROADMAP.md) 的 Milestone 2（P1）**，从 P1-1 首次启动引导开始。

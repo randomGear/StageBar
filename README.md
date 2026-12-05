@@ -146,18 +146,21 @@ open dist/StageBar.app
 默认的 Ad-hoc 签名每次重新编译后签名身份都会变，macOS 会随之重置辅助功能 / 屏幕录制授权。生成一张固定的自签名代码签名证书后，`build_app.sh` 会自动检测并使用它，重新编译或应用内更新都不再丢权限：
 
 ```bash
-scripts/setup_signing_cert.sh                 # 生成「StageBar Dev Signer」并导入登录钥匙串
-./build_app.sh                                # 自动检测到该证书；首次签名若弹钥匙串授权请点「始终允许」
+SIGN_P12_OUT=~/.stagebar-signing.p12 scripts/setup_signing_cert.sh   # 生成「StageBar Dev Signer」并导入登录钥匙串
+./build_app.sh                                                        # 自动检测到该证书；首次签名若弹钥匙串授权请点「始终允许」
 ```
 
-同一张证书也可以给 GitHub Actions 发布签名版使用：
+脚本会把 `.p12` 的密码保存在 `~/.stagebar-signing.p12.password`，并在输出的**最末尾**单独打印一次。**请立即保存**：`.p12` 生成后无法改密码，密码丢了只能 `--force` 重新生成证书，所有已安装的用户都要重新授权。
+
+同一张证书也给 GitHub Actions 发布签名版使用。在仓库 Settings → Secrets and variables → Actions 配置三个 Secret（用 `gh` 可以一次配好，密码不需要经手）：
 
 ```bash
-SIGN_P12_OUT=~/stagebar-signing.p12 scripts/setup_signing_cert.sh --force
-base64 -i ~/stagebar-signing.p12 | pbcopy     # → Secret SIGN_CERT_BASE64
+printf '%s' "$(base64 -i ~/.stagebar-signing.p12)" | gh secret set SIGN_CERT_BASE64 --repo randomGear/StageBar
+gh secret set SIGN_CERT_PASSWORD --repo randomGear/StageBar < ~/.stagebar-signing.p12.password
+gh secret set SIGN_IDENTITY --repo randomGear/StageBar --body "StageBar Dev Signer"
 ```
 
-再配置 Secret `SIGN_CERT_PASSWORD`（脚本打印的 `.p12` 密码）与 `SIGN_IDENTITY`（`StageBar Dev Signer`）。未配置这些 Secret 时 Release 工作流自动退回 Ad-hoc 签名，不会失败。**`.p12` 含私钥，已被 `.gitignore` 忽略，切勿提交。**
+未配置这些 Secret 时 Release 工作流自动退回 Ad-hoc 签名，不会失败。**`.p12` 和 `.password` 含私钥，已被 `.gitignore` 忽略，切勿提交。** 完整的发版步骤与排障见 [AGENTS.md](AGENTS.md) 第 2 节。
 
 ---
 
