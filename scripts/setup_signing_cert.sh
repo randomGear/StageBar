@@ -15,10 +15,11 @@
 #   SIGN_KEYCHAIN            目标钥匙串路径（默认 login.keychain-db）
 #   SIGN_KEYCHAIN_PASSWORD   非登录钥匙串的密码；提供后会写入分区列表，codesign 取用私钥时不再弹窗
 #   SIGN_CERT_DAYS           有效期天数（默认 3650）
-#   SIGN_P12_OUT             若设置，把导出的 .p12 复制到该路径（默认随临时目录删除，私钥不落盘）
+#   SIGN_P12_OUT             若设置，把导出的 .p12 复制到该路径（默认随临时目录删除，私钥不落盘）；
+#                            .p12 的密码同时写入 <该路径>.password（权限 600），并在输出末尾单独打印
 #   SIGN_SKIP_TRUST          设为 1 时跳过「信任用于代码签名」
 #
-# 私钥只存在于钥匙串与（可选的）SIGN_P12_OUT 文件里；.p12 / .pem / .key 已被 .gitignore 忽略，切勿提交。
+# 私钥只存在于钥匙串与（可选的）SIGN_P12_OUT 文件里；.p12 / .pem / .key / .password 已被 .gitignore 忽略，切勿提交。
 
 set -euo pipefail
 
@@ -159,13 +160,18 @@ else
 fi
 
 # ── 可选：保留 .p12 供 CI 使用 ───────────────────────────────────────────
+PASSWORD_FILE=""
 if [[ -n "$P12_OUT" ]]; then
   mkdir -p "$(dirname "$P12_OUT")"
   cp "$P12_FILE" "$P12_OUT"
   chmod 600 "$P12_OUT"
-  echo "==> 已导出 .p12（权限 600）：$P12_OUT"
-  echo "    .p12 密码：$P12_PASSWORD"
-  echo "    这个文件含私钥，请妥善保存，不要提交进仓库。"
+  # 密码同时存成 .p12 旁边的文件：终端输出一滚就没了，这个文件还在。
+  # （p12 一旦生成就无法改密码，找不回密码只能重新生成证书——代价是已安装的用户要重新授权。）
+  PASSWORD_FILE="${P12_OUT}.password"
+  printf '%s\n' "$P12_PASSWORD" > "$PASSWORD_FILE"
+  chmod 600 "$PASSWORD_FILE"
+  echo "==> 已导出 .p12（权限 600）：${P12_OUT}"
+  echo "    密码同时保存在：${PASSWORD_FILE}"
 fi
 
 cat <<EOF
@@ -176,9 +182,55 @@ cat <<EOF
 
  GitHub Actions 发布签名版（仓库 Settings → Secrets and variables → Actions）：
    SIGN_CERT_BASE64    base64 -i <上面导出的 .p12> | pbcopy
-   SIGN_CERT_PASSWORD  导出 .p12 时打印的密码
+   SIGN_CERT_PASSWORD  见下方「.p12 密码」
    SIGN_IDENTITY       StageBar Dev Signer
    配好后给仓库打 v* 标签，release.yml 会用这张证书签名 Release 产物；
    没有配置这些 Secret 时，工作流自动退回 ad-hoc 签名，不会失败。
 ──────────────────────────────────────────────────────────────────────
 EOF
+
+# ── .p12 密码：放在全部输出的最后，单独成块 ──────────────────────────────
+# 这个密码只在这里打印一次。之前它夹在上面的说明文字中间，很容易被略过去，
+# 而 .p12 的密码找不回就只能重新生成证书。
+if [[ -n "$P12_OUT" ]]; then
+  # 右边框按显示宽度补齐（中文占 2 列），路径和密码的长度都是变化的
+  BOX_INNER=70 BOX_PASSWORD="$P12_PASSWORD" BOX_FILE="$PASSWORD_FILE" /usr/bin/python3 -I -c '
+import os, unicodedata
+inner = int(os.environ["BOX_INNER"])
+def width(text):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+def line(text):
+    return "│  " + text + " " * max(0, inner - 2 - width(text)) + "│"
+bar = "┌" + "─" * inner + "┐"
+note = "只显示这一次，请立即保存"
+path = "已写入 " + os.environ["BOX_FILE"]
+# 路径可能很长：放得下就并成一行，放不下就把路径单独放一行
+together = note + "（" + path + "）"
+print()
+print(bar)
+print(line("GitHub Actions 的 SIGN_CERT_PASSWORD 就是下面这一行："))
+print(line(""))
+print(line("    " + os.environ["BOX_PASSWORD"]))
+print(line(""))
+if width(together) <= inner - 2:
+    print(line(together))
+else:
+    print(line(note))
+    # 单独一行还放不下（很深的目录）就按框宽折行
+    prefix = "    "
+    rest = path
+    while width(rest) > inner - 2 - width(prefix):
+        cut = 0
+        acc = 0
+        for index, char in enumerate(rest):
+            acc += width(char)
+            if acc > inner - 2 - width(prefix):
+                break
+            cut = index + 1
+        print(line(prefix + rest[:cut]))
+        rest = rest[cut:]
+        prefix = "    "
+    print(line(prefix + rest))
+print("└" + "─" * inner + "┘")
+'
+fi

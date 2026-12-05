@@ -11,6 +11,7 @@ dist/
 *.pem
 *.key
 *.keychain-db
+*.password
 
 # macOS system files
 .DS_Store
