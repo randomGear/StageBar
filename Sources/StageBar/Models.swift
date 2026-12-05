@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 
 struct ManagedApp: Identifiable, Codable, Equatable, Hashable {
     var id: String { bundleIdentifier }
@@ -16,6 +17,40 @@ struct ManagedApp: Identifiable, Codable, Equatable, Hashable {
         }
         return NSWorkspace.shared.icon(for: .applicationBundle)
     }
+}
+
+/// 「全桌面运行中」抽屉里的未接管应用：正在运行、但既不在主列表也不在忽略列表里的常规应用。
+struct UnmanagedRunningApp: Identifiable, Equatable {
+    var id: String { bundleIdentifier }
+    let bundleIdentifier: String
+    var name: String
+    var appPath: String
+
+    /// 复用 `ProcessMonitor` 与 `WindowController` 既有的 `ManagedApp` 接口，避免再写一套采样 / 探测逻辑。
+    var asManaged: ManagedApp {
+        ManagedApp(bundleIdentifier: bundleIdentifier, name: name, appPath: appPath)
+    }
+
+    var icon: NSImage {
+        asManaged.icon
+    }
+}
+
+/// 未接管应用的 AX 细节（由后台队列探测，见 `WindowController.axSpaceDetails`）。
+struct UnmanagedSpaceDetail: Equatable, Sendable {
+    /// 探测时的主进程 PID；应用重启后结果即失效。
+    let pid: pid_t
+    let isFullScreen: Bool
+    let allStandardMinimized: Bool
+}
+
+/// 「全桌面运行中」抽屉的筛选方式。
+enum RunningDrawerFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case offSpace = "仅异屏"
+    case byMemory = "按内存排序"
+
+    var id: String { rawValue }
 }
 
 enum AppSpaceStatus: Equatable {
@@ -126,6 +161,160 @@ enum AppSortMode: String, CaseIterable, Codable {
     case duration = "时长"
 }
 
+/// 切换应用时的过场动画（见 `TransitionOverlayController`）。
+enum SwitchTransitionStyle: String, CaseIterable, Codable {
+    /// 关闭：极速瞬切。
+    case none
+    /// 轻量毛玻璃：免权限，在剩余工作区上闪过一层半透明材质。
+    case frostedPulse
+    /// 截屏交叉淡出：需要屏幕录制权限，未授权时自动退回 `frostedPulse`。
+    case snapshotCrossfade
+
+    var label: String {
+        switch self {
+        case .none: return "关闭（极速瞬切）"
+        case .frostedPulse: return "轻量毛玻璃"
+        case .snapshotCrossfade: return "截屏交叉淡出"
+        }
+    }
+}
+
+/// 屏幕录制权限，仅「截屏交叉淡出」过场使用。
+enum ScreenCapturePermission {
+    /// 只查询、不弹窗，可以随时调用。
+    static var isGranted: Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    /// 只在用户主动点击设置页的按钮时调用：系统会弹出授权请求，并打开「系统设置 › 隐私与安全性 › 屏幕录制」。
+    /// **不要在应用启动时调用**——会在用户毫不知情时弹出授权框。
+    static func request() {
+        CGRequestScreenCaptureAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+/// 应用外观：跟随系统 / 强制浅色 / 强制深色。
+enum AppAppearanceMode: String, CaseIterable, Codable {
+    case system
+    case light
+    case dark
+
+    var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    /// `.system` → `nil`（跟随系统），其余返回对应的 `NSAppearance`。
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
+/// 系统菜单栏图标的显示档位。
+enum MenuBarDisplayMode: String, CaseIterable, Codable {
+    case iconAndFullStats
+    case iconAndMemory
+    case iconOnly
+
+    var label: String {
+        switch self {
+        case .iconAndFullStats: return "图标 + 内存 + CPU"
+        case .iconAndMemory: return "图标 + 内存"
+        case .iconOnly: return "仅图标"
+        }
+    }
+
+    /// 停靠栏上的菜单栏按钮按此顺序循环切换。
+    var next: MenuBarDisplayMode {
+        let all = Self.allCases
+        return all[(all.firstIndex(of: self)! + 1) % all.count]
+    }
+}
+
+/// 全局快捷键的修饰键方案（数字键 1~9 与 ` 保持不变，只换修饰键）。
+enum HotKeyModifierScheme: String, CaseIterable, Codable {
+    case option
+    case control
+    case commandShift
+    case disabled
+
+    var label: String {
+        switch self {
+        case .option: return "⌥ Option（默认）"
+        case .control: return "⌃ Control"
+        case .commandShift: return "⌘⇧ Command + Shift"
+        case .disabled: return "关闭全局快捷键"
+        }
+    }
+}
+
+/// 开机自启（`SMAppService.mainApp`）的状态。
+enum LoginItemStatus: Equatable {
+    case enabled
+    case disabled
+    /// 已登记但被系统挂起，需用户在「系统设置 › 登录项」里手动批准。
+    case requiresApproval
+    /// 系统找不到可登记的主应用 Bundle。
+    case unavailable
+}
+
+struct LoginItemError: LocalizedError {
+    let description: String
+    var errorDescription: String? { description }
+}
+
+/// 开机自启的最小封装：读取状态、登记 / 移除登录项，并把系统拒绝的原因翻译成可读文案。
+enum LoginItemController {
+    static var status: LoginItemStatus {
+        switch SMAppService.mainApp.status {
+        case .enabled: return .enabled
+        case .requiresApproval: return .requiresApproval
+        case .notFound: return .unavailable
+        case .notRegistered: return .disabled
+        @unknown default: return .disabled
+        }
+    }
+
+    /// macOS 通常只允许把位于「应用程序」文件夹中的主应用登记为登录项；登记被拒时据此给出更有针对性的提示。
+    static var isInstalledInApplications: Bool {
+        Bundle.main.bundleURL.path.hasPrefix("/Applications/")
+    }
+
+    static func setEnabled(_ enabled: Bool) throws {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            throw LoginItemError(description: message(for: error, enabling: enabled))
+        }
+    }
+
+    static func openSystemSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    private static func message(for error: Error, enabling: Bool) -> String {
+        if enabling && !isInstalledInApplications {
+            return "系统未允许登记：请先把 StageBar.app 拖入「应用程序」文件夹，再回到这里开启开机自启。"
+        }
+        let action = enabling ? "登记" : "移除"
+        return "系统未允许\(action)开机自启（\(error.localizedDescription)）。若运行的是 ad-hoc 签名的开发构建，请改用 Release 安装到「应用程序」后重试。"
+    }
+}
+
 struct DailyUsageRecord: Codable {
     var dateKey: String
     var secondsByBundleID: [String: TimeInterval]
@@ -136,11 +325,21 @@ enum AppStorage {
     private static let focusModeKey = "StageBar.focusMode.v2"
     private static let sameSpaceModeKey = "StageBar.sameSpaceMode.v1"
     private static let sortModeKey = "StageBar.sortMode.v1"
+    /// 旧版布尔键，仅保留用于向 `menuBarDisplayModeKey` 迁移。
     private static let showMenuBarStatsKey = "StageBar.showMenuBarStats.v1"
+    private static let menuBarDisplayModeKey = "StageBar.menuBarDisplayMode.v1"
+    private static let hotKeySchemeKey = "StageBar.hotKeyScheme.v1"
+    private static let toggleHotKeyEnabledKey = "StageBar.toggleHotKeyEnabled.v1"
+    private static let acpDefaultDirectoryKey = "StageBar.acpDefaultDirectory.v1"
+    private static let ignoredRunningAppsKey = "StageBar.ignoredRunningApps.v1"
+    private static let showRunningDrawerEntryKey = "StageBar.showRunningDrawerEntry.v1"
     private static let dockPositionKey = "StageBar.dockPosition.v1"
     private static let compactEdgeKey = "StageBar.compactEdge.v2"
     private static let acpExpandedKey = "StageBar.acpExpanded.v1"
     private static let usageKey = "StageBar.dailyUsage.v1"
+    private static let appearanceModeKey = "StageBar.appearanceMode.v1"
+    private static let switchTransitionStyleKey = "StageBar.switchTransitionStyle.v1"
+    private static let transitionShowAppIconKey = "StageBar.transitionShowAppIcon.v1"
 
     static func todayKey() -> String {
         let formatter = DateFormatter()
@@ -196,15 +395,74 @@ enum AppStorage {
         UserDefaults.standard.set(mode.rawValue, forKey: sortModeKey)
     }
 
-    static func loadShowMenuBarStats() -> Bool {
-        if UserDefaults.standard.object(forKey: showMenuBarStatsKey) == nil {
-            return true
+    /// 菜单栏显示档位；首次读取时从旧的 `showMenuBarStats` 布尔键平滑迁移。
+    static func loadMenuBarDisplayMode() -> MenuBarDisplayMode {
+        if let raw = UserDefaults.standard.string(forKey: menuBarDisplayModeKey),
+           let mode = MenuBarDisplayMode(rawValue: raw) {
+            return mode
         }
-        return UserDefaults.standard.bool(forKey: showMenuBarStatsKey)
+        let legacyHidesStats = UserDefaults.standard.object(forKey: showMenuBarStatsKey) != nil
+            && !UserDefaults.standard.bool(forKey: showMenuBarStatsKey)
+        let migrated: MenuBarDisplayMode = legacyHidesStats ? .iconOnly : .iconAndFullStats
+        saveMenuBarDisplayMode(migrated)
+        return migrated
     }
 
-    static func saveShowMenuBarStats(_ show: Bool) {
-        UserDefaults.standard.set(show, forKey: showMenuBarStatsKey)
+    static func saveMenuBarDisplayMode(_ mode: MenuBarDisplayMode) {
+        UserDefaults.standard.set(mode.rawValue, forKey: menuBarDisplayModeKey)
+    }
+
+    static func loadHotKeyScheme() -> HotKeyModifierScheme {
+        if let raw = UserDefaults.standard.string(forKey: hotKeySchemeKey),
+           let scheme = HotKeyModifierScheme(rawValue: raw) {
+            return scheme
+        }
+        return .option
+    }
+
+    static func saveHotKeyScheme(_ scheme: HotKeyModifierScheme) {
+        UserDefaults.standard.set(scheme.rawValue, forKey: hotKeySchemeKey)
+    }
+
+    static func loadToggleHotKeyEnabled() -> Bool {
+        if UserDefaults.standard.object(forKey: toggleHotKeyEnabledKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: toggleHotKeyEnabledKey)
+    }
+
+    static func saveToggleHotKeyEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: toggleHotKeyEnabledKey)
+    }
+
+    /// 默认 ACP 项目目录；空字符串表示自动选择（`~/application/workspace`，不存在则用主目录）。
+    static func loadACPDefaultDirectory() -> String {
+        UserDefaults.standard.string(forKey: acpDefaultDirectoryKey) ?? ""
+    }
+
+    static func saveACPDefaultDirectory(_ path: String) {
+        UserDefaults.standard.set(path, forKey: acpDefaultDirectoryKey)
+    }
+
+    /// 「全桌面运行中」抽屉里被忽略的应用 bundleID。持久化为排序后的数组。
+    static func loadIgnoredRunningApps() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: ignoredRunningAppsKey) ?? [])
+    }
+
+    static func saveIgnoredRunningApps(_ bundleIDs: Set<String>) {
+        UserDefaults.standard.set(bundleIDs.sorted(), forKey: ignoredRunningAppsKey)
+    }
+
+    /// 停靠栏上是否显示「全桌面运行中」的折叠入口，默认开启。
+    static func loadShowRunningDrawerEntry() -> Bool {
+        if UserDefaults.standard.object(forKey: showRunningDrawerEntryKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: showRunningDrawerEntryKey)
+    }
+
+    static func saveShowRunningDrawerEntry(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: showRunningDrawerEntryKey)
     }
 
     static func loadDockPosition() -> DockPosition {
@@ -236,6 +494,43 @@ enum AppStorage {
 
     static func saveACPExpanded(_ expanded: Bool) {
         UserDefaults.standard.set(expanded, forKey: acpExpandedKey)
+    }
+
+    static func loadAppearanceMode() -> AppAppearanceMode {
+        if let raw = UserDefaults.standard.string(forKey: appearanceModeKey),
+           let mode = AppAppearanceMode(rawValue: raw) {
+            return mode
+        }
+        return .system
+    }
+
+    static func saveAppearanceMode(_ mode: AppAppearanceMode) {
+        UserDefaults.standard.set(mode.rawValue, forKey: appearanceModeKey)
+    }
+
+    /// 切换应用的过场动画，默认轻量毛玻璃。
+    static func loadSwitchTransitionStyle() -> SwitchTransitionStyle {
+        if let raw = UserDefaults.standard.string(forKey: switchTransitionStyleKey),
+           let style = SwitchTransitionStyle(rawValue: raw) {
+            return style
+        }
+        return .frostedPulse
+    }
+
+    static func saveSwitchTransitionStyle(_ style: SwitchTransitionStyle) {
+        UserDefaults.standard.set(style.rawValue, forKey: switchTransitionStyleKey)
+    }
+
+    /// 轻量毛玻璃过场时是否居中显示目标应用图标，默认开启。
+    static func loadTransitionShowAppIcon() -> Bool {
+        if UserDefaults.standard.object(forKey: transitionShowAppIconKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: transitionShowAppIconKey)
+    }
+
+    static func saveTransitionShowAppIcon(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: transitionShowAppIconKey)
     }
 
     static func loadTodayUsage() -> [String: TimeInterval] {

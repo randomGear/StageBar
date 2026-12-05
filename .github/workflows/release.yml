@@ -29,7 +29,59 @@ jobs:
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
+      # 配置了 SIGN_CERT_BASE64 才准备签名身份；没配置时输出空的 identity，build_app.sh 退回 ad-hoc 签名。
+      # 证书用 scripts/setup_signing_cert.sh 生成（SIGN_P12_OUT=… scripts/setup_signing_cert.sh --force）。
+      - name: Prepare code-signing identity
+        id: sign
+        shell: bash
+        env:
+          SIGN_CERT_BASE64: ${{ secrets.SIGN_CERT_BASE64 }}
+          SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SIGN_CERT_BASE64}" ]]; then
+            echo "::notice title=Ad-hoc 签名::未配置 SIGN_CERT_BASE64，本次 Release 使用 Ad-hoc 签名（更新后需重新授予辅助功能 / 屏幕录制权限）。配置方法见 scripts/setup_signing_cert.sh。"
+            echo "identity=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "${SIGN_CERT_PASSWORD}" ]]; then
+            echo "::error::已配置 SIGN_CERT_BASE64，但缺少 SIGN_CERT_PASSWORD（.p12 的密码）"
+            exit 1
+          fi
+          IDENTITY="${SIGN_IDENTITY:-StageBar Dev Signer}"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/stagebar-build.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          P12_PATH="${RUNNER_TEMP}/stagebar-signing-cert.p12"
+          CERT_PEM="${RUNNER_TEMP}/stagebar-signing-cert.pem"
+          # 记下原始搜索列表，清理步骤按它恢复
+          security list-keychains -d user > "${RUNNER_TEMP}/keychains-before.txt"
+
+          printf '%s' "${SIGN_CERT_BASE64}" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          # 一创建就登记路径：后续任何一步失败，清理步骤都能删掉它
+          echo "keychain=${KEYCHAIN_PATH}" >> "$GITHUB_OUTPUT"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "${SIGN_CERT_PASSWORD}" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          # 这条命令会把密钥属性整段打印出来，静音
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+          # 让 codesign / find-identity 能搜到临时钥匙串（保留原有条目）
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '" ')
+
+          # 自签名证书必须受信任才能用于代码签名；runner 没有图形界面，写入系统级信任设置（随虚拟机销毁）
+          security find-certificate -c "$IDENTITY" -p "$KEYCHAIN_PATH" > "$CERT_PEM"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign "$CERT_PEM"
+          if ! security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -F "\"${IDENTITY}\""; then
+            echo "::error::「${IDENTITY}」导入后不是有效的代码签名身份，请检查 .p12 与 SIGN_IDENTITY 是否匹配、证书是否启用「代码签名」扩展用途"
+            exit 1
+          fi
+          echo "identity=${IDENTITY}" >> "$GITHUB_OUTPUT"
+
       - name: Build StageBar.app
+        env:
+          STAGEBAR_SIGN_IDENTITY: ${{ steps.sign.outputs.identity }}
         run: |
           chmod +x build_app.sh package_release.sh
           ./build_app.sh
@@ -49,3 +101,17 @@ jobs:
             dist/StageBar-${{ steps.meta.outputs.tag }}-macos-arm64.dmg
             dist/StageBar-${{ steps.meta.outputs.tag }}-macos-arm64.zip
             dist/SHA256SUMS.txt
+
+      # 删除临时钥匙串、恢复搜索列表、清掉 .p12；签名步骤失败时同样执行
+      - name: Clean up temporary keychain
+        if: ${{ always() && steps.sign.outputs.keychain != '' }}
+        shell: bash
+        env:
+          KEYCHAIN_PATH: ${{ steps.sign.outputs.keychain }}
+        run: |
+          security delete-keychain "$KEYCHAIN_PATH" || true
+          if [[ -f "${RUNNER_TEMP}/keychains-before.txt" ]]; then
+            security list-keychains -d user -s $(tr -d '" ' < "${RUNNER_TEMP}/keychains-before.txt") || true
+          fi
+          rm -f "${RUNNER_TEMP}/stagebar-signing-cert.p12" "${RUNNER_TEMP}/stagebar-signing-cert.pem" \
+                "${RUNNER_TEMP}/keychains-before.txt"

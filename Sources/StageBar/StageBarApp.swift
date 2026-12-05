@@ -1,7 +1,15 @@
 import AppKit
+import Combine
 import SwiftUI
 
 final class HUDPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// 「全桌面运行中」抽屉：独立的无边框面板。可成为 key 窗口以接收 Esc，
+/// 但保持 nonactivating —— 不激活应用、不改变菜单栏，也不会触发桌面切换。
+final class RunningAppsDrawerPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -10,6 +18,13 @@ final class HUDPanel: NSPanel {
 final class FloatingTooltipController {
     private var panel: NSPanel?
     private var hostingView: NSHostingView<FloatingTooltipBubbleView>?
+
+    /// 跟随应用外观设置（`nil` = 跟随系统）。
+    var appearance: NSAppearance? {
+        didSet {
+            panel?.appearance = appearance
+        }
+    }
 
     func update(with info: HoverTooltipInfo?) {
         guard let info else {
@@ -47,6 +62,7 @@ final class FloatingTooltipController {
             p.hasShadow = false
             p.ignoresMouseEvents = true
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            p.appearance = appearance
             p.contentView = hosting
             panel = p
         }
@@ -77,13 +93,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var store: StageStore!
     private var hudPanel: HUDPanel!
     private var tooltipController = FloatingTooltipController()
+    private let transitionController = TransitionOverlayController()
+    private var updateChecker = UpdateChecker()
     private var acpWorkspaceWindow: NSWindow?
     private var addAppWindow: NSWindow?
+    private var settingsWindow: NSWindow?
     private var statusItem: NSStatusItem!
     private var statusMenu: NSMenu!
     private var keyMonitor: Any?
     private var screenObserver: NSObjectProtocol?
     private var hasCustomPinnedOrigin: Bool = false
+    private var transitionStyleObservation: AnyCancellable?
+    private var screenCapturePermissionObservation: AnyCancellable?
+    /// 每次淡入 / 淡出递增；过期的完成回调（例如淡出途中又重新打开）据此作废。
+    private var acpWindowFadeGeneration: UInt64 = 0
+
+    private var runningDrawerPanel: RunningAppsDrawerPanel?
+    private var runningDrawerHosting: NSHostingView<RunningDrawerView>?
+    private var runningDrawerDismissMonitors: [Any] = []
+    private var runningDrawerObservation: Any?
+    private var isRunningDrawerRelayoutPending = false
 
     private let popoverSize = NSSize(width: 420, height: 530)
     private let edgeMargin: CGFloat = 6
@@ -99,6 +128,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store = StageStore()
         store.workspaceRectProvider = { [weak self] in
             self?.remainingWorkspaceRect() ?? (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        }
+        store.isPanelVisibleProvider = { [weak self] in
+            self?.hudPanel?.isVisible ?? true
+        }
+        updateChecker.onStateChanged = { [weak self] _ in
+            guard let self else { return }
+            self.statusMenu = self.makeStatusMenu()
         }
         store.onDockLayoutChanged = { [weak self] in
             self?.applyDockLayout(animated: true)
@@ -121,11 +157,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.onHideACPWorkspace = { [weak self] in
             self?.hideACPWorkspaceWindow()
         }
+        store.onAppearanceChanged = { [weak self] in
+            self?.applyAppearance()
+        }
+        store.onHotKeysChanged = { [weak self] in
+            self?.handleHotKeysChanged()
+        }
+        store.onRunningDrawerToggle = { [weak self] open in
+            if open {
+                self?.showRunningDrawer()
+            } else {
+                self?.collapseRunningDrawer()
+            }
+        }
+        // 抽屉的内容（数量 / 筛选 / 异屏状态）一变就重新贴合停靠栏
+        runningDrawerObservation = store.objectWillChange.sink { [weak self] _ in
+            self?.scheduleRunningDrawerRelayout()
+        }
+        store.onSwitchTransition = { [weak self] request, switching in
+            guard let self else {
+                switching(nil)
+                return
+            }
+            self.transitionController.dockPosition = self.store.dockPosition
+            self.transitionController.perform(request, switching: switching)
+        }
+        // 用户切到「截屏交叉淡出」后在后台预热截屏所需的 ShareableContent（未授权时什么都不做，不弹授权框）；
+        // 启动时的那次切换由下面的延迟预热负责，这里跳过订阅时的首个值
+        transitionStyleObservation = store.$switchTransitionStyle.dropFirst().sink { [weak self] style in
+            if style == .snapshotCrossfade {
+                self?.transitionController.prewarmIfNeeded()
+            }
+        }
 
         setupHUDPanel()
+        transitionController.anchorWindow = hudPanel
+        transitionController.workspaceRectProvider = { [weak self] in
+            self?.remainingWorkspaceRect() ?? (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        }
+        // 工作区上露着本应用自己的普通层级窗口（ACP 工作台、偏好设置）时不能用截屏过场：
+        // 它们会被从截图里排除，快照里只剩背后的桌面。停靠栏 / 抽屉 / 气泡都在 .floating 及以上，不受影响。
+        // 只看「确实露在最前面」的情况：StageBar 处于激活状态时它的窗口才压在其它应用之上；
+        // 切到原生应用后 StageBar 失活、ACP 窗口被目标应用盖住，之后的切换照常可以截屏。
+        transitionController.isWorkspaceCoveredByOwnWindow = {
+            guard NSApp.isActive else { return false }
+            return NSApp.windows.contains { window in
+                window.isVisible && window.level.rawValue < NSWindow.Level.floating.rawValue
+            }
+        }
+        // 刚在「系统设置」里授权屏幕录制、且当前用的是「截屏交叉淡出」：立即预热，
+        // 免得第一次切换因 SCShareableContent 冷加载超出 80ms 预算而跳过过场（启动时已授权的情况由下面的延迟预热负责）
+        screenCapturePermissionObservation = store.$hasScreenCapturePermission
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] granted in
+                guard granted, let self, self.store.switchTransitionStyle == .snapshotCrossfade else { return }
+                self.transitionController.prewarmIfNeeded()
+            }
+        applyAppearance()
+        setupMainMenu()
         setupStatusBarItem()
         setupHotKeys()
         setupLocalKeyMonitor()
+
+        // 启动 5 秒后静默检查更新（24 小时内最多自动检查一次），失败不打扰用户
+        updateChecker.scheduleAutomaticCheckIfDue()
+        if store.switchTransitionStyle == .snapshotCrossfade {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.transitionController.prewarmIfNeeded()
+            }
+        }
 
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -160,6 +261,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let obs = screenObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+        removeRunningDrawerDismissMonitors()
+    }
+
+    // MARK: - Appearance (跟随系统 / 浅色 / 深色)
+
+    /// 外观模式 → `NSAppearance`：`.system` 为 `nil`（跟随系统），其余为对应的 Aqua / DarkAqua。
+    private func applyAppearance() {
+        guard let store else { return }
+        let appearance = store.appearanceMode.nsAppearance
+
+        // 应用级：右键菜单、NSOpenPanel 等系统面板以及之后新建的窗口统一跟随
+        NSApp.appearance = appearance
+        // 窗口级：同步到 HUDPanel、全桌面运行中抽屉、切换过场遮罩、ACP 工作台、添加应用窗口、偏好设置窗口与悬浮气泡面板
+        hudPanel?.appearance = appearance
+        runningDrawerPanel?.appearance = appearance
+        transitionController.appearance = appearance
+        acpWorkspaceWindow?.appearance = appearance
+        addAppWindow?.appearance = appearance
+        settingsWindow?.appearance = appearance
+        tooltipController.appearance = appearance
     }
 
     // MARK: - Geometry (Dock Strip + Remaining Workspace)
@@ -298,6 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             store: store,
             onOpenAddApp: { [weak self] in self?.openAddAppWindow() },
             onHidePanel: { [weak self] in self?.hidePanel() },
+            onOpenSettings: { [weak self] in self?.openSettingsWindow() },
             onQuitStageBar: { NSApp.terminate(nil) }
         )
         let hostingView = NSHostingView(rootView: rootView)
@@ -330,6 +452,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let acpWin = acpWorkspaceWindow, acpWin.isVisible {
             acpWin.setFrame(remainingWorkspaceRect(), display: true, animate: animated)
         }
+
+        if store.isRunningDrawerOpen {
+            if isEdge {
+                // 等停靠栏自身的尺寸动画结束，再让抽屉贴到新位置
+                if animated {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                        self?.layoutRunningDrawer()
+                    }
+                } else {
+                    layoutRunningDrawer()
+                }
+            } else {
+                // 折叠入口只存在于边缘停靠栏上
+                collapseRunningDrawer()
+            }
+        }
     }
 
     private func showPanel(anchorToStatusBar: Bool) {
@@ -351,11 +489,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.activate()
             panel.makeKeyAndOrderFront(nil)
         }
+        store.monitoringContextDidChange()
     }
 
     private func hidePanel() {
         tooltipController.update(with: nil)
+        // 停靠栏隐藏时抽屉随之收起（折叠入口就在停靠栏上）
+        collapseRunningDrawer()
         hudPanel?.orderOut(nil)
+        store.monitoringContextDidChange()
     }
 
     private func togglePanel(anchorToStatusBar: Bool) {
@@ -418,11 +560,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func openACPWorkspaceWindow() {
         tooltipController.update(with: nil)
         let targetRect = remainingWorkspaceRect()
+        let generation = nextACPWindowFadeGeneration()
 
         if let existing = acpWorkspaceWindow {
+            // 淡出途中又被打开：从当前透明度淡回 1，旧的淡出完成回调因 generation 过期而作废
+            let needsFadeIn = !store.isACPWorkspaceVisible
+            if needsFadeIn, !existing.isVisible {
+                existing.alphaValue = 0
+            }
             existing.setFrame(targetRect, display: true)
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate()
+            if needsFadeIn {
+                animateACPWorkspaceWindow(existing, toAlpha: 1, generation: generation)
+            } else {
+                existing.alphaValue = 1
+            }
             store.isACPWorkspaceVisible = true
             return
         }
@@ -439,16 +592,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 680, height: 480)
         window.setFrame(targetRect, display: true)
+        window.alphaValue = 0
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        animateACPWorkspaceWindow(window, toAlpha: 1, generation: generation)
 
         self.acpWorkspaceWindow = window
         store.isACPWorkspaceVisible = true
     }
 
     private func hideACPWorkspaceWindow() {
-        acpWorkspaceWindow?.orderOut(nil)
+        guard let window = acpWorkspaceWindow, window.isVisible else {
+            store.isACPWorkspaceVisible = false
+            return
+        }
+        let generation = nextACPWindowFadeGeneration()
         store.isACPWorkspaceVisible = false
+
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = acpWindowFadeDuration
+            window.animator().alphaValue = 0
+        }, completionHandler: { [weak self, weak window] in
+            MainActor.assumeIsolated {
+                // 淡出途中又重新打开：这里早已过期，不再把窗口隐藏
+                guard let self, self.acpWindowFadeGeneration == generation else { return }
+                window?.orderOut(nil)
+                window?.alphaValue = 1
+            }
+        })
+    }
+
+    private func animateACPWorkspaceWindow(_ window: NSWindow, toAlpha alpha: CGFloat, generation: UInt64) {
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = acpWindowFadeDuration
+            window.animator().alphaValue = alpha
+        }, completionHandler: { [weak self, weak window] in
+            MainActor.assumeIsolated {
+                guard let self, self.acpWindowFadeGeneration == generation else { return }
+                window?.alphaValue = alpha
+            }
+        })
+    }
+
+    /// 系统开启「减弱动态效果」时不做淡入淡出。
+    private var acpWindowFadeDuration: TimeInterval {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.14
+    }
+
+    private func nextACPWindowFadeGeneration() -> UInt64 {
+        acpWindowFadeGeneration &+= 1
+        return acpWindowFadeGeneration
     }
 
     // MARK: - Menu Bar Status Item
@@ -463,20 +656,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return NSImage(systemSymbolName: "square.stack.3d.up.fill", accessibilityDescription: "StageBar")
     }
 
+    private var statusItemToolTip: String {
+        if store.toggleHotKeyEnabled, let badge = store.hotKeyScheme.toggleBadge {
+            return "StageBar · 左键显示/隐藏 (\(badge))，右键菜单"
+        }
+        return "StageBar · 左键显示/隐藏，右键菜单"
+    }
+
+    private var togglePanelTitle: String {
+        if store.toggleHotKeyEnabled, let badge = store.hotKeyScheme.toggleBadge {
+            return "显示 / 隐藏 StageBar (\(badge))"
+        }
+        return "显示 / 隐藏 StageBar"
+    }
+
     private func setupStatusBarItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.image = loadMenuBarIcon()
             button.imagePosition = .imageLeading
             button.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-            button.toolTip = "StageBar · 左键显示/隐藏 (⌥`)，右键菜单"
+            button.toolTip = statusItemToolTip
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
+        statusMenu = makeStatusMenu()
+        updateMenuBarTitle(store.compactMenuBarText)
+    }
+
+    /// 快捷键徽标随设置变化，因此右键菜单在每次方案变更后重建；更新「阶段」变化（不含下载进度）时也重建。
+    private func makeStatusMenu() -> NSMenu {
         let menu = NSMenu()
-        menu.addItem(withTitle: "显示 / 隐藏 StageBar (⌥`)", action: #selector(menuTogglePanel), keyEquivalent: "")
+        menu.addItem(withTitle: togglePanelTitle, action: #selector(menuTogglePanel), keyEquivalent: "")
         menu.addItem(withTitle: "打开 ACP AI 工作台", action: #selector(menuOpenACP), keyEquivalent: "")
         menu.addItem(withTitle: "切换 精简图标 / 展开详情", action: #selector(menuToggleCompact), keyEquivalent: "")
         menu.addItem(withTitle: "立刻整理窗口避让 StageBar", action: #selector(menuRealignAll), keyEquivalent: "")
@@ -488,14 +701,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(withTitle: "切换为：菜单栏弹出模式", action: #selector(menuDockPopover), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "添加常用应用...", action: #selector(menuOpenAddApp), keyEquivalent: "")
+        menu.addItem(withTitle: "偏好设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        let updateItems = UpdateChecker.updateMenuItems(
+            for: updateChecker.state,
+            failedUpdate: updateChecker.failedUpdate,
+            actions: UpdateMenuActions(
+                startUpdate: #selector(menuStartAutoUpdate),
+                showProgress: #selector(menuShowUpdateProgress),
+                openReleasePage: #selector(menuOpenReleasePage),
+                copyUpgradeCommand: #selector(menuCopyUpgradeCommand)
+            )
+        )
+        if !updateItems.isEmpty {
+            menu.addItem(.separator())
+            for item in updateItems {
+                menu.addItem(item)
+            }
+        }
         menu.addItem(withTitle: "退出 StageBar", action: #selector(menuQuit), keyEquivalent: "q")
 
         for item in menu.items where item.action != nil {
             item.target = self
         }
-        self.statusMenu = menu
-
-        updateMenuBarTitle(store.compactMenuBarText)
+        return menu
     }
 
     private func updateMenuBarTitle(_ text: String) {
@@ -522,7 +750,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func menuDockBottom() { store.setDockPosition(.bottom) }
     @objc private func menuDockPopover() { store.setDockPosition(.popover) }
     @objc private func menuOpenAddApp() { openAddAppWindow() }
+    @objc private func menuOpenSettings() { openSettingsWindow() }
+    @objc private func menuOpenReleasePage() { updateChecker.openReleasePage() }
+    @objc private func menuCopyUpgradeCommand() { updateChecker.copyUpgradeCommand() }
+    /// 菜单里的「立即更新」：先唤出偏好设置窗口（能看到下载进度），再开始下载。
+    @objc private func menuStartAutoUpdate() {
+        openSettingsWindow()
+        updateChecker.startAutoUpdate()
+    }
+    /// 更新进行中 / 更新出错时的菜单条目：点开偏好设置窗口查看进度或原因。
+    @objc private func menuShowUpdateProgress() { openSettingsWindow() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
+
+    // MARK: - Main Menu (⌘, / ⌘Q / 编辑菜单)
+
+    /// LSUIElement 应用没有默认主菜单：这里补一份最小菜单，既提供「偏好设置… ⌘,」与「退出 ⌘Q」，
+    /// 也让文本输入框获得标准的 ⌘C / ⌘V / ⌘X / ⌘A / 撤销重做（AppKit 的编辑快捷键经由主菜单派发）。
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(
+            withTitle: "关于 StageBar",
+            action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+            keyEquivalent: ""
+        )
+        appMenu.addItem(.separator())
+        let preferencesItem = appMenu.addItem(
+            withTitle: "偏好设置…", action: #selector(menuOpenSettings), keyEquivalent: ","
+        )
+        preferencesItem.target = self
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 StageBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        // 撤销 / 重做由响应链上的 UndoManager 响应，没有可直接引用的 Swift 方法
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        let closeItem = windowMenu.addItem(
+            withTitle: "关闭窗口", action: #selector(menuCloseKeyWindow), keyEquivalent: "w"
+        )
+        closeItem.target = self
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    /// ⌘W：关闭当前 Key 窗口。各窗口均为 `isReleasedWhenClosed = false`，关闭不会退出应用；
+    /// HUD 面板只隐藏，其余窗口走 `performClose` 以复用红绿灯按钮的关闭语义（如更新 ACP 可见状态）。
+    @objc private func menuCloseKeyWindow() {
+        guard let window = NSApp.keyWindow else { return }
+        if window === hudPanel {
+            hidePanel()
+        } else {
+            window.performClose(nil)
+        }
+    }
+
+    // MARK: - Preferences Window (⌘,)
+
+    private func openSettingsWindow() {
+        tooltipController.update(with: nil)
+        store.refreshLaunchAtLoginStatus()
+        store.refreshAccessibilityPermission()
+
+        if let existing = settingsWindow {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+
+        let hosting = NSHostingController(rootView: SettingsView(store: store, updateChecker: updateChecker))
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "StageBar 偏好设置"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.collectionBehavior = [.moveToActiveSpace]
+        window.appearance = store.appearanceMode.nsAppearance
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        settingsWindow = window
+    }
 
     // MARK: - Add App Window
 
@@ -539,6 +864,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.title = "添加常用应用"
         window.styleMask = [.titled, .closable]
         window.isReleasedWhenClosed = false
+        // 在别的桌面再次打开时把窗口带到当前桌面，而不是滑回它原来所在的桌面
+        window.collectionBehavior = [.moveToActiveSpace]
         window.level = .floating
         window.center()
         window.makeKeyAndOrderFront(nil)
@@ -546,10 +873,178 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.addAppWindow = window
     }
 
+    // MARK: - Running Apps Drawer（全桌面运行中 · 未接管应用）
+
+    private func showRunningDrawer() {
+        guard store.dockPosition.isEdgeDocked, let hud = hudPanel, hud.isVisible else {
+            // 折叠入口只存在于边缘停靠栏上：让状态与实际保持一致
+            if store.isRunningDrawerOpen {
+                store.isRunningDrawerOpen = false
+            }
+            return
+        }
+
+        tooltipController.update(with: nil)
+
+        let panel: RunningAppsDrawerPanel
+        if let existing = runningDrawerPanel {
+            panel = existing
+        } else {
+            panel = makeRunningDrawerPanel()
+            runningDrawerPanel = panel
+        }
+
+        layoutRunningDrawer()
+        animateRunningDrawerIn(panel)
+        installRunningDrawerDismissMonitors()
+
+        // 刷新列表 / 采样与 Space 细节（AX 探测只在展开期间进行）；内容变化后会自动重新贴合
+        store.refreshSpaceStatuses()
+        store.triggerImmediateSample()
+    }
+
+    private func makeRunningDrawerPanel() -> RunningAppsDrawerPanel {
+        let panel = RunningAppsDrawerPanel(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: RunningDrawerMetrics.width, height: 200)),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        // 层级与 Space 行为和 HUDPanel 一致：所有桌面可见、可浮在全屏应用之上
+        panel.level = hudPanel.level
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.appearance = store.appearanceMode.nsAppearance
+
+        let hosting = NSHostingView(rootView: drawerRootView(width: RunningDrawerMetrics.width, maxGridHeight: RunningDrawerMetrics.emptyHeight))
+        panel.contentView = hosting
+        runningDrawerHosting = hosting
+        return panel
+    }
+
+    private func drawerRootView(width: CGFloat, maxGridHeight: CGFloat) -> RunningDrawerView {
+        RunningDrawerView(
+            store: store,
+            width: width,
+            maxGridHeight: maxGridHeight,
+            onClose: { [weak self] in self?.collapseRunningDrawer() }
+        )
+    }
+
+    /// 让抽屉贴合停靠栏（定位规则见 `RunningDrawerMetrics.placement`）。
+    /// 抽屉尺寸由同一组常量与 store 的可见条目数直接算出，与 SwiftUI 内容严格一致。
+    private func layoutRunningDrawer() {
+        guard let panel = runningDrawerPanel, let hud = hudPanel,
+              store.isRunningDrawerOpen, store.dockPosition.isEdgeDocked else { return }
+
+        let placement = RunningDrawerMetrics.placement(
+            dock: store.dockPosition,
+            hudFrame: hud.frame,
+            visible: (hud.screen ?? activeScreen()).visibleFrame,
+            visibleCount: store.visibleRunningDrawerApps.count
+        )
+
+        // 仅当可用宽度 / 高度变化时才重建根视图（例如切换精简 / 展开、换了屏幕）
+        if let hosting = runningDrawerHosting,
+           hosting.rootView.width != placement.width || hosting.rootView.maxGridHeight != placement.maxGridHeight {
+            hosting.rootView = drawerRootView(width: placement.width, maxGridHeight: placement.maxGridHeight)
+        }
+
+        if panel.frame != placement.frame {
+            panel.setFrame(placement.frame, display: true)
+        }
+    }
+
+    /// 从停靠栏一侧滑出并淡入。滑动过程尺寸不变，内容不会在动画里重新排版。
+    private func animateRunningDrawerIn(_ panel: RunningAppsDrawerPanel) {
+        let finalFrame = panel.frame
+        var start = finalFrame
+        switch store.dockPosition {
+        case .left: start.origin.x -= 14
+        case .right: start.origin.x += 14
+        case .top: start.origin.y += 14
+        case .bottom: start.origin.y -= 14
+        case .popover: break
+        }
+
+        panel.alphaValue = 0
+        panel.setFrame(start, display: false)
+        // 成为 key 窗口以接收 Esc；nonactivating 面板不会激活应用，菜单栏与前台应用保持不变
+        panel.makeKeyAndOrderFront(nil)
+
+        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.18
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            panel.animator().alphaValue = 1
+            panel.animator().setFrame(finalFrame, display: true)
+        }
+    }
+
+    private func collapseRunningDrawer() {
+        guard store.isRunningDrawerOpen || runningDrawerPanel?.isVisible == true else { return }
+
+        removeRunningDrawerDismissMonitors()
+        runningDrawerPanel?.orderOut(nil)
+        if store.isRunningDrawerOpen {
+            // 触发 onRunningDrawerToggle，它会再次进来并在这里的 guard 处直接返回
+            store.isRunningDrawerOpen = false
+        }
+    }
+
+    /// 抽屉展开期间，内容一变（应用启动 / 退出 / 接管、筛选、异屏状态）就重新贴合。
+    private func scheduleRunningDrawerRelayout() {
+        guard store.isRunningDrawerOpen, !isRunningDrawerRelayoutPending else { return }
+        isRunningDrawerRelayoutPending = true
+        // objectWillChange 早于实际变更：推到下一个 runloop 再按新状态计算
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isRunningDrawerRelayoutPending = false
+            self.layoutRunningDrawer()
+        }
+    }
+
+    /// 点击抽屉外部即收起：
+    /// - 其它应用里的点击经全局监听器（一定是抽屉之外）；
+    /// - 本应用窗口里的点击经本地监听器；停靠栏上的折叠入口自身除外，由入口切换开合。
+    private func installRunningDrawerDismissMonitors() {
+        guard runningDrawerDismissMonitors.isEmpty else { return }
+
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+
+        let global = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+            DispatchQueue.main.async { self?.collapseRunningDrawer() }
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            guard let self, self.store.isRunningDrawerOpen else { return event }
+            // 右键菜单（含子菜单）开在菜单层级的窗口里：点选菜单项是「在抽屉上操作」，不能当成点击抽屉外部
+            if let window = event.window, window.level.rawValue >= NSWindow.Level.popUpMenu.rawValue {
+                return event
+            }
+            if event.window === self.runningDrawerPanel { return event }
+            if event.window === self.hudPanel, RunningDrawerEntryRegion.RegionView.contains(event) { return event }
+            self.collapseRunningDrawer()
+            return event
+        }
+        runningDrawerDismissMonitors = [global, local].compactMap { $0 }
+    }
+
+    private func removeRunningDrawerDismissMonitors() {
+        for monitor in runningDrawerDismissMonitors {
+            NSEvent.removeMonitor(monitor)
+        }
+        runningDrawerDismissMonitors = []
+    }
+
     // MARK: - Hotkeys & Local Keyboard Navigation
 
     private func setupHotKeys() {
-        HotKeyManager.shared.register(
+        HotKeyManager.shared.configure(
+            scheme: store.hotKeyScheme,
+            toggleEnabled: store.toggleHotKeyEnabled,
             onSelectSlot: { [weak self] slotIndex in
                 Task { @MainActor [weak self] in
                     self?.store.selectSlot(slotIndex)
@@ -561,12 +1056,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
         )
+        reflectHotKeysInUI()
+    }
+
+    /// 快捷键方案变更：立即注销旧 HotKey 并按新方案重新注册，旧快捷键即刻失效。
+    private func handleHotKeysChanged() {
+        HotKeyManager.shared.apply(scheme: store.hotKeyScheme, toggleEnabled: store.toggleHotKeyEnabled)
+        reflectHotKeysInUI()
+    }
+
+    private func reflectHotKeysInUI() {
+        let failed = HotKeyManager.shared.failedHotKeys
+        store.hotKeyConflictMessage = failed.isEmpty
+            ? nil
+            : "以下快捷键未能注册（可能已被其它应用占用）：\(failed.joined(separator: "、"))"
+
+        statusMenu = makeStatusMenu()
+        statusItem?.button?.toolTip = statusItemToolTip
     }
 
     private func setupLocalKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self,
-                  let panel = self.hudPanel,
+            guard let self else { return event }
+
+            // 抽屉展开时它是 key 窗口（nonactivating 面板：不激活应用）：Esc 收起，其余按键原样放行
+            if let drawer = self.runningDrawerPanel, drawer.isVisible,
+               event.window === drawer || drawer.isKeyWindow {
+                if event.keyCode == 53 { // Escape
+                    self.collapseRunningDrawer()
+                    return nil
+                }
+                return event
+            }
+
+            guard let panel = self.hudPanel,
                   panel.isVisible,
                   panel.isKeyWindow else {
                 return event

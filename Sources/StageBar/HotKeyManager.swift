@@ -1,8 +1,46 @@
 import Carbon
 import Foundation
 
+extension HotKeyModifierScheme {
+    /// Carbon 修饰键位掩码。
+    var carbonModifiers: UInt32 {
+        switch self {
+        case .option: return UInt32(optionKey)
+        case .control: return UInt32(controlKey)
+        case .commandShift: return UInt32(cmdKey | shiftKey)
+        case .disabled: return 0
+        }
+    }
+
+    /// 徽标用的修饰键符号。
+    var symbol: String {
+        switch self {
+        case .option: return "⌥"
+        case .control: return "⌃"
+        case .commandShift: return "⌘⇧"
+        case .disabled: return ""
+        }
+    }
+
+    /// 槽位快捷键徽标，如 `⌥1`；关闭全局快捷键时为 `nil`（侧边栏相应隐藏徽标）。
+    func slotBadge(_ slot: Int) -> String? {
+        guard self != .disabled else { return nil }
+        return "\(symbol)\(slot)"
+    }
+
+    /// 呼出 / 隐藏面板的快捷键徽标，如 ``⌥` ``；关闭全局快捷键时为 `nil`。
+    var toggleBadge: String? {
+        guard self != .disabled else { return nil }
+        return "\(symbol)`"
+    }
+}
+
 final class HotKeyManager {
     static let shared = HotKeyManager()
+
+    /// 本轮被系统拒绝注册的快捷键徽标，供设置页展示。
+    /// 注意：macOS 允许不同进程注册相同的全局快捷键且不报错，所以与其它应用撞车不会出现在这里。
+    private(set) var failedHotKeys: [String] = []
 
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var eventHandler: EventHandlerRef?
@@ -27,14 +65,54 @@ final class HotKeyManager {
 
     private init() {}
 
-    func register(
+    /// 首次接入回调并注册全局快捷键。
+    func configure(
+        scheme: HotKeyModifierScheme,
+        toggleEnabled: Bool,
         onSelectSlot: @escaping (Int) -> Void,
         onToggleSidebar: @escaping () -> Void
     ) {
-        unregisterAll()
         self.onSelectSlot = onSelectSlot
         self.onToggleSidebar = onToggleSidebar
+        apply(scheme: scheme, toggleEnabled: toggleEnabled)
+    }
 
+    /// 热更新快捷键方案：注销旧 HotKey，再按新方案重新注册（回调保持不变）。
+    func apply(scheme: HotKeyModifierScheme, toggleEnabled: Bool) {
+        unregisterAll()
+        failedHotKeys = []
+
+        let wantsSlots = scheme != .disabled
+        let wantsToggle = toggleEnabled && scheme != .disabled
+        guard wantsSlots || wantsToggle else { return }
+
+        installEventHandler()
+
+        // 修饰键 + 1...9 → 槽位
+        if wantsSlots {
+            for (idx, keyCode) in Self.numberKeyCodes.enumerated() {
+                let slot = idx + 1
+                register(
+                    keyCode: keyCode,
+                    modifiers: scheme.carbonModifiers,
+                    id: UInt32(slot),
+                    label: scheme.slotBadge(slot) ?? "\(slot)"
+                )
+            }
+        }
+
+        // 修饰键 + ` (Grave) → 显示 / 隐藏停靠栏
+        if wantsToggle {
+            register(
+                keyCode: UInt32(kVK_ANSI_Grave),
+                modifiers: scheme.carbonModifiers,
+                id: Self.toggleSlotID,
+                label: scheme.toggleBadge ?? "`"
+            )
+        }
+    }
+
+    private func installEventHandler() {
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
@@ -75,37 +153,23 @@ final class HotKeyManager {
             nil,
             &eventHandler
         )
+    }
 
-        // Option + 1...9
-        for (idx, keyCode) in Self.numberKeyCodes.enumerated() {
-            var ref: EventHotKeyRef?
-            let id = EventHotKeyID(signature: Self.signature, id: UInt32(idx + 1))
-            let status = RegisterEventHotKey(
-                keyCode,
-                UInt32(optionKey),
-                id,
-                GetApplicationEventTarget(),
-                0,
-                &ref
-            )
-            if status == noErr, let ref {
-                hotKeyRefs.append(ref)
-            }
-        }
-
-        // Option + ` (Grave) to toggle sidebar visibility
-        var toggleRef: EventHotKeyRef?
-        let toggleID = EventHotKeyID(signature: Self.signature, id: Self.toggleSlotID)
-        let toggleStatus = RegisterEventHotKey(
-            UInt32(kVK_ANSI_Grave),
-            UInt32(optionKey),
-            toggleID,
+    private func register(keyCode: UInt32, modifiers: UInt32, id: UInt32, label: String) {
+        var ref: EventHotKeyRef?
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
+        let status = RegisterEventHotKey(
+            keyCode,
+            modifiers,
+            hotKeyID,
             GetApplicationEventTarget(),
             0,
-            &toggleRef
+            &ref
         )
-        if toggleStatus == noErr, let toggleRef {
-            hotKeyRefs.append(toggleRef)
+        if status == noErr, let ref {
+            hotKeyRefs.append(ref)
+        } else {
+            failedHotKeys.append(label)
         }
     }
 

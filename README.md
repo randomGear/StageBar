@@ -86,6 +86,9 @@
 | `↑` / `↓` + `Enter` | 弹出面板模式下上下选择并切换应用 |
 | `1` ~ `9` | 弹出面板模式下快速切换列表对应项（`1` 为 ACP，`2`~`9` 为原生应用） |
 | `Esc` | 弹出面板模式下关闭面板 |
+| `⌘,` | 打开偏好设置窗口 |
+
+> `⌥` 只是默认修饰键：可在「偏好设置 › 快捷键」中改为 `⌃` Control 或 `⌘⇧` Command + Shift，或整体关闭全局快捷键（侧边栏徽标会同步更新）。
 
 ---
 
@@ -108,10 +111,18 @@ curl -fsSL https://raw.githubusercontent.com/randomGear/StageBar/main/install.sh
 - **`StageBar-vX.Y.Z-macos-arm64.dmg`**：双击打开后将 `StageBar.app` 拖入 `Applications` 文件夹；
 - **`StageBar-vX.Y.Z-macos-arm64.zip`**：解压后移入 `/Applications`。
 
-> **首次打开若提示「无法验证开发者 / 已损坏」**（本项目采用本地 ad-hoc 签名，未经过付费 Apple 公证），请在终端执行一次放行命令后即可正常双击打开：
+> **首次打开若提示「无法验证开发者 / 已损坏」**（本项目采用自签名（Ad-hoc 或自签名证书），未经过付费 Apple 公证），请在终端执行一次放行命令后即可正常双击打开：
 > ```bash
 > xattr -cr /Applications/StageBar.app
 > ```
+
+### 应用内更新
+
+把 `StageBar.app` 放进「应用程序」后，StageBar 启动时会静默检查 GitHub Releases。发现新版本时，菜单栏右键菜单出现「立即更新到 vX.Y.Z…」，偏好设置「通用 › 版本」里也有同样的主按钮：后台下载 → 核对 `SHA256SUMS.txt` → 校验 Bundle ID 与代码签名 → 自动替换并重启，全程不依赖任何第三方工具。
+
+- 下载途中可以在偏好设置里「取消」；任何一步校验不过都会中止并清理临时文件，**当前运行的版本不受影响**。
+- 只有新版与当前版本由**同一张证书**签发时才静默替换；新版是 Ad-hoc 签名（每次编译的签名都不同，哪怕当前版本也是 Ad-hoc）或换了证书时，会先弹窗确认，因为重启后需要重新授予一次辅助功能 / 屏幕录制权限。
+- 不能直接在挂载的 DMG 或「下载」的隔离位置里更新，StageBar 会提示先把 `StageBar.app` 拖进「应用程序」。
 
 ### 方式三：从源码本地编译打包
 
@@ -130,13 +141,31 @@ open dist/StageBar.app
 ./package_release.sh
 ```
 
+#### 固定自签名证书（推荐开发者配置）
+
+默认的 Ad-hoc 签名每次重新编译后签名身份都会变，macOS 会随之重置辅助功能 / 屏幕录制授权。生成一张固定的自签名代码签名证书后，`build_app.sh` 会自动检测并使用它，重新编译或应用内更新都不再丢权限：
+
+```bash
+scripts/setup_signing_cert.sh                 # 生成「StageBar Dev Signer」并导入登录钥匙串
+./build_app.sh                                # 自动检测到该证书；首次签名若弹钥匙串授权请点「始终允许」
+```
+
+同一张证书也可以给 GitHub Actions 发布签名版使用：
+
+```bash
+SIGN_P12_OUT=~/stagebar-signing.p12 scripts/setup_signing_cert.sh --force
+base64 -i ~/stagebar-signing.p12 | pbcopy     # → Secret SIGN_CERT_BASE64
+```
+
+再配置 Secret `SIGN_CERT_PASSWORD`（脚本打印的 `.p12` 密码）与 `SIGN_IDENTITY`（`StageBar Dev Signer`）。未配置这些 Secret 时 Release 工作流自动退回 Ad-hoc 签名，不会失败。**`.p12` 含私钥，已被 `.gitignore` 忽略，切勿提交。**
+
 ---
 
 ## 权限说明
 
 - **切换应用 / 进程监控 / ACP 工作台**：**无需任何额外系统权限**，打开即用。
 - **自动避让剩余工作区 & 自动退出系统全屏**：需要授予一次 **系统设置 → 隐私与安全性 → 辅助功能** 权限。
-  - 若你自己修改代码并重新执行 `./build_app.sh`（使用本地 ad-hoc 签名，二进制哈希会变化），需在辅助功能列表中先 `-` 删除旧条目再重新勾选一次；定版后日常使用与重启电脑均无需重复授权。
+  - 若你自己修改代码并重新执行 `./build_app.sh`（默认使用 Ad-hoc 签名，二进制哈希会变化），需在辅助功能列表中先 `-` 删除旧条目再重新勾选一次；定版后日常使用与重启电脑均无需重复授权。按上文配置「固定自签名证书」后，重新编译与应用内更新都不再丢权限。
 
 ---
 
@@ -146,9 +175,11 @@ open dist/StageBar.app
 StageBar/
 ├── AGENTS.md                            # AI Agent / 贡献者协作规范与避坑指南
 ├── Package.swift                        # SwiftPM 清单
-├── build_app.sh                         # release 编译、.app 打包与 ad-hoc 签名脚本
+├── build_app.sh                         # release 编译、.app 打包与签名脚本（STAGEBAR_SIGN_IDENTITY > StageBar Dev Signer > Ad-hoc）
 ├── package_release.sh                   # .dmg / .zip / SHA256SUMS 打包脚本
 ├── install.sh                           # 一键安装脚本
+├── scripts/
+│   └── setup_signing_cert.sh            # 生成固定自签名代码签名证书（保留 macOS 权限；可导出 .p12 供 CI）
 ├── docs/
 │   ├── ARCHITECTURE.md                  # 技术架构、协议与状态存储说明
 │   ├── ROADMAP.md                       # v0.8.0+ 迭代路线图与验收标准
@@ -160,17 +191,25 @@ StageBar/
 │   ├── shot-sidebar-popover.png         # 展开侧边栏 + 菜单栏弹出监控面板实图
 │   └── shot-horizontal-bars.png         # 顶部/底部横向切换条实图
 └── Sources/StageBar/
-    ├── StageBarApp.swift                # 应用入口、四向停靠面板、ACP 工作台窗口与悬浮气泡
-    ├── StageStore.swift                 # 全局状态管理、定时监控调度与 ACP 会话编排
-    ├── Models.swift                     # 数据模型、停靠模式与 UserDefaults 持久化
+    ├── StageBarApp.swift                # 应用入口、主菜单、四向停靠面板、ACP 工作台 / 偏好设置窗口与悬浮气泡
+    ├── StageStore.swift                 # 全局状态管理、分档轮询调度与 ACP 会话编排
+    ├── Models.swift                     # 数据模型、外观 / 快捷键 / 菜单栏档位枚举、开机自启与 UserDefaults 持久化
     ├── WindowController.swift           # LaunchServices 强力唤起、AX 窗口贴合与 Space 探测
     ├── ProcessMonitor.swift             # libproc 进程树聚合（RAM / CPU）
-    ├── HotKeyManager.swift              # Carbon 全局快捷键 (⌥1~⌥9 / ⌥`)
+    ├── HotKeyManager.swift              # Carbon 全局快捷键（修饰键方案可配置）
+    ├── TransitionOverlayController.swift # 应用切换过场动画（毛玻璃脉冲 / 截屏交叉淡入）
+    ├── UpdateChecker.swift              # GitHub Releases 版本更新检查 + 应用内更新状态编排
+    ├── AppUpdater.swift                 # 应用内自动更新：下载 / SHA-256 · Bundle ID · 签名校验 / 脱离式替换并重启
     ├── ACPDiscovery.swift               # 本机 ACP Agent CLI 扫描、实时握手探测与 AI App 分类
     ├── ACPClient.swift                  # 原生 Swift ACP v1 JSON-RPC 2.0 引擎
     └── Views/
         ├── SidebarView.swift            # 四向停靠条、弹出监控面板与零延迟悬浮提示
         ├── ACPWorkspaceView.swift       # 内置原生 ACP 多标签对话与权限审批容器
+        ├── RunningDrawerView.swift       # 「全桌面运行中」横向抽屉与贴边定位
+        ├── AppReorderSupport.swift       # 受管应用拖拽排序（载荷 / 落点代理 / 会话结束监测）
+        ├── SettingsView.swift           # 偏好设置窗口（通用 / 快捷键 / 工作区 / ACP 代理）
+        ├── UpdateControls.swift         # 偏好设置「版本」区块的应用内更新控件（主按钮 / 进度 / 失败重试）
+        ├── Theme.swift                  # 浅色 / 深色 / 强调色自适应语义色
         └── AddAppSheet.swift            # 运行中 / 已安装应用选择器
 ```
 

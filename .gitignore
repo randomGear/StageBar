@@ -5,6 +5,13 @@ dist/
 *.xcodeproj/
 *.xcworkspace/
 
+# Code-signing private keys — never commit (see scripts/setup_signing_cert.sh)
+*.p12
+*.pfx
+*.pem
+*.key
+*.keychain-db
+
 # macOS system files
 .DS_Store
 ._*

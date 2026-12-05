@@ -1,6 +1,6 @@
 # StageBar 开发路线图与任务清单（v0.8.0+）
 
-> **当前基线**：`v0.7.6`（核心功能、图标视觉、GitHub Releases 自动发布链路已完备）  
+> **当前基线**：`v0.8.0`（在 `v0.7.6` 的核心功能、图标视觉与 GitHub Releases 自动发布链路之上，补齐 P0，并提前带入 P1-0 抽屉、拖拽排序、切换过场动画、固定自签名证书与应用内自动更新）  
 > **当前策略**：**先开源打磨口碑**，把「苹果原生基本功」补齐达到 `v0.8.0` 开源公测标准，再视社区反馈推进 P1/P2 与后续商业化/公证。
 
 ---
@@ -9,7 +9,15 @@
 
 本里程碑目标：修补 Apple PM 代码审计中暴露的全部 3 项 P0 体验硬伤，让 StageBar 在浅色/深色 macOS、MacBook 电池续航与日常开机常驻场景下都达到“原生大厂级”体验。
 
+> **发版状态（2026-12-05）**：`v0.8.0`（Build 15）打包发布。除下列 P0-1 ~ P0-3 外，还一并包含原属 Milestone 2 的 **P1-0「全桌面运行中」抽屉**（提前实现），以及路线图之外新增的 **受管应用拖拽排序**、**应用切换过场动画**、**固定自签名证书 + 应用内自动更新**（见 `docs/ARCHITECTURE.md` §2.12–2.14）。Release 默认经 CI 用固定证书签名（未配置 Secret 时退回 ad-hoc）。**这些项目的真机验收尚未完成**，清单见 `AGENTS.md` 第 5 节。
+
 ### P0-1：浅色 / 深色模式与系统强调色完整适配
+
+> **状态（2026-12-05）：已完成（代码就绪，已随 `v0.8.0` 发布）**
+> - `SidebarView.swift` + `ACPWorkspaceView.swift` 中的 58 处硬编码 `Color.white` / `Color.black` 已全部清零；新增 `Views/Theme.swift` 收口语义色（`accentFill` / `onAccent` / `status*` / `contrastInk` / `shadowInk`），规则见 `docs/ARCHITECTURE.md` §2.3。
+> - 仍保留的固定色：`StageBarBrandMark` 的品牌蓝（按要求不改）；ACP 状态圆点（`thinking` 蓝、`connecting` 黄）与「未验证」徽标（蓝）属于类别状态色，不跟随强调色；未运行应用的灰色（`Color.gray.opacity(0.45)`）在浅 / 深色下均可读。
+> - 超出原计划的改动：停靠栏材质在浅色外观下由 `.hudWindow` 改为 `.menu`（原材质浅色变体是中灰，对比度不足）；悬浮气泡改用 `.popover` 材质。
+> - **验证方式**：离屏渲染对比 + WCAG 对比度测量（浅色状态文字由 ~1.2:1 提升到可读）。**真机上的半透明效果尚未由人工目视确认。**
 
 - **问题现状**：`SidebarView.swift`、`ACPWorkspaceView.swift` 及 `FloatingTooltipBubbleView` 中存在约 **58 处硬编码的 `Color.white` / `Color.black` 及硬编码 `Color.blue`**。在 macOS 浅色模式（Light Mode）下卡片、边框、悬浮气泡和文字对比度会失效。
 - **涉及文件**：
@@ -34,6 +42,12 @@
 ---
 
 ### P0-2：标准偏好设置窗口（`⌘,`）+ 开机自启 + 快捷键自定义 + 刘海屏菜单栏档位
+
+> **状态（2026-12-05）：已完成（代码就绪，已随 `v0.8.0` 发布）**
+> - 新增 `Views/SettingsView.swift`（通用 / 快捷键 / 工作区 / ACP 代理 4 个 Tab）、`LoginItemController`（`SMAppService.mainApp`）、`MenuBarDisplayMode`（含旧键 `StageBar.showMenuBarStats.v1` 迁移）、`HotKeyModifierScheme`；`build_app.sh` 与 `Package.swift` 已链接 `ServiceManagement`。架构说明见 `docs/ARCHITECTURE.md` §2.4–2.5。
+> - 为让 `⌘,` / `⌘Q` 与文本框的 ⌘C ⌘V ⌘X ⌘A 撤销重做生效，`AppDelegate` 额外补了一份最小主菜单（`LSUIElement` 应用默认没有主菜单），并新增停靠栏齿轮按钮作为设置入口。
+> - **已知局限**：macOS 允许不同进程注册相同的全局快捷键且不报错，因此与其它应用撞车**无法检测**；设置页「冲突说明」如实告知，仅系统真正拒绝注册时才列出失败项。
+> - **未由人工在真机确认**：`SMAppService` 在 ad-hoc 签名构建上的登记结果（代码已对拒绝情形准备了回滚与文案）、`⌘,` / `⌘W` 与编辑快捷键的实际按键行为。
 
 - **问题现状**：缺少 `⌘,` 设置页；没有开机自启；`⌥1`~`⌥9` 与 `⌥\`` 写死在 `HotKeyManager.swift` 中易与终端/IDE 冲突；MacBook 刘海屏下菜单栏文字易被遮挡。
 - **涉及文件**：
@@ -65,6 +79,11 @@
 
 ### P0-3：锁屏 / 休眠节能降频 & 轻量版本更新检查
 
+> **状态（2026-12-05）：已完成（代码就绪，已随 `v0.8.0` 发布）**
+> - 轮询节拍收口为 `StageStore.MonitorCadence`：`active` 2s（tolerance 0.4）→ `reduced` 10s（tolerance 2.0，停靠栏隐藏且菜单栏为「仅图标」）→ `paused`（熄屏或锁屏）；暂停前落盘今日时长，恢复时重置计时起点并立即刷新。详见 `docs/ARCHITECTURE.md` §2.6。
+> - 新增 `UpdateChecker.swift`：启动 5 秒后静默检查 GitHub `releases/latest`，24 小时节流，semver 比较，失败时自动检查静默 / 手动检查给出可读原因；入口在菜单栏右键菜单与「偏好设置 › 通用 › 版本」。详见 `docs/ARCHITECTURE.md` §2.9。
+> - **验证方式**：离屏 harness（节拍切换、semver 11 条断言、桩 HTTP 的四种状态、真实 GitHub API 返回「已是最新」）。**真实的熄屏 / 锁屏分布式通知尚未在真机触发验证**；代码里留有兜底（应用激活时清除残留的锁屏标记）。
+
 - **问题现状**：`StageStore.swift` 的 2 秒定时器在锁屏/熄屏/隐藏时仍持续调用 `proc_listallpids` 和 `CGWindowListCopyWindowInfo`，影响 MacBook 电池续航；且无应用内新版提醒。
 - **涉及文件**：
   - `Sources/StageBar/StageStore.swift`
@@ -84,9 +103,34 @@
 
 ---
 
-## Milestone 2：v0.9.0 — 社区口碑与 ACP 体验深化（P1）
+## Milestone 2：v0.9.0 — 社区口碑与体验深化（P1）
 
-完成 v0.8.0 后，重点提升陌生用户的 30 秒上手率与 ACP 工作台的日常可用性：
+完成 v0.8.0 后，重点补齐「全桌面运行中软件一键接管」能力，并提升陌生用户的 30 秒上手率与 ACP 工作台的日常可用性：
+
+### P1-0（头号需求）：折叠式「全桌面运行中」横向抽屉与一键接管
+
+> **状态（2026-12-05）：已完成（代码就绪，已随 `v0.8.0` 发布）**
+> - 新增 `Views/RunningDrawerView.swift`（抽屉、卡片、三种停靠布局各 1 格的折叠入口）与 `StageBarApp.swift` 中的 `RunningAppsDrawerPanel`；列表计算、合并采样、Space 状态与贴边定位规则见 `docs/ARCHITECTURE.md` §2.11，新增的 2 个存储键见 §2.10。
+> - 与原计划的差异：筛选项实现为单一分段控件「全部 / 仅异屏 / 按内存排序」（名称排序是列表默认顺序）；「异屏」把其它桌面与原生全屏都算在内。
+> - 超出原计划的改动：未接管应用的 RAM / CPU 并入同一次 `ProcessMonitor.sample()`（`sample()` 以上一次调用为 CPU 基线，同一节拍调用两次会互相污染）；Space 基础分类只看窗口列表，需要辅助功能的细节（原生全屏 / 标准窗口全部最小化）只在抽屉展开期间于后台队列探测并带超时；`NSWorkspace` 里进程已不存在的残留记录会被过滤；`WindowController.detectSpaceStatuses` 新增 `axDetail` 参数（默认值保持受管应用的原有行为）。
+> - **验证方式**：离屏 harness 71 条断言（列表计算、采样拆分、忽略 / 清空 / 接管的持久化与槽位、三种筛选、四个停靠方向及窄 / 矮屏幕的定位、入口点击区域、开关持久化）+ 浅色 / 深色渲染逐张目检。**以下只能在真机确认、尚未验证**：抽屉的半透明材质与滑出动画、点击抽屉外部收起（全局鼠标监听）、`Esc` 收起（抽屉是不激活应用的 key 面板，展开期间按键会送往抽屉）、辅助功能可信时的后台 AX 细节探测、在桌面 2/3 用 Spotlight 打开应用后角标实时 +1 的完整链路。
+
+- **核心场景**：用户从 Spotlight / Dock / 任意桌面打开的软件，平时不必堆进侧边栏破坏极简感；侧边栏底部仅保留 **1 个折叠入口（带未接管运行中数量角标）**，点击后从停靠栏外侧**横向展开**轻量抽屉，一键浏览并选择「接管」进 StageBar 主列表（或直接切换 / 收拢 / 退出 / 忽略）。
+- **涉及文件**：
+  - `Sources/StageBar/Models.swift`（新增忽略列表持久化键 `StageBar.ignoredRunningApps.v1` 与开关 `StageBar.showRunningDrawerEntry.v1`，默认开启）
+  - `Sources/StageBar/StageStore.swift`（基于 `NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }` 计算 `unmanagedRunningApps`，剔除 `managedApps`、StageBar 自身与忽略列表；采样其进程树 RAM/CPU 与 `AppSpaceStatus`；提供 `adoptRunningApp(_:)` 一键接管与 `ignoreRunningApp(_:)`）
+  - `Sources/StageBar/StageBarApp.swift`（新增独立无边框、自适应浅/深色外观的 `RunningAppsDrawerPanel`，紧贴 `hudPanel` 外侧按停靠方向展开：左停靠→向右展，右停靠→向左展，顶停靠→向下展，底停靠→向上展；点击面板外或按 `Esc` 自动收起；`hudPanel` 隐藏时联动收起）
+  - 新增 `Sources/StageBar/Views/RunningDrawerView.swift`（双列紧凑卡片列表，支持「全部 / 仅异屏」与「按内存 / 名称」切换；点击卡片直接切换过去，右侧按钮一键「+ 接管」并平滑移出抽屉，右键菜单支持「收拢到当前桌面 / 忽略 / 退出 / 强制退出」）
+  - `Sources/StageBar/Views/SidebarView.swift`（在精简侧边栏、展开侧边栏与横向条末端新增 1 格折叠入口，展示未接管运行中数量角标；若含异屏应用，角标高亮橙色提示）
+  - `Sources/StageBar/Views/SettingsView.swift`（「工作区」Tab 新增开关及「清空已忽略应用」入口）
+- **设计约束**：
+  - **绝不默认平铺**所有运行中软件进主侧边栏，主列表仅保留用户固定/接管的应用，确保 `⌥2`~`⌥9` 槽位稳定不乱。
+  - **纯公开 API**：仅用 `NSWorkspace.runningApplications` + 现有 `ProcessMonitor` + `CGWindowListCopyWindowInfo`，不新增权限要求。
+  - **遵循 `Theme.swift` 语义色**：抽屉面板严格适配浅色/深色与系统强调色。
+- **验收标准**：
+  - 在桌面 2/3 用 Spotlight 打开任意未托管应用（如预览、系统设置），侧边栏折叠入口角标实时 +1，点击后横向抽屉准确显示其图标、RAM/CPU 与「异屏」标记。
+  - 点击「+ 接管」后，该应用立即加入主侧边栏列表并从抽屉移除，同时纳入快捷键与窗口避让管理。
+  - 点击抽屉外部或按 `Esc` 立即收起，不抢占或意外触发桌面切换。
 
 - **P1-1：首次启动 2 步极简引导（Onboarding）**
   - 第 1 步：勾选想托管的常用 App（默认高亮已探测到的本机 ACP Agent）。

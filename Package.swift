@@ -16,7 +16,10 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
-                .linkedFramework("Carbon")
+                .linkedFramework("Carbon"),
+                .linkedFramework("CryptoKit"),
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("ScreenCaptureKit")
             ]
         )
     ],

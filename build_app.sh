@@ -28,6 +28,9 @@ TMPDIR=/tmp CLANG_MODULE_CACHE_PATH="$CACHE_DIR" swiftc \
   -framework ApplicationServices \
   -framework Carbon \
   -framework Combine \
+  -framework CryptoKit \
+  -framework ServiceManagement \
+  -framework ScreenCaptureKit \
   -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
   "$ROOT_DIR"/Sources/StageBar/*.swift \
   "$ROOT_DIR"/Sources/StageBar/Views/*.swift
@@ -61,9 +64,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.7.6</string>
+    <string>0.8.0</string>
     <key>CFBundleVersion</key>
-    <string>14</string>
+    <string>15</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -76,8 +79,44 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> Ad-hoc signing $APP_BUNDLE..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+# ── 签名身份 ──────────────────────────────────────────────────────────────
+# 优先级：环境变量 STAGEBAR_SIGN_IDENTITY > 钥匙串里可用的「StageBar Dev Signer」> ad-hoc（-）。
+# ad-hoc 签名每次重新编译后指定要求都会变，辅助功能 / 屏幕录制等授权会被系统重置；
+# 固定自签名证书的指定要求保持不变，覆盖安装后权限得以保留（见 scripts/setup_signing_cert.sh）。
+SIGN_IDENTITY="${STAGEBAR_SIGN_IDENTITY:-}"
+SIGN_IDENTITY_SOURCE="STAGEBAR_SIGN_IDENTITY"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  # `-v` 只列出「受信任且可用于代码签名」的身份；证书没设代码签名信任时不会命中
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"StageBar Dev Signer"'; then
+    SIGN_IDENTITY="StageBar Dev Signer"
+    SIGN_IDENTITY_SOURCE="login keychain"
+  fi
+fi
+
+if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
+  echo "==> Signing $APP_BUNDLE..."
+  echo "    identity: $SIGN_IDENTITY (from $SIGN_IDENTITY_SOURCE)"
+  # 身份不可用时直接失败，绝不悄悄退回 ad-hoc：那会让 Release 的签名身份悄悄变化，更新后权限全部丢失
+  if ! codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"; then
+    echo "error: 无法使用签名身份「${SIGN_IDENTITY}」完成签名。" >&2
+    echo "       请确认证书已导入钥匙串、私钥可用且已信任用于代码签名" >&2
+    echo "       （运行 scripts/setup_signing_cert.sh 重新配置），" >&2
+    echo "       或显式改用 ad-hoc 签名：STAGEBAR_SIGN_IDENTITY=- ./build_app.sh" >&2
+    exit 1
+  fi
+else
+  echo "==> Ad-hoc signing $APP_BUNDLE..."
+  codesign --force --deep --sign - "$APP_BUNDLE"
+  echo ""
+  echo "==> [提示] 本次使用 ad-hoc 签名：每次重新编译后签名身份都会变化，"
+  echo "           覆盖安装 / 应用内更新后，辅助功能、屏幕录制等权限需要重新授予。"
+  echo "           运行 scripts/setup_signing_cert.sh 配置固定自签名证书「StageBar Dev Signer」，"
+  echo "           之后 build_app.sh 会自动检测并使用它（也可用 STAGEBAR_SIGN_IDENTITY 指定其它身份）。"
+  echo ""
+fi
+
+echo "==> Verifying signature..."
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> Done! App bundle ready at:"
 echo "    $APP_BUNDLE"

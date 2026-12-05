@@ -55,7 +55,7 @@ struct ACPWorkspaceView: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 26, height: 24)
-                    .background(Color.white.opacity(0.08))
+                    .background(Color.primary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
@@ -63,7 +63,7 @@ struct ACPWorkspaceView: View {
             .padding(.trailing, 12)
         }
         .frame(height: 44)
-        .background(Color.black.opacity(0.18))
+        .background(Color.contrastInk(0.18))
     }
 
     @ViewBuilder
@@ -75,14 +75,14 @@ struct ACPWorkspaceView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(Color.accentColor)
                     Text(shortPath(session.workingDirectory))
                         .font(.system(size: 11, design: .monospaced))
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(Color.white.opacity(0.08))
+                .background(Color.primary.opacity(0.08))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
@@ -94,7 +94,7 @@ struct ACPWorkspaceView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.07))
+                    .background(Color.primary.opacity(0.07))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
@@ -105,7 +105,7 @@ struct ACPWorkspaceView: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 26, height: 24)
-                    .background(Color.white.opacity(0.08))
+                    .background(Color.primary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
@@ -118,7 +118,7 @@ struct ACPWorkspaceView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 26, height: 24)
-                    .background(Color.white.opacity(0.08))
+                    .background(Color.primary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
@@ -178,14 +178,15 @@ private struct ACPTabButton: View {
     let isSelected: Bool
     let onSelect: () -> Void
 
+    /// 固定状态语义色，不跟随强调色（否则石墨强调色会与「未连接」灰色混淆）。
     private var stateDotColor: Color {
         switch session.runState {
         case .disconnected: return .gray.opacity(0.55)
         case .connecting: return .yellow
-        case .ready: return .green
+        case .ready: return Color.statusGreen
         case .thinking: return .blue
-        case .needsApproval: return .orange
-        case .error: return .red
+        case .needsApproval: return Color.statusOrange
+        case .error: return Color.statusRed
         }
     }
 
@@ -206,25 +207,25 @@ private struct ACPTabButton: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
-                        .background(Color.orange)
+                        .background(Color.statusOrange)
                         .clipShape(Capsule())
                 } else {
                     Text(session.agent.badgeText)
                         .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(session.agent.isVerified ? Color.green : Color.secondary)
+                        .foregroundStyle(session.agent.isVerified ? Color.statusGreen : Color.secondary)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
-                        .background(session.agent.isVerified ? Color.green.opacity(0.16) : Color.white.opacity(0.08))
+                        .background(session.agent.isVerified ? Color.statusGreen.opacity(0.16) : Color.primary.opacity(0.08))
                         .clipShape(Capsule())
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(isSelected ? Color.white.opacity(0.12) : Color.clear)
+            .background(isSelected ? Color.primary.opacity(0.12) : Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(isSelected ? Color.blue.opacity(0.6) : Color.clear, lineWidth: 1)
+                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -263,7 +264,7 @@ private struct ACPActiveSessionPane: View {
     private func errorBanner(_ message: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.red)
+                .foregroundStyle(Color.statusRed)
             Text(message)
                 .font(.system(size: 11.5))
                 .lineLimit(2)
@@ -276,7 +277,7 @@ private struct ACPActiveSessionPane: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(Color.red.opacity(0.14))
+        .background(Color.statusRed.opacity(0.14))
     }
 
     private var emptyConversationView: some View {
@@ -285,11 +286,11 @@ private struct ACPActiveSessionPane: View {
 
             ZStack {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color.blue.opacity(0.16))
+                    .fill(Color.accentColor.opacity(0.16))
                     .frame(width: 52, height: 52)
                 Image(systemName: session.agent.symbolName)
                     .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(Color.accentColor)
             }
 
             Text(session.agent.displayName)
@@ -298,10 +299,10 @@ private struct ACPActiveSessionPane: View {
             HStack(spacing: 8) {
                 Text(session.agent.badgeText)
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Color.statusGreen)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.16))
+                    .background(Color.statusGreen.opacity(0.16))
                     .clipShape(Capsule())
 
                 if !session.agent.versionText.isEmpty {
@@ -367,7 +368,7 @@ private struct ACPActiveSessionPane: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "shield.lefthalf.filled")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Color.statusOrange)
                 Text("Permission Required (ACP) · \(perm.title)")
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
@@ -379,7 +380,7 @@ private struct ACPActiveSessionPane: View {
                     .foregroundStyle(.primary.opacity(0.9))
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.black.opacity(0.35))
+                    .background(Color.contrastInk(0.35))
                     .clipShape(RoundedRectangle(cornerRadius: 7))
             }
 
@@ -393,26 +394,26 @@ private struct ACPActiveSessionPane: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(isOnce ? Color.white : Color.primary)
+                    .foregroundStyle(isOnce ? Color.onAccent : Color.primary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(
                         isOnce
-                            ? Color.blue
-                            : (isAllow ? Color.white.opacity(0.14) : Color.red.opacity(0.22))
+                            ? Color.accentColor
+                            : (isAllow ? Color.primary.opacity(0.14) : Color.statusRed.opacity(0.22))
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
             }
         }
         .padding(14)
-        .background(Color.orange.opacity(0.10))
+        .background(Color.statusOrange.opacity(0.10))
         .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(
                     LinearGradient(
-                        colors: [Color.orange.opacity(0.75), Color.blue.opacity(0.65)],
+                        colors: [Color.statusOrange.opacity(0.75), Color.accentColor.opacity(0.65)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
@@ -428,11 +429,11 @@ private struct ACPActiveSessionPane: View {
                 .font(.system(size: 13))
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(Color.white.opacity(0.07))
+                .background(Color.primary.opacity(0.07))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8)
                 )
                 .onSubmit {
                     submitPrompt()
@@ -446,7 +447,7 @@ private struct ACPActiveSessionPane: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 34, height: 34)
-                        .background(Color.red.opacity(0.85))
+                        .background(Color.statusRed.opacity(0.85))
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -457,9 +458,9 @@ private struct ACPActiveSessionPane: View {
                 } label: {
                     Image(systemName: "paperplane.fill")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.onAccent)
                         .frame(width: 34, height: 34)
-                        .background(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.blue.opacity(0.35) : Color.blue)
+                        .background(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.accentColor.opacity(0.35) : Color.accentColor)
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -468,7 +469,7 @@ private struct ACPActiveSessionPane: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
-        .background(Color.black.opacity(0.15))
+        .background(Color.contrastInk(0.15))
     }
 
     private func submitPrompt() {
@@ -492,20 +493,20 @@ private struct ACPMessageBubble: View {
                 Spacer(minLength: 60)
                 Text(message.text)
                     .font(.system(size: 13))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.onAccent)
                     .textSelection(.enabled)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
-                    .background(Color.blue.opacity(0.75))
+                    .background(Color.accentFill(0.75))
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         } else {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: agentSymbol)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(Color.accentColor)
                     .frame(width: 26, height: 26)
-                    .background(Color.blue.opacity(0.16))
+                    .background(Color.accentColor.opacity(0.16))
                     .clipShape(Circle())
                     .padding(.top, 2)
 
@@ -524,7 +525,7 @@ private struct ACPMessageBubble: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.05))
+                        .background(Color.primary.opacity(0.05))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
 
@@ -558,11 +559,11 @@ private struct ACPMessageBubble: View {
             if tool.status == "completed" {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 12))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Color.statusGreen)
             } else if tool.status == "failed" {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 12))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Color.statusRed)
             } else {
                 ProgressView()
                     .controlSize(.mini)
@@ -583,11 +584,11 @@ private struct ACPMessageBubble: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(Color.white.opacity(0.06))
+        .background(Color.primary.opacity(0.06))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.7)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.7)
         )
     }
 }

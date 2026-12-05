@@ -2,12 +2,23 @@ import AppKit
 import SwiftUI
 
 struct VisualEffectBackground: NSViewRepresentable {
+    /// 深色外观下使用的材质（保持既有观感）。
     var material: NSVisualEffectView.Material = .hudWindow
+    /// 浅色外观下使用的材质；为 nil 时两种外观共用 `material`。
+    /// `.hudWindow` 的浅色变体是中灰色（~#C5），正文次级色与状态色的对比度都偏低，
+    /// 因此停靠栏在浅色外观下改用更明亮的菜单材质。
+    var lightMaterial: NSVisualEffectView.Material? = nil
     var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var resolvedMaterial: NSVisualEffectView.Material {
+        colorScheme == .dark ? material : (lightMaterial ?? material)
+    }
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
-        view.material = material
+        view.material = resolvedMaterial
         view.blendingMode = blendingMode
         view.state = .active
         view.wantsLayer = true
@@ -15,7 +26,7 @@ struct VisualEffectBackground: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
+        nsView.material = resolvedMaterial
         nsView.blendingMode = blendingMode
         nsView.state = .active
     }
@@ -48,11 +59,11 @@ struct FloatingTooltipBubbleView: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(info.title)
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(.primary)
             if !info.detail.isEmpty {
                 Text(info.detail)
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.84))
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -60,14 +71,15 @@ struct FloatingTooltipBubbleView: View {
         .padding(.vertical, 8)
         .frame(maxWidth: 300, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.black.opacity(0.86))
+            // 自适应系统材质：浅色外观下为浅色气泡，深色外观下为深色气泡
+            VisualEffectBackground(material: .popover, blendingMode: .behindWindow)
         )
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8)
         )
-        .shadow(color: .black.opacity(0.42), radius: 10, x: 0, y: 4)
+        .shadow(color: Color.shadowInk(0.42), radius: 10, x: 0, y: 4)
         .padding(4)
     }
 }
@@ -76,11 +88,25 @@ struct MonitorPanelView: View {
     @ObservedObject var store: StageStore
     let onOpenAddApp: () -> Void
     let onHidePanel: () -> Void
+    let onOpenSettings: () -> Void
     let onQuitStageBar: () -> Void
+
+    /// 正在被拖拽排序的应用 bundleID（三条受管应用列表共用）。
+    @State private var draggingAppID: String?
+
+    /// 拖拽排序的接线；搜索筛选时不允许拖拽。
+    private var appReorderLink: AppReorderLink {
+        AppReorderLink(
+            isEnabled: store.searchText.isEmpty,
+            draggingID: $draggingAppID,
+            onDragStarted: { store.showTooltip(nil) },
+            moveBefore: { store.moveApp(fromID: $0, toBeforeID: $1) }
+        )
+    }
 
     var body: some View {
         ZStack {
-            VisualEffectBackground(material: .hudWindow, blendingMode: .behindWindow)
+            VisualEffectBackground(material: .hudWindow, lightMaterial: .menu, blendingMode: .behindWindow)
 
             Group {
                 if store.dockPosition.isHorizontal {
@@ -95,7 +121,7 @@ struct MonitorPanelView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
         )
     }
 
@@ -130,10 +156,10 @@ struct MonitorPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.statusOrange)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(Color.orange.opacity(0.16))
+                .background(Color.statusOrange.opacity(0.16))
                 .clipShape(RoundedRectangle(cornerRadius: 7))
                 .onHover { hovering in
                     store.showTooltip(hovering ? HoverTooltipInfo(
@@ -149,10 +175,10 @@ struct MonitorPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(Color.onAccent)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(Color.blue.opacity(0.85))
+                .background(Color.accentFill(0.85))
                 .clipShape(RoundedRectangle(cornerRadius: 7))
                 .onHover { hovering in
                     store.showTooltip(hovering ? HoverTooltipInfo(
@@ -163,10 +189,10 @@ struct MonitorPanelView: View {
             } else if store.allRunningOnCurrentSpace {
                 Text("同桌面")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Color.statusGreen)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 4)
-                    .background(Color.green.opacity(0.14))
+                    .background(Color.statusGreen.opacity(0.14))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .onHover { hovering in
                         store.showTooltip(hovering ? HoverTooltipInfo(
@@ -180,7 +206,7 @@ struct MonitorPanelView: View {
                 .frame(height: compact ? 22 : 28)
                 .opacity(0.25)
 
-            // Center horizontal app list (Collapsible ACP hub [⌥1] + native apps [⌥2...])
+            // Center horizontal app list (Collapsible ACP hub [slot 1] + native apps [slot 2...])
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: compact ? 5 : 6) {
                     if !store.acpSessions.isEmpty {
@@ -214,7 +240,7 @@ struct MonitorPanelView: View {
                         HorizontalAppChip(
                             app: app,
                             metrics: store.metrics(for: app),
-                            slotNumber: store.slotIndex(for: app),
+                            slotBadge: store.slotBadge(for: app),
                             isCompact: compact,
                             canMoveUp: store.managedApps.first != app,
                             canMoveDown: store.managedApps.last != app,
@@ -225,6 +251,9 @@ struct MonitorPanelView: View {
                             onForceQuit: { store.quitApp(app, force: true) },
                             onMoveUp: { store.moveUp(app) },
                             onMoveDown: { store.moveDown(app) },
+                            onMoveToFront: { store.moveAppToFront(app) },
+                            onMoveToLast: { store.moveAppToLast(app) },
+                            reorder: appReorderLink,
                             onRemove: { store.removeApp(app) },
                             onTooltip: { store.showTooltip($0) }
                         )
@@ -255,7 +284,12 @@ struct MonitorPanelView: View {
                 dockPositionMenuButton
                 sameSpaceButton
                 focusModeButton
+                settingsButton
                 addButton
+                // 横向条末端的「全桌面运行中」折叠入口（1 格）
+                if store.showRunningDrawerEntry {
+                    RunningDrawerStripEntry(store: store)
+                }
             }
             .padding(.trailing, 10)
         }
@@ -282,6 +316,7 @@ struct MonitorPanelView: View {
                     dockPositionMenuButton
                     sameSpaceButton
                     focusModeButton
+                    settingsButton
                 }
                 .padding(.top, 10)
                 .padding(.bottom, 8)
@@ -319,10 +354,10 @@ struct MonitorPanelView: View {
                     } label: {
                         Image(systemName: "hand.raised.fill")
                             .font(.system(size: 13))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.statusOrange)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
-                            .background(Color.orange.opacity(0.16))
+                            .background(Color.statusOrange.opacity(0.16))
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                     .buttonStyle(.plain)
@@ -348,10 +383,10 @@ struct MonitorPanelView: View {
                     } label: {
                         Text("切屏!")
                             .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.statusOrange)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
-                            .background(Color.orange.opacity(0.16))
+                            .background(Color.statusOrange.opacity(0.16))
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain)
@@ -364,7 +399,7 @@ struct MonitorPanelView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.left.arrow.right.circle.fill")
                             .font(.system(size: 11))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.statusOrange)
                         Text(warning)
                             .font(.system(size: 10))
                             .foregroundStyle(.primary.opacity(0.9))
@@ -372,7 +407,7 @@ struct MonitorPanelView: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
-                    .background(Color.orange.opacity(0.14))
+                    .background(Color.statusOrange.opacity(0.14))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .padding(.horizontal, 10)
                     .padding(.bottom, 6)
@@ -386,10 +421,10 @@ struct MonitorPanelView: View {
                     } label: {
                         Text("收拢\(store.offSpaceApps.count)")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.onAccent)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 5)
-                            .background(Color.blue.opacity(0.85))
+                            .background(Color.accentFill(0.85))
                             .clipShape(RoundedRectangle(cornerRadius: 7))
                     }
                     .buttonStyle(.plain)
@@ -410,10 +445,10 @@ struct MonitorPanelView: View {
                 if compact {
                     Text("同屏")
                         .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Color.statusGreen)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 3.5)
-                        .background(Color.green.opacity(0.13))
+                        .background(Color.statusGreen.opacity(0.13))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                         .padding(.horizontal, 8)
                         .padding(.bottom, 6)
@@ -427,15 +462,15 @@ struct MonitorPanelView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 10.5))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(Color.statusGreen)
                         Text("全部在当前桌面（零滑屏切换）")
                             .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(Color.statusGreen)
                         Spacer()
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(Color.green.opacity(0.12))
+                    .background(Color.statusGreen.opacity(0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 7))
                     .padding(.horizontal, 10)
                     .padding(.bottom, 6)
@@ -493,12 +528,12 @@ struct MonitorPanelView: View {
                             .padding(.vertical, 2)
                     }
 
-                    ForEach(Array(store.displayedApps.enumerated()), id: \.element.id) { index, app in
+                    ForEach(Array(store.displayedApps.enumerated()), id: \.element.id) { _, app in
                         if compact {
                             CompactEdgeAppTile(
                                 app: app,
                                 metrics: store.metrics(for: app),
-                                slotNumber: store.slotIndex(for: app),
+                                slotBadge: store.slotBadge(for: app),
                                 canMoveUp: store.managedApps.first != app,
                                 canMoveDown: store.managedApps.last != app,
                                 onSelect: { store.selectApp(app) },
@@ -508,6 +543,9 @@ struct MonitorPanelView: View {
                                 onForceQuit: { store.quitApp(app, force: true) },
                                 onMoveUp: { store.moveUp(app) },
                                 onMoveDown: { store.moveDown(app) },
+                                onMoveToFront: { store.moveAppToFront(app) },
+                                onMoveToLast: { store.moveAppToLast(app) },
+                                reorder: appReorderLink,
                                 onRemove: { store.removeApp(app) },
                                 onTooltip: { store.showTooltip($0) }
                             )
@@ -515,7 +553,7 @@ struct MonitorPanelView: View {
                             MonitorAppCard(
                                 app: app,
                                 metrics: store.metrics(for: app),
-                                slotNumber: store.slotIndex(for: app),
+                                slotBadge: store.slotBadge(for: app),
                                 isKeyboardSelected: false,
                                 isNarrow: true,
                                 canReorder: store.sortMode == .manual,
@@ -528,10 +566,14 @@ struct MonitorPanelView: View {
                                 onForceQuit: { store.quitApp(app, force: true) },
                                 onMoveUp: { store.moveUp(app) },
                                 onMoveDown: { store.moveDown(app) },
+                                onMoveToFront: { store.moveAppToFront(app) },
+                                onMoveToLast: { store.moveAppToLast(app) },
+                                reorder: appReorderLink,
                                 onRemove: { store.removeApp(app) },
                                 onTooltip: { store.showTooltip($0) }
                             )
-                            .id(index)
+                            // 标识跟随应用而不是位置：拖拽排序时卡片才会滑动让位，而不是原地换内容
+                            .id(app.id)
                         }
                     }
                 }
@@ -544,6 +586,11 @@ struct MonitorPanelView: View {
 
             if compact {
                 VStack(spacing: 6) {
+                    // 精简侧边栏底部的「全桌面运行中」折叠入口（1 格）
+                    if store.showRunningDrawerEntry {
+                        RunningDrawerCompactEntry(store: store)
+                            .padding(.horizontal, 6)
+                    }
                     Text(store.compactTotalMemory)
                         .font(.system(size: 9.5, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
@@ -557,13 +604,11 @@ struct MonitorPanelView: View {
                             .font(.system(size: 10.5, weight: .medium, design: .rounded))
                             .foregroundStyle(.secondary)
                         Spacer()
+                        settingsButton
                         HUDIconButton(
                             systemName: "eye.slash",
                             isActive: false,
-                            tooltip: HoverTooltipInfo(
-                                title: "暂时隐藏侧边栏 (⌥`)",
-                                detail: "随时再按 ⌥` 或点顶部菜单栏图标重新呼出。"
-                            ),
+                            tooltip: hidePanelTooltip,
                             onHoverChanged: { store.showTooltip($0) },
                             action: onHidePanel
                         )
@@ -580,10 +625,15 @@ struct MonitorPanelView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.10))
+                        .background(Color.primary.opacity(0.10))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                     .buttonStyle(.plain)
+
+                    // 展开侧边栏底部的「全桌面运行中」折叠入口（1 格）
+                    if store.showRunningDrawerEntry {
+                        RunningDrawerExpandedEntry(store: store)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -600,21 +650,24 @@ struct MonitorPanelView: View {
                     StageBarBrandMark(size: 16)
                     Text("StageBar")
                         .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
+                        .layoutPriority(1)
                 }
 
                 HStack(spacing: 4) {
                     Circle()
-                        .fill(Color.green.opacity(0.9))
+                        .fill(Color.statusGreen.opacity(0.9))
                         .frame(width: 6, height: 6)
+                    // 读数位数较多时允许缩小 / 截断，避免把标题挤成两行
                     Text("\(store.runningCount)/\(store.managedApps.count) · \(store.compactTotalMemory) · \(store.formattedTotalCPU)")
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .minimumScaleFactor(0.8)
                 }
                 .font(.system(size: 11, weight: .medium, design: .rounded))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3.5)
-                .background(Color.white.opacity(0.07))
+                .background(Color.primary.opacity(0.07))
                 .clipShape(Capsule())
 
                 Spacer()
@@ -667,7 +720,7 @@ struct MonitorPanelView: View {
                                 MonitorAppCard(
                                     app: app,
                                     metrics: store.metrics(for: app),
-                                    slotNumber: store.slotIndex(for: app),
+                                    slotBadge: store.slotBadge(for: app),
                                     isKeyboardSelected: index == store.selectedIndex,
                                     isNarrow: false,
                                     canReorder: store.sortMode == .manual,
@@ -680,6 +733,9 @@ struct MonitorPanelView: View {
                                     onForceQuit: { store.quitApp(app, force: true) },
                                     onMoveUp: { store.moveUp(app) },
                                     onMoveDown: { store.moveDown(app) },
+                                    onMoveToFront: { store.moveAppToFront(app) },
+                                    onMoveToLast: { store.moveAppToLast(app) },
+                                    reorder: appReorderLink,
                                     onRemove: { store.removeApp(app) },
                                     onTooltip: { store.showTooltip($0) }
                                 )
@@ -704,11 +760,17 @@ struct MonitorPanelView: View {
                 .opacity(0.22)
 
             HStack(spacing: 8) {
-                Text("⌥` 呼出/收起 · ⌥1~9 瞬切 · ↑↓回车 切换")
+                Text(popoverHint)
                     .font(.system(size: 10.5, design: .rounded))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
+                Button("偏好设置…") {
+                    onOpenSettings()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
                 Button("退出") {
                     onQuitStageBar()
                 }
@@ -719,6 +781,20 @@ struct MonitorPanelView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
         }
+    }
+
+    /// 底部快捷键提示，随快捷键方案变化（关闭对应快捷键的片段自动省略）。
+    private var popoverHint: String {
+        var parts: [String] = []
+        if store.toggleHotKeyEnabled, let toggle = store.hotKeyScheme.toggleBadge {
+            parts.append("\(toggle) 呼出/收起")
+        }
+        if let first = store.hotKeyScheme.slotBadge(1) {
+            // 用短横线而非波浪号：中英混排里「⌃1~9」的波浪号会被渲染成贯穿整行的长横线
+            parts.append("\(first)–9 瞬切")
+        }
+        parts.append("↑↓回车 切换")
+        return parts.joined(separator: " · ")
     }
 
     // MARK: - Shared Controls
@@ -786,13 +862,39 @@ struct MonitorPanelView: View {
     private var menuBarStatsButton: some View {
         HUDIconButton(
             systemName: "menubar.rectangle",
-            isActive: store.showMenuBarStats,
+            isActive: store.menuBarDisplayMode != .iconOnly,
             tooltip: HoverTooltipInfo(
-                title: store.showMenuBarStats ? "菜单栏指标（已显示）" : "菜单栏指标（已隐藏）",
-                detail: "在屏幕顶部系统菜单栏实时显示受管应用的总内存与 CPU 占用。"
+                title: "菜单栏显示：\(store.menuBarDisplayMode.label)",
+                detail: "点击循环切换：图标 + 内存 + CPU → 图标 + 内存 → 仅图标。也可在「偏好设置 › 通用」中选择。"
             ),
             onHoverChanged: { store.showTooltip($0) },
-            action: { store.toggleShowMenuBarStats() }
+            action: { store.cycleMenuBarDisplayMode() }
+        )
+    }
+
+    private var settingsButton: some View {
+        HUDIconButton(
+            systemName: "gearshape",
+            isActive: false,
+            tooltip: HoverTooltipInfo(
+                title: "偏好设置… (⌘,)",
+                detail: "开机自启、外观、快捷键、停靠位置与 ACP 代理等设置。"
+            ),
+            onHoverChanged: { store.showTooltip($0) },
+            action: onOpenSettings
+        )
+    }
+
+    private var hidePanelTooltip: HoverTooltipInfo {
+        if store.toggleHotKeyEnabled, let badge = store.hotKeyScheme.toggleBadge {
+            return HoverTooltipInfo(
+                title: "暂时隐藏侧边栏 (\(badge))",
+                detail: "随时再按 \(badge) 或点顶部菜单栏图标重新呼出。"
+            )
+        }
+        return HoverTooltipInfo(
+            title: "暂时隐藏侧边栏",
+            detail: "随时点击顶部菜单栏图标重新呼出。"
         )
     }
 
@@ -844,7 +946,7 @@ struct MonitorPanelView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(Color.white.opacity(0.07))
+            .background(Color.primary.opacity(0.07))
             .clipShape(RoundedRectangle(cornerRadius: 7))
 
             HStack(spacing: 2) {
@@ -854,17 +956,17 @@ struct MonitorPanelView: View {
                     } label: {
                         Text(mode.rawValue)
                             .font(.system(size: 10.5, weight: store.sortMode == mode ? .semibold : .regular))
-                            .foregroundStyle(store.sortMode == mode ? Color.white : Color.secondary)
+                            .foregroundStyle(store.sortMode == mode ? Color.onAccent : Color.secondary)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 4)
-                            .background(store.sortMode == mode ? Color.blue.opacity(0.75) : Color.clear)
+                            .background(store.sortMode == mode ? Color.accentFill(0.75) : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 5))
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(2)
-            .background(Color.white.opacity(0.06))
+            .background(Color.primary.opacity(0.06))
             .clipShape(RoundedRectangle(cornerRadius: 7))
         }
     }
@@ -873,7 +975,7 @@ struct MonitorPanelView: View {
         HStack(spacing: 6) {
             Image(systemName: "hand.raised.fill")
                 .font(.system(size: 11))
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.statusOrange)
             Text("开启辅助功能以自动贴合剩余工作区")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.primary.opacity(0.9))
@@ -884,19 +986,19 @@ struct MonitorPanelView: View {
             }
             .buttonStyle(.plain)
             .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.orange)
+            .foregroundStyle(Color.statusOrange)
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
-            .background(Color.orange.opacity(0.18))
+            .background(Color.statusOrange.opacity(0.18))
             .clipShape(RoundedRectangle(cornerRadius: 5))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.12))
+        .background(Color.statusOrange.opacity(0.12))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.orange.opacity(0.3), lineWidth: 0.8)
+                .strokeBorder(Color.statusOrange.opacity(0.3), lineWidth: 0.8)
         )
     }
 
@@ -909,7 +1011,7 @@ struct MonitorPanelView: View {
         return HStack(spacing: 6) {
             Image(systemName: "rectangle.stack.badge.play")
                 .font(.system(size: 11))
-                .foregroundStyle(.blue)
+                .foregroundStyle(Color.accentColor)
 
             Text(allFullScreen
                  ? "\(count) 个应用在系统全屏"
@@ -925,19 +1027,19 @@ struct MonitorPanelView: View {
             }
             .buttonStyle(.plain)
             .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(Color.onAccent)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background(Color.blue.opacity(0.85))
+            .background(Color.accentFill(0.85))
             .clipShape(RoundedRectangle(cornerRadius: 5))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(Color.blue.opacity(0.14))
+        .background(Color.accentColor.opacity(0.14))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.blue.opacity(0.32), lineWidth: 0.8)
+                .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.8)
         )
     }
 
@@ -968,7 +1070,7 @@ struct MonitorPanelView: View {
 private struct HorizontalAppChip: View {
     let app: ManagedApp
     let metrics: AppMetrics
-    let slotNumber: Int?
+    let slotBadge: String?
     let isCompact: Bool
     let canMoveUp: Bool
     let canMoveDown: Bool
@@ -980,6 +1082,9 @@ private struct HorizontalAppChip: View {
     let onForceQuit: () -> Void
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
+    let onMoveToFront: () -> Void
+    let onMoveToLast: () -> Void
+    let reorder: AppReorderLink
     let onRemove: () -> Void
     let onTooltip: (HoverTooltipInfo?) -> Void
 
@@ -990,25 +1095,25 @@ private struct HorizontalAppChip: View {
     }
 
     private var memColor: Color {
-        if metrics.memoryGB >= 3.0 { return .red }
-        if metrics.memoryGB >= 1.5 { return .orange }
+        if metrics.memoryGB >= 3.0 { return Color.statusRed }
+        if metrics.memoryGB >= 1.5 { return Color.statusOrange }
         return .secondary
     }
 
     private var chipBackground: Color {
-        if metrics.isFrontmost { return Color.blue.opacity(0.22) }
-        return isHovered ? Color.white.opacity(0.11) : Color.white.opacity(0.05)
+        if metrics.isFrontmost { return Color.accentColor.opacity(0.22) }
+        return isHovered ? Color.primary.opacity(0.11) : Color.primary.opacity(0.05)
     }
 
     private var chipBorderColor: Color {
-        if metrics.isFrontmost { return Color.blue.opacity(0.8) }
-        if isOffSpace { return Color.orange.opacity(0.45) }
-        return Color.white.opacity(isHovered ? 0.18 : 0.07)
+        if metrics.isFrontmost { return Color.accentColor.opacity(0.8) }
+        if isOffSpace { return Color.statusOrange.opacity(0.45) }
+        return Color.primary.opacity(isHovered ? 0.18 : 0.07)
     }
 
     private var dotColor: Color {
         guard metrics.isRunning else { return Color.gray.opacity(0.45) }
-        return isOffSpace ? Color.orange : Color.green
+        return isOffSpace ? Color.statusOrange : Color.statusGreen
     }
 
     private func buildTooltip() -> HoverTooltipInfo {
@@ -1026,7 +1131,7 @@ private struct HorizontalAppChip: View {
         } else if metrics.spaceStatus == .inNativeFullScreen {
             detailParts.append("当前在系统全屏")
         }
-        let shortcutStr = slotNumber.map { " (⌥\($0))" } ?? ""
+        let shortcutStr = slotBadge.map { " (\($0))" } ?? ""
         return HoverTooltipInfo(
             title: "\(app.name)\(shortcutStr)",
             detail: detailParts.joined(separator: " · ") + "（右键可重启/退出）"
@@ -1053,6 +1158,7 @@ private struct HorizontalAppChip: View {
         .contextMenu {
             chipContextMenu
         }
+        .appReorderable(app, link: reorder)
     }
 
     private var chipMainButton: some View {
@@ -1068,7 +1174,7 @@ private struct HorizontalAppChip: View {
                     Circle()
                         .fill(dotColor)
                         .frame(width: 7, height: 7)
-                        .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                        .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
                 }
 
                 if !isCompact {
@@ -1079,8 +1185,8 @@ private struct HorizontalAppChip: View {
                                 .foregroundStyle(metrics.isRunning ? .primary : .secondary)
                                 .lineLimit(1)
 
-                            if let slot = slotNumber {
-                                Text("⌥\(slot)")
+                            if let slot = slotBadge {
+                                Text(slot)
                                     .font(.system(size: 9, design: .rounded))
                                     .foregroundStyle(.secondary)
                             }
@@ -1108,10 +1214,10 @@ private struct HorizontalAppChip: View {
             Button(action: onGather) {
                 Text(metrics.spaceStatus == .inNativeFullScreen ? "退全屏" : "收拢")
                     .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.onAccent)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
-                    .background(Color.blue.opacity(0.85))
+                    .background(Color.accentFill(0.85))
                     .clipShape(RoundedRectangle(cornerRadius: 5))
             }
             .buttonStyle(.plain)
@@ -1130,8 +1236,14 @@ private struct HorizontalAppChip: View {
         }
         if canMoveUp || canMoveDown {
             Divider()
-            if canMoveUp { Button("左移一位", action: onMoveUp) }
-            if canMoveDown { Button("右移一位", action: onMoveDown) }
+            if canMoveUp {
+                Button("左移一位", action: onMoveUp)
+                Button("移到最前", action: onMoveToFront)
+            }
+            if canMoveDown {
+                Button("右移一位", action: onMoveDown)
+                Button("移到最后", action: onMoveToLast)
+            }
         }
         Divider()
         Button("从列表移除", role: .destructive, action: onRemove)
@@ -1143,7 +1255,7 @@ private struct HorizontalAppChip: View {
 private struct CompactEdgeAppTile: View {
     let app: ManagedApp
     let metrics: AppMetrics
-    let slotNumber: Int?
+    let slotBadge: String?
     let canMoveUp: Bool
     let canMoveDown: Bool
 
@@ -1154,6 +1266,9 @@ private struct CompactEdgeAppTile: View {
     let onForceQuit: () -> Void
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
+    let onMoveToFront: () -> Void
+    let onMoveToLast: () -> Void
+    let reorder: AppReorderLink
     let onRemove: () -> Void
     let onTooltip: (HoverTooltipInfo?) -> Void
 
@@ -1164,29 +1279,29 @@ private struct CompactEdgeAppTile: View {
     }
 
     private var memColor: Color {
-        if metrics.memoryGB >= 3.0 { return .red }
-        if metrics.memoryGB >= 1.5 { return .orange }
+        if metrics.memoryGB >= 3.0 { return Color.statusRed }
+        if metrics.memoryGB >= 1.5 { return Color.statusOrange }
         return .secondary
     }
 
     private var tileBackground: Color {
-        if metrics.isFrontmost { return Color.blue.opacity(0.20) }
-        return isHovered ? Color.white.opacity(0.10) : Color.white.opacity(0.04)
+        if metrics.isFrontmost { return Color.accentColor.opacity(0.20) }
+        return isHovered ? Color.primary.opacity(0.10) : Color.primary.opacity(0.04)
     }
 
     private var tileBorderColor: Color {
-        if metrics.isFrontmost { return Color.blue.opacity(0.8) }
-        if isOffSpace { return Color.orange.opacity(0.45) }
-        return Color.white.opacity(isHovered ? 0.16 : 0.05)
+        if metrics.isFrontmost { return Color.accentColor.opacity(0.8) }
+        if isOffSpace { return Color.statusOrange.opacity(0.45) }
+        return Color.primary.opacity(isHovered ? 0.16 : 0.05)
     }
 
     private var dotColor: Color {
         guard metrics.isRunning else { return Color.gray.opacity(0.45) }
-        return isOffSpace ? Color.orange : Color.green
+        return isOffSpace ? Color.statusOrange : Color.statusGreen
     }
 
     private func buildTooltip() -> HoverTooltipInfo {
-        let shortcutStr = slotNumber.map { " (⌥\($0))" } ?? ""
+        let shortcutStr = slotBadge.map { " (\($0))" } ?? ""
         var parts: [String] = metrics.isRunning
             ? ["内存 \(metrics.formattedMemory)", "CPU \(metrics.formattedCPU)"]
             : ["未运行"]
@@ -1224,6 +1339,7 @@ private struct CompactEdgeAppTile: View {
         .contextMenu {
             tileContextMenu
         }
+        .appReorderable(app, link: reorder)
     }
 
     private var tileContent: some View {
@@ -1238,13 +1354,13 @@ private struct CompactEdgeAppTile: View {
                 Circle()
                     .fill(dotColor)
                     .frame(width: 7.5, height: 7.5)
-                    .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                    .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
             }
 
             if metrics.isRunning {
                 Text(isOffSpace ? "异屏" : metrics.compactMemory)
                     .font(.system(size: 8.5, weight: isOffSpace ? .bold : .medium, design: .rounded))
-                    .foregroundStyle(isOffSpace ? Color.orange : memColor)
+                    .foregroundStyle(isOffSpace ? Color.statusOrange : memColor)
                     .lineLimit(1)
             }
         }
@@ -1270,8 +1386,14 @@ private struct CompactEdgeAppTile: View {
         }
         if canMoveUp || canMoveDown {
             Divider()
-            if canMoveUp { Button("上移一位", action: onMoveUp) }
-            if canMoveDown { Button("下移一位", action: onMoveDown) }
+            if canMoveUp {
+                Button("上移一位", action: onMoveUp)
+                Button("移到最前", action: onMoveToFront)
+            }
+            if canMoveDown {
+                Button("下移一位", action: onMoveDown)
+                Button("移到最后", action: onMoveToLast)
+            }
         }
         Divider()
         Button("从列表移除", role: .destructive, action: onRemove)
@@ -1283,7 +1405,7 @@ private struct CompactEdgeAppTile: View {
 private struct MonitorAppCard: View {
     let app: ManagedApp
     let metrics: AppMetrics
-    let slotNumber: Int?
+    let slotBadge: String?
     let isKeyboardSelected: Bool
     let isNarrow: Bool
     let canReorder: Bool
@@ -1297,15 +1419,22 @@ private struct MonitorAppCard: View {
     let onForceQuit: () -> Void
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
+    let onMoveToFront: () -> Void
+    let onMoveToLast: () -> Void
+    let reorder: AppReorderLink
     let onRemove: () -> Void
     let onTooltip: (HoverTooltipInfo?) -> Void
 
     @State private var isHovered = false
 
+    private var isMemoryElevated: Bool {
+        metrics.memoryGB >= 1.5
+    }
+
     private var barColor: Color {
-        if metrics.memoryGB >= 3.0 { return .red }
-        if metrics.memoryGB >= 1.5 { return .orange }
-        return .blue
+        if metrics.memoryGB >= 3.0 { return Color.statusRed }
+        if isMemoryElevated { return Color.statusOrange }
+        return .accentColor
     }
 
     private var isOffSpace: Bool {
@@ -1328,7 +1457,7 @@ private struct MonitorAppCard: View {
         .overlay(alignment: .leading) {
             if metrics.isFrontmost {
                 Capsule()
-                    .fill(Color.blue)
+                    .fill(Color.accentColor)
                     .frame(width: 3, height: 26)
                     .padding(.leading, 2)
             }
@@ -1344,6 +1473,7 @@ private struct MonitorAppCard: View {
         .contextMenu {
             contextMenuContent
         }
+        .appReorderable(app, link: reorder)
     }
 
     @ViewBuilder
@@ -1358,8 +1488,14 @@ private struct MonitorAppCard: View {
         }
         if canReorder && (canMoveUp || canMoveDown) {
             Divider()
-            if canMoveUp { Button("上移一位", action: onMoveUp) }
-            if canMoveDown { Button("下移一位", action: onMoveDown) }
+            if canMoveUp {
+                Button("上移一位", action: onMoveUp)
+                Button("移到最前", action: onMoveToFront)
+            }
+            if canMoveDown {
+                Button("下移一位", action: onMoveDown)
+                Button("移到最后", action: onMoveToLast)
+            }
         }
         Divider()
         Button("从监控列表移除", role: .destructive, action: onRemove)
@@ -1385,9 +1521,9 @@ private struct MonitorAppCard: View {
                 .opacity(metrics.isRunning ? 1.0 : 0.55)
 
             Circle()
-                .fill(metrics.isRunning ? (isOffSpace ? Color.orange : Color.green) : Color.gray.opacity(0.45))
+                .fill(metrics.isRunning ? (isOffSpace ? Color.statusOrange : Color.statusGreen) : Color.gray.opacity(0.45))
                 .frame(width: 7.5, height: 7.5)
-                .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1.1))
+                .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1.1))
         }
     }
 
@@ -1412,13 +1548,13 @@ private struct MonitorAppCard: View {
 
             Spacer(minLength: 2)
 
-            if !isHovered && !isOffSpace, let slot = slotNumber {
-                Text("⌥\(slot)")
+            if !isHovered && !isOffSpace, let slot = slotBadge {
+                Text(slot)
                     .font(.system(size: 9.5, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
-                    .background(Color.white.opacity(0.08))
+                    .background(Color.primary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 4))
             }
         }
@@ -1429,18 +1565,18 @@ private struct MonitorAppCard: View {
         if metrics.spaceStatus == .onOtherSpace {
             Text("在其它桌面")
                 .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.statusOrange)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
-                .background(Color.orange.opacity(0.16))
+                .background(Color.statusOrange.opacity(0.16))
                 .clipShape(Capsule())
         } else if metrics.spaceStatus == .inNativeFullScreen {
             Text("原生全屏")
                 .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.statusOrange)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
-                .background(Color.orange.opacity(0.16))
+                .background(Color.statusOrange.opacity(0.16))
                 .clipShape(Capsule())
         } else if metrics.isRunning && metrics.processCount > 1 {
             Text("\(metrics.processCount) 进程")
@@ -1448,7 +1584,7 @@ private struct MonitorAppCard: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
-                .background(Color.white.opacity(0.07))
+                .background(Color.primary.opacity(0.07))
                 .clipShape(Capsule())
         }
     }
@@ -1457,7 +1593,7 @@ private struct MonitorAppCard: View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.white.opacity(0.08))
+                    .fill(Color.primary.opacity(0.08))
                 Capsule()
                     .fill(barColor.opacity(metrics.isRunning ? 0.85 : 0))
                     .frame(width: geo.size.width * metrics.memoryBarRatio)
@@ -1469,12 +1605,12 @@ private struct MonitorAppCard: View {
     private var statsRow: some View {
         HStack(spacing: 6) {
             Text(isNarrow ? metrics.compactMemory : metrics.formattedMemory)
-                .foregroundStyle(metrics.isRunning ? (barColor == .blue ? .secondary : barColor) : .secondary)
+                .foregroundStyle(metrics.isRunning ? (isMemoryElevated ? barColor : .secondary) : .secondary)
                 .fontWeight(metrics.memoryGB >= 1.5 ? .semibold : .regular)
 
             if metrics.isRunning {
                 Text(isNarrow ? metrics.formattedCPU : "CPU \(metrics.formattedCPU)")
-                    .foregroundStyle(metrics.cpuPercent >= 50 ? .orange : .secondary)
+                    .foregroundStyle(metrics.cpuPercent >= 50 ? Color.statusOrange : .secondary)
             }
 
             if !metrics.formattedDuration.isEmpty {
@@ -1494,10 +1630,10 @@ private struct MonitorAppCard: View {
             Button(action: onGather) {
                 Text(metrics.spaceStatus == .inNativeFullScreen ? "退全屏" : "收拢")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.onAccent)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 4)
-                    .background(Color.blue.opacity(0.85))
+                    .background(Color.accentFill(0.85))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
@@ -1507,9 +1643,9 @@ private struct MonitorAppCard: View {
                     Button(action: onGather) {
                         Image(systemName: "arrow.down.right.and.arrow.up.left")
                             .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.onAccent)
                             .frame(width: 22, height: 22)
-                            .background(Color.blue.opacity(0.85))
+                            .background(Color.accentFill(0.85))
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain)
@@ -1528,7 +1664,7 @@ private struct MonitorAppCard: View {
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.secondary)
                         .frame(width: 22, height: 22)
-                        .background(Color.white.opacity(0.10))
+                        .background(Color.primary.opacity(0.10))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
@@ -1542,9 +1678,9 @@ private struct MonitorAppCard: View {
                 Button(action: onQuit) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.red.opacity(0.85))
+                        .foregroundStyle(Color.statusRed.opacity(0.85))
                         .frame(width: 22, height: 22)
-                        .background(Color.red.opacity(0.14))
+                        .background(Color.statusRed.opacity(0.14))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
@@ -1560,17 +1696,17 @@ private struct MonitorAppCard: View {
     }
 
     private var cardBackground: Color {
-        if isKeyboardSelected { return Color.blue.opacity(0.20) }
-        if metrics.isFrontmost { return Color.blue.opacity(0.14) }
-        if isHovered { return Color.white.opacity(0.10) }
-        return Color.white.opacity(0.045)
+        if isKeyboardSelected { return Color.accentColor.opacity(0.20) }
+        if metrics.isFrontmost { return Color.accentColor.opacity(0.14) }
+        if isHovered { return Color.primary.opacity(0.10) }
+        return Color.primary.opacity(0.045)
     }
 
     private var borderColor: Color {
-        if isKeyboardSelected { return Color.blue.opacity(0.8) }
-        if metrics.isFrontmost { return Color.blue.opacity(0.6) }
-        if isOffSpace { return Color.orange.opacity(0.35) }
-        return Color.white.opacity(isHovered ? 0.16 : 0.06)
+        if isKeyboardSelected { return Color.accentColor.opacity(0.8) }
+        if metrics.isFrontmost { return Color.accentColor.opacity(0.6) }
+        if isOffSpace { return Color.statusOrange.opacity(0.35) }
+        return Color.primary.opacity(isHovered ? 0.16 : 0.06)
     }
 }
 
@@ -1587,12 +1723,12 @@ private struct HUDIconButton: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(isActive ? Color.blue : Color.secondary)
+                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
                 .frame(width: 24, height: 24)
                 .background(
                     isActive
-                        ? Color.blue.opacity(0.18)
-                        : (hovered ? Color.white.opacity(0.10) : Color.clear)
+                        ? Color.accentColor.opacity(0.18)
+                        : (hovered ? Color.primary.opacity(0.10) : Color.clear)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 6))
         }
@@ -1642,7 +1778,7 @@ private struct DockPositionMenuButton: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Color.secondary)
                 .frame(width: 24, height: 24)
-                .background(hovered ? Color.white.opacity(0.10) : Color.clear)
+                .background(hovered ? Color.primary.opacity(0.10) : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
@@ -1698,14 +1834,15 @@ private struct DockPositionMenuButton: View {
 
 // MARK: - ACP Sidebar / Strip Tiles
 
+/// ACP 运行状态点：固定状态语义色，不跟随强调色（否则石墨强调色会与「未连接」灰色混淆）。
 private func acpDotColor(for state: ACPAgentRunState) -> Color {
     switch state {
     case .disconnected: return .gray.opacity(0.55)
     case .connecting: return .yellow
-    case .ready: return .green
+    case .ready: return Color.statusGreen
     case .thinking: return .blue
-    case .needsApproval: return .orange
-    case .error: return .red
+    case .needsApproval: return Color.statusOrange
+    case .error: return Color.statusRed
     }
 }
 
@@ -1731,14 +1868,14 @@ private struct ACPCompactEdgeTile: View {
     @State private var isHovered = false
 
     private var tileBG: Color {
-        if isActive { return Color.blue.opacity(0.24) }
-        return isHovered ? Color.white.opacity(0.11) : Color.blue.opacity(0.08)
+        if isActive { return Color.accentColor.opacity(0.24) }
+        return isHovered ? Color.primary.opacity(0.11) : Color.accentColor.opacity(0.08)
     }
 
     private var tileBorder: Color {
-        if isActive { return Color.blue.opacity(0.85) }
-        if session.runState == .needsApproval { return Color.orange.opacity(0.8) }
-        return Color.white.opacity(isHovered ? 0.22 : 0.10)
+        if isActive { return Color.accentColor.opacity(0.85) }
+        if session.runState == .needsApproval { return Color.statusOrange.opacity(0.8) }
+        return Color.primary.opacity(isHovered ? 0.22 : 0.10)
     }
 
     var body: some View {
@@ -1748,17 +1885,17 @@ private struct ACPCompactEdgeTile: View {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: session.agent.symbolName)
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(Color.accentColor)
                             .frame(width: 28, height: 28)
-                            .background(Color.blue.opacity(0.16))
+                            .background(Color.accentColor.opacity(0.16))
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
                         Text("ACP")
                             .font(.system(size: 6.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.onAccent)
                             .padding(.horizontal, 2.5)
                             .padding(.vertical, 0.5)
-                            .background(Color.blue.opacity(0.9))
+                            .background(Color.accentFill(0.9))
                             .clipShape(Capsule())
                             .offset(x: 4, y: -3)
                     }
@@ -1766,12 +1903,12 @@ private struct ACPCompactEdgeTile: View {
                     Circle()
                         .fill(acpDotColor(for: session.runState))
                         .frame(width: 7.5, height: 7.5)
-                        .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                        .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
                 }
 
                 Text(session.runState == .needsApproval ? "审批" : (session.childPID != nil ? session.formattedMemory.replacingOccurrences(of: " ", with: "") : "ACP"))
                     .font(.system(size: 8, weight: .medium, design: .rounded))
-                    .foregroundStyle(session.runState == .needsApproval ? Color.orange : Color.secondary)
+                    .foregroundStyle(session.runState == .needsApproval ? Color.statusOrange : Color.secondary)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
@@ -1799,8 +1936,9 @@ private struct ACPExpandedEdgeRow: View {
 
     @State private var isHovered = false
 
+    /// 绿 = 已完成 ACP 握手验证，蓝 = 未验证；固定语义色，避免与绿色强调色下的「已验证」混淆。
     private var badgeColor: Color {
-        session.agent.isVerified ? Color.green : Color.blue
+        session.agent.isVerified ? Color.statusGreen : Color.blue
     }
 
     private var subtitleText: String {
@@ -1811,14 +1949,14 @@ private struct ACPExpandedEdgeRow: View {
     }
 
     private var rowBackground: Color {
-        if isActive { return Color.blue.opacity(0.22) }
-        return isHovered ? Color.white.opacity(0.10) : Color.blue.opacity(0.06)
+        if isActive { return Color.accentColor.opacity(0.22) }
+        return isHovered ? Color.primary.opacity(0.10) : Color.accentColor.opacity(0.06)
     }
 
     private var rowBorder: Color {
-        if isActive { return Color.blue.opacity(0.8) }
-        if session.runState == .needsApproval { return Color.orange.opacity(0.75) }
-        return Color.white.opacity(0.08)
+        if isActive { return Color.accentColor.opacity(0.8) }
+        if session.runState == .needsApproval { return Color.statusOrange.opacity(0.75) }
+        return Color.primary.opacity(0.08)
     }
 
     var body: some View {
@@ -1837,15 +1975,15 @@ private struct ACPExpandedEdgeRow: View {
             ZStack(alignment: .bottomTrailing) {
                 Image(systemName: session.agent.symbolName)
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(Color.accentColor)
                     .frame(width: 28, height: 28)
-                    .background(Color.blue.opacity(0.16))
+                    .background(Color.accentColor.opacity(0.16))
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
                 Circle()
                     .fill(acpDotColor(for: session.runState))
                     .frame(width: 7.5, height: 7.5)
-                    .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                    .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -1865,7 +2003,7 @@ private struct ACPExpandedEdgeRow: View {
 
                 Text(subtitleText)
                     .font(.system(size: 10, design: .rounded))
-                    .foregroundStyle(session.runState == .needsApproval ? Color.orange : Color.secondary)
+                    .foregroundStyle(session.runState == .needsApproval ? Color.statusOrange : Color.secondary)
                     .lineLimit(1)
             }
         }
@@ -1890,14 +2028,14 @@ private struct ACPHorizontalChip: View {
     @State private var isHovered = false
 
     private var chipBG: Color {
-        if isActive { return Color.blue.opacity(0.24) }
-        return isHovered ? Color.white.opacity(0.12) : Color.blue.opacity(0.08)
+        if isActive { return Color.accentColor.opacity(0.24) }
+        return isHovered ? Color.primary.opacity(0.12) : Color.accentColor.opacity(0.08)
     }
 
     private var chipBorder: Color {
-        if isActive { return Color.blue.opacity(0.85) }
-        if session.runState == .needsApproval { return Color.orange.opacity(0.75) }
-        return Color.blue.opacity(0.25)
+        if isActive { return Color.accentColor.opacity(0.85) }
+        if session.runState == .needsApproval { return Color.statusOrange.opacity(0.75) }
+        return Color.accentColor.opacity(0.25)
     }
 
     var body: some View {
@@ -1916,15 +2054,15 @@ private struct ACPHorizontalChip: View {
             ZStack(alignment: .bottomTrailing) {
                 Image(systemName: session.agent.symbolName)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(Color.accentColor)
                     .frame(width: 26, height: 26)
-                    .background(Color.blue.opacity(0.18))
+                    .background(Color.accentColor.opacity(0.18))
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
                 Circle()
                     .fill(acpDotColor(for: session.runState))
                     .frame(width: 7, height: 7)
-                    .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                    .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
             }
 
             if !isCompact {
@@ -1935,11 +2073,11 @@ private struct ACPHorizontalChip: View {
                             .lineLimit(1)
                         Text("ACP")
                             .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(Color.accentColor)
                     }
                     Text(session.runState.label)
                         .font(.system(size: 9.5, design: .rounded))
-                        .foregroundStyle(session.runState == .needsApproval ? Color.orange : Color.secondary)
+                        .foregroundStyle(session.runState == .needsApproval ? Color.statusOrange : Color.secondary)
                 }
             }
         }
@@ -1954,16 +2092,20 @@ private struct ACPHorizontalChip: View {
     }
 }
 
-// MARK: - Unified Collapsible ACP Hub (Slot ⌥1)
+// MARK: - Unified Collapsible ACP Hub (Slot 1)
 
 @MainActor
 private func acpHubTooltip(for store: StageStore) -> HoverTooltipInfo {
     let names = store.acpSessions.map(\.agent.displayName).joined(separator: " / ")
-    var detail = "共 \(store.acpSessions.count) 个 ACP 代理（\(names)）· 按 ⌥1 秒切内置 ACP 工作台"
+    let slotBadge = store.hotKeyScheme.slotBadge(1)
+    var detail = "共 \(store.acpSessions.count) 个 ACP 代理（\(names)）"
+    if let slotBadge {
+        detail += " · 按 \(slotBadge) 秒切内置 ACP 工作台"
+    }
     if store.acpApprovalCount > 0 {
         detail = "\(store.acpApprovalCount) 个代理等待审批 · " + detail
     }
-    return HoverTooltipInfo(title: "ACP AI 工作台 (⌥1)", detail: detail)
+    return HoverTooltipInfo(title: slotBadge.map { "ACP AI 工作台 (\($0))" } ?? "ACP AI 工作台", detail: detail)
 }
 
 private struct ACPCompactHubTile: View {
@@ -1978,14 +2120,14 @@ private struct ACPCompactHubTile: View {
     private var isActive: Bool { store.isACPWorkspaceVisible }
 
     private var tileBG: Color {
-        if isActive { return Color.blue.opacity(0.24) }
-        return isHovered ? Color.white.opacity(0.11) : Color.blue.opacity(0.10)
+        if isActive { return Color.accentColor.opacity(0.24) }
+        return isHovered ? Color.primary.opacity(0.11) : Color.accentColor.opacity(0.10)
     }
 
     private var tileBorder: Color {
-        if isActive { return Color.blue.opacity(0.85) }
-        if aggState == .needsApproval { return Color.orange.opacity(0.8) }
-        return Color.blue.opacity(0.32)
+        if isActive { return Color.accentColor.opacity(0.85) }
+        if aggState == .needsApproval { return Color.statusOrange.opacity(0.8) }
+        return Color.accentColor.opacity(0.32)
     }
 
     var body: some View {
@@ -1996,30 +2138,32 @@ private struct ACPCompactHubTile: View {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: "sparkles.rectangle.stack.fill")
                                 .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.blue)
+                                .foregroundStyle(Color.accentColor)
                                 .frame(width: 28, height: 28)
-                                .background(Color.blue.opacity(0.18))
+                                .background(Color.accentColor.opacity(0.18))
                                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-                            Text("⌥1")
-                                .font(.system(size: 6.5, weight: .bold, design: .rounded))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 2.5)
-                                .padding(.vertical, 0.5)
-                                .background(Color.blue.opacity(0.92))
-                                .clipShape(Capsule())
-                                .offset(x: 4, y: -3)
+                            if let badge = store.hotKeyScheme.slotBadge(1) {
+                                Text(badge)
+                                    .font(.system(size: 6.5, weight: .bold, design: .rounded))
+                                    .foregroundStyle(Color.onAccent)
+                                    .padding(.horizontal, 2.5)
+                                    .padding(.vertical, 0.5)
+                                    .background(Color.accentFill(0.92))
+                                    .clipShape(Capsule())
+                                    .offset(x: 4, y: -3)
+                            }
                         }
 
                         Circle()
                             .fill(acpDotColor(for: aggState))
                             .frame(width: 7.5, height: 7.5)
-                            .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                            .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
                     }
 
                     Text(store.acpApprovalCount > 0 ? "审批" : "ACP")
                         .font(.system(size: 8.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(store.acpApprovalCount > 0 ? Color.orange : Color.primary.opacity(0.85))
+                        .foregroundStyle(store.acpApprovalCount > 0 ? Color.statusOrange : Color.primary.opacity(0.85))
                         .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity)
@@ -2038,7 +2182,7 @@ private struct ACPCompactHubTile: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 2.5)
-                .background(Color.white.opacity(0.06))
+                .background(Color.primary.opacity(0.06))
             }
             .buttonStyle(.plain)
             .onHover { hovering in
@@ -2081,14 +2225,14 @@ private struct ACPExpandedHubCard: View {
     }
 
     private var cardBG: Color {
-        if isActive { return Color.blue.opacity(0.22) }
-        return isHovered ? Color.white.opacity(0.11) : Color.blue.opacity(0.08)
+        if isActive { return Color.accentColor.opacity(0.22) }
+        return isHovered ? Color.primary.opacity(0.11) : Color.accentColor.opacity(0.08)
     }
 
     private var cardBorder: Color {
-        if isActive { return Color.blue.opacity(0.85) }
-        if aggState == .needsApproval { return Color.orange.opacity(0.75) }
-        return Color.blue.opacity(0.30)
+        if isActive { return Color.accentColor.opacity(0.85) }
+        if aggState == .needsApproval { return Color.statusOrange.opacity(0.75) }
+        return Color.accentColor.opacity(0.30)
     }
 
     var body: some View {
@@ -2098,15 +2242,15 @@ private struct ACPExpandedHubCard: View {
                     ZStack(alignment: .bottomTrailing) {
                         Image(systemName: "sparkles.rectangle.stack.fill")
                             .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(Color.accentColor)
                             .frame(width: 28, height: 28)
-                            .background(Color.blue.opacity(0.18))
+                            .background(Color.accentColor.opacity(0.18))
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
                         Circle()
                             .fill(acpDotColor(for: aggState))
                             .frame(width: 7.5, height: 7.5)
-                            .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                            .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -2115,18 +2259,20 @@ private struct ACPExpandedHubCard: View {
                                 .font(.system(size: isNarrow ? 12.5 : 13, weight: .semibold))
                                 .lineLimit(1)
                             Spacer(minLength: 2)
-                            Text("⌥1")
-                                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 4.5)
-                                .padding(.vertical, 1)
-                                .background(Color.blue.opacity(0.85))
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                            if let badge = store.hotKeyScheme.slotBadge(1) {
+                                Text(badge)
+                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Color.onAccent)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentFill(0.85))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                            }
                         }
 
                         Text(subtitleText)
                             .font(.system(size: 10, design: .rounded))
-                            .foregroundStyle(store.acpApprovalCount > 0 ? Color.orange : Color.secondary)
+                            .foregroundStyle(store.acpApprovalCount > 0 ? Color.statusOrange : Color.secondary)
                             .lineLimit(1)
                     }
                 }
@@ -2139,7 +2285,7 @@ private struct ACPExpandedHubCard: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 26)
-                    .background(Color.white.opacity(0.08))
+                    .background(Color.primary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
@@ -2178,14 +2324,14 @@ private struct ACPHorizontalHubChip: View {
     private var isActive: Bool { store.isACPWorkspaceVisible }
 
     private var chipBG: Color {
-        if isActive { return Color.blue.opacity(0.24) }
-        return isHovered ? Color.white.opacity(0.12) : Color.blue.opacity(0.10)
+        if isActive { return Color.accentColor.opacity(0.24) }
+        return isHovered ? Color.primary.opacity(0.12) : Color.accentColor.opacity(0.10)
     }
 
     private var chipBorder: Color {
-        if isActive { return Color.blue.opacity(0.85) }
-        if aggState == .needsApproval { return Color.orange.opacity(0.8) }
-        return Color.blue.opacity(0.32)
+        if isActive { return Color.accentColor.opacity(0.85) }
+        if aggState == .needsApproval { return Color.statusOrange.opacity(0.8) }
+        return Color.accentColor.opacity(0.32)
     }
 
     var body: some View {
@@ -2195,15 +2341,15 @@ private struct ACPHorizontalHubChip: View {
                     ZStack(alignment: .bottomTrailing) {
                         Image(systemName: "sparkles.rectangle.stack.fill")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(Color.accentColor)
                             .frame(width: 26, height: 26)
-                            .background(Color.blue.opacity(0.18))
+                            .background(Color.accentColor.opacity(0.18))
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
                         Circle()
                             .fill(acpDotColor(for: aggState))
                             .frame(width: 7, height: 7)
-                            .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1))
+                            .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
                     }
 
                     if !isCompact {
@@ -2211,17 +2357,19 @@ private struct ACPHorizontalHubChip: View {
                             HStack(spacing: 4) {
                                 Text("ACP")
                                     .font(.system(size: 11.5, weight: .semibold))
-                                Text("⌥1")
-                                    .font(.system(size: 9, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 0.5)
-                                    .background(Color.blue.opacity(0.85))
-                                    .clipShape(RoundedRectangle(cornerRadius: 3.5))
+                                if let badge = store.hotKeyScheme.slotBadge(1) {
+                                    Text(badge)
+                                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(Color.onAccent)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 0.5)
+                                        .background(Color.accentFill(0.85))
+                                        .clipShape(RoundedRectangle(cornerRadius: 3.5))
+                                }
                             }
                             Text(store.acpApprovalCount > 0 ? "\(store.acpApprovalCount) 待审批" : "\(store.acpSessions.count) 代理")
                                 .font(.system(size: 9.5, design: .rounded))
-                                .foregroundStyle(store.acpApprovalCount > 0 ? Color.orange : Color.secondary)
+                                .foregroundStyle(store.acpApprovalCount > 0 ? Color.statusOrange : Color.secondary)
                         }
                     }
                 }
@@ -2233,7 +2381,7 @@ private struct ACPHorizontalHubChip: View {
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(.secondary)
                     .frame(width: 18, height: 24)
-                    .background(Color.white.opacity(0.08))
+                    .background(Color.primary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 5))
             }
             .buttonStyle(.plain)

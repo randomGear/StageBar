@@ -26,13 +26,16 @@ final class WindowController {
 
     /// Detects whether each managed app has windows on the current Space, another Space, or native Full-Screen.
     /// `knownOnCurrentSpace` remembers apps that were confirmed on the active Space before Focus Mode hid them.
+    /// `axDetail` 为 false 时只依据窗口列表分类、不发起任何 AX 调用（用于未接管的应用：某个卡死的应用
+    /// 会让 AX 调用阻塞到超时，放进主线程的轮询会拖垮整个界面）。此时「有窗口但不在当前桌面」一律记为 `.onOtherSpace`。
     static func detectSpaceStatuses(
         for managedApps: [ManagedApp],
-        knownOnCurrentSpace: Set<String> = []
+        knownOnCurrentSpace: Set<String> = [],
+        axDetail: Bool = true
     ) -> [String: AppSpaceStatus] {
         let onScreenPids = normalWindowPIDs(options: [.optionOnScreenOnly, .excludeDesktopElements], requireOnScreenFlag: true)
         let allWindowPids = normalWindowPIDs(options: [.optionAll, .excludeDesktopElements], requireOnScreenFlag: false)
-        let axTrusted = isAccessibilityTrusted()
+        let axTrusted = axDetail && isAccessibilityTrusted()
 
         var result: [String: AppSpaceStatus] = [:]
 
@@ -80,16 +83,19 @@ final class WindowController {
 
     /// Switches to `target`. When `sameSpaceMode` is enabled (and AX is trusted),
     /// exits native full-screen if needed and fits the window into `workspaceRect` (remaining screen area).
+    /// `onActivated` 在目标应用激活后调用一次（至多一次）：会贴合窗口时排在首次贴合之后，否则在 `openApplication` 回调里。
     static func switchTo(
         target: ManagedApp,
         allManaged: [ManagedApp],
         workspaceRect: NSRect,
         focusMode: Bool,
-        sameSpaceMode: Bool
+        sameSpaceMode: Bool,
+        onActivated: (() -> Void)? = nil
     ) {
         let runningInstances = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleIdentifier)
         let primary = runningInstances.first(where: { $0.activationPolicy == .regular }) ?? runningInstances.first
         let isAlreadyRunning = (primary != nil)
+        let fitsToWorkspace = sameSpaceMode && isAccessibilityTrusted()
 
         if let app = primary {
             if app.isHidden {
@@ -117,13 +123,19 @@ final class WindowController {
                         hideOtherManagedApps(except: target.bundleIdentifier, allManaged: allManaged)
                     }
 
-                    guard sameSpaceMode && isAccessibilityTrusted() else { return }
+                    guard fitsToWorkspace else {
+                        onActivated?()
+                        return
+                    }
 
                     let delays: [TimeInterval] = isAlreadyRunning ? [0.06, 0.30] : [0.55, 1.35]
                     for delay in delays {
                         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                             let latest = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleIdentifier)
                             exitFullScreenAndFillRect(for: latest, targetRect: workspaceRect)
+                            if delay == delays.first {
+                                onActivated?()
+                            }
                         }
                     }
                 }
@@ -132,10 +144,13 @@ final class WindowController {
             if focusMode {
                 hideOtherManagedApps(except: target.bundleIdentifier, allManaged: allManaged)
             }
-            if sameSpaceMode && isAccessibilityTrusted() {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                    exitFullScreenAndFillRect(for: runningInstances, targetRect: workspaceRect)
-                }
+            guard fitsToWorkspace else {
+                onActivated?()
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                exitFullScreenAndFillRect(for: runningInstances, targetRect: workspaceRect)
+                onActivated?()
             }
         }
     }
@@ -165,18 +180,24 @@ final class WindowController {
     /// Brings an app onto the current Desktop:
     /// - If in native full-screen and AX is trusted, exits native full-screen & fills remaining workspace without restarting.
     /// - Otherwise politely terminates and relaunches it right on the current Desktop.
+    /// `fitsToWorkspace` 为 false 时只退出全屏、不改动窗口尺寸（未接管的应用在关闭「自动避让」时使用）。
     static func gatherToCurrentSpace(
         target: ManagedApp,
         allManaged: [ManagedApp],
         workspaceRect: NSRect,
         focusMode: Bool,
         sameSpaceMode: Bool,
-        activateAfter: Bool = true
+        activateAfter: Bool = true,
+        fitsToWorkspace: Bool = true
     ) {
         let instances = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleIdentifier)
 
         if isAccessibilityTrusted() && hasNativeFullScreenWindow(for: instances) {
-            exitFullScreenAndFillRect(for: instances, targetRect: workspaceRect)
+            if fitsToWorkspace {
+                exitFullScreenAndFillRect(for: instances, targetRect: workspaceRect)
+            } else {
+                exitNativeFullScreen(for: instances)
+            }
             if activateAfter {
                 switchTo(
                     target: target,
@@ -204,7 +225,8 @@ final class WindowController {
         allManaged: [ManagedApp],
         workspaceRect: NSRect,
         focusMode: Bool,
-        sameSpaceMode: Bool
+        sameSpaceMode: Bool,
+        fitsToWorkspace: Bool = true
     ) {
         for (index, app) in targets.enumerated() {
             let isLast = (index == targets.count - 1)
@@ -215,10 +237,66 @@ final class WindowController {
                     workspaceRect: workspaceRect,
                     focusMode: isLast ? focusMode : false,
                     sameSpaceMode: sameSpaceMode,
-                    activateAfter: isLast
+                    activateAfter: isLast,
+                    fitsToWorkspace: fitsToWorkspace
                 )
             }
         }
+    }
+
+    // MARK: - Unmanaged App Space Details（后台队列执行）
+
+    /// AX 细节探测时每个元素的单独超时（秒）。只作用于本次创建的元素，不改变受管应用使用的全局默认值。
+    nonisolated private static let axProbeTimeout: Float = 1.0
+
+    /// 读取「是否处于原生全屏 / 标准窗口是否全部最小化」，用于把未接管应用的状态细化成
+    /// `.inNativeFullScreen` 或 `.hiddenOrNoWindow`。**必须在后台队列调用**：卡死的应用会让 AX 调用阻塞到超时，
+    /// 放进主线程的轮询会拖垮整个界面。未授权辅助功能时直接返回空结果。
+    nonisolated static func axSpaceDetails(for targets: [(bundleID: String, pid: pid_t)]) -> [String: UnmanagedSpaceDetail] {
+        guard AXIsProcessTrusted() else { return [:] }
+
+        var result: [String: UnmanagedSpaceDetail] = [:]
+
+        for target in targets {
+            let appElement = AXUIElementCreateApplication(target.pid)
+            AXUIElementSetMessagingTimeout(appElement, axProbeTimeout)
+
+            var windowsRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+                  let windows = windowsRef as? [AXUIElement] else {
+                continue
+            }
+
+            var isFullScreen = false
+            var foundStandard = false
+            var allStandardMinimized = true
+
+            for window in windows {
+                AXUIElementSetMessagingTimeout(window, axProbeTimeout)
+
+                var fullScreenRef: CFTypeRef?
+                if !isFullScreen,
+                   AXUIElementCopyAttributeValue(window, "AXFullScreen" as CFString, &fullScreenRef) == .success,
+                   let isFullScreenWindow = fullScreenRef as? Bool, isFullScreenWindow {
+                    isFullScreen = true
+                }
+
+                if isStandardWindow(window) {
+                    foundStandard = true
+                    if !isMinimized(window) {
+                        allStandardMinimized = false
+                    }
+                }
+            }
+
+            result[target.bundleID] = UnmanagedSpaceDetail(
+                pid: target.pid,
+                isFullScreen: isFullScreen,
+                allStandardMinimized: foundStandard && allStandardMinimized
+            )
+        }
+
+        return result
     }
 
     static func hideOtherManagedApps(except activeBundleID: String, allManaged: [ManagedApp]) {
@@ -402,6 +480,24 @@ final class WindowController {
         }
     }
 
+    /// 只退出原生全屏，不改动窗口尺寸。
+    private static func exitNativeFullScreen(for instances: [NSRunningApplication]) {
+        for app in instances {
+            let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            var windowsRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+                  let windows = windowsRef as? [AXUIElement] else { continue }
+            for win in windows {
+                var fsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsRef) == .success,
+                   let isFS = fsRef as? Bool, isFS {
+                    AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, kCFBooleanFalse)
+                    return
+                }
+            }
+        }
+    }
+
     private static func setWindowFrame(_ window: AXUIElement, to appKitRect: NSRect) {
         if isMinimized(window) {
             AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
@@ -469,7 +565,8 @@ final class WindowController {
         return nil
     }
 
-    private static func isStandardWindow(_ element: AXUIElement) -> Bool {
+    // 纯 AX 读取、不触碰任何主线程状态：声明为 nonisolated，供后台队列的 `axSpaceDetails` 复用。
+    nonisolated private static func isStandardWindow(_ element: AXUIElement) -> Bool {
         var subroleRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success,
            let subrole = subroleRef as? String {
@@ -478,7 +575,7 @@ final class WindowController {
         return true
     }
 
-    private static func isMinimized(_ element: AXUIElement) -> Bool {
+    nonisolated private static func isMinimized(_ element: AXUIElement) -> Bool {
         var ref: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXMinimizedAttribute as CFString, &ref) == .success,
            let minimized = ref as? Bool {
