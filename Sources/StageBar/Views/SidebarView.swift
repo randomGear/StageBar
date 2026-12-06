@@ -84,6 +84,20 @@ struct FloatingTooltipBubbleView: View {
     }
 }
 
+/// 停靠栏应用按钮的轻柔按压回弹反馈（不干扰悬浮与拖拽排序）。
+private struct StageBarTactileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .animation(
+                NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                    ? nil
+                    : .spring(response: 0.18, dampingFraction: 0.72),
+                value: configuration.isPressed
+            )
+    }
+}
+
 struct MonitorPanelView: View {
     @ObservedObject var store: StageStore
     let onOpenAddApp: () -> Void
@@ -93,6 +107,14 @@ struct MonitorPanelView: View {
 
     /// 正在被拖拽排序的应用 bundleID（三条受管应用列表共用）。
     @State private var draggingAppID: String?
+    /// 停靠栏当前活跃应用高亮滑块的共享几何命名空间。
+    @Namespace private var activeAppNamespace
+
+    private var activeSlideAnimation: Animation? {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? nil
+            : .spring(response: 0.30, dampingFraction: 0.78)
+    }
 
     /// 拖拽排序的接线；搜索筛选时不允许拖拽。
     private var appReorderLink: AppReorderLink {
@@ -130,7 +152,7 @@ struct MonitorPanelView: View {
     private var horizontalStripLayout: some View {
         let compact = store.isCompactEdge
         return HStack(spacing: compact ? 8 : 10) {
-            // Left identity + live summary
+            // Left identity + live summary + stage switcher
             HStack(spacing: 6) {
                 StageBarBrandMark(size: compact ? 16 : 18)
 
@@ -147,8 +169,35 @@ struct MonitorPanelView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+
+                StagePresetCompactMenu(store: store, showName: true, onOpenSettings: onOpenSettings)
             }
             .padding(.leading, 10)
+
+            if store.activeSplitPair != nil {
+                Button {
+                    store.exitSplitMode()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "rectangle.split.2x1")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("退出分屏")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    store.showTooltip(hovering ? HoverTooltipInfo(
+                        title: "当前正处于双窗并排分屏",
+                        detail: "点击恢复满屏贴合；普通点击任意应用也会自动退出分屏。"
+                    ) : nil)
+                }
+            }
 
             if store.sameSpaceMode && !store.hasAccessibilityPermission {
                 Button("授权避让") {
@@ -209,7 +258,7 @@ struct MonitorPanelView: View {
             // Center horizontal app list (Collapsible ACP hub [slot 1] + native apps [slot 2...])
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: compact ? 5 : 6) {
-                    if !store.acpSessions.isEmpty {
+                    if store.hasACPSlot {
                         ACPHorizontalHubChip(
                             store: store,
                             isCompact: compact,
@@ -237,14 +286,22 @@ struct MonitorPanelView: View {
                     }
 
                     ForEach(store.displayedApps) { app in
+                        let appMetrics = store.metrics(for: app)
                         HorizontalAppChip(
                             app: app,
-                            metrics: store.metrics(for: app),
+                            metrics: appMetrics,
                             slotBadge: store.slotBadge(for: app),
                             isCompact: compact,
+                            isInSplitPair: store.activeSplitPair?.contains(app.bundleIdentifier) == true,
+                            isOverMemoryThreshold: store.isOverMemoryThreshold(appMetrics),
+                            otherStages: store.stagePresets.filter { $0.id != store.activeStageID },
+                            activeNamespace: activeAppNamespace,
                             canMoveUp: store.managedApps.first != app,
                             canMoveDown: store.managedApps.last != app,
-                            onSelect: { store.selectApp(app) },
+                            onSelect: { store.handleAppClick(app) },
+                            onSplit: { store.splitWithApp(app, ratio: $0) },
+                            onExitSplit: { store.exitSplitMode() },
+                            onCopyToStage: { store.addApp(app, toStageID: $0) },
                             onGather: { store.gatherAppToCurrentSpace(app) },
                             onRestart: { store.restartApp(app) },
                             onQuit: { store.quitApp(app, force: false) },
@@ -259,6 +316,7 @@ struct MonitorPanelView: View {
                         )
                     }
                 }
+                .animation(activeSlideAnimation, value: store.frontmostBundleID)
                 .padding(.vertical, compact ? 4 : 6)
             }
 
@@ -302,6 +360,8 @@ struct MonitorPanelView: View {
         return VStack(spacing: 0) {
             if compact {
                 VStack(spacing: 6) {
+                    StagePresetCompactMenu(store: store, showName: false, onOpenSettings: onOpenSettings)
+
                     HUDIconButton(
                         systemName: "list.bullet",
                         isActive: false,
@@ -318,33 +378,65 @@ struct MonitorPanelView: View {
                     focusModeButton
                     settingsButton
                 }
-                .padding(.top, 10)
+                .padding(.top, 8)
                 .padding(.bottom, 8)
             } else {
-                HStack(spacing: 4) {
-                    StageBarBrandMark(size: 16)
-                    Text("StageBar")
-                        .font(.system(size: 13, weight: .semibold))
+                VStack(spacing: 7) {
+                    HStack(spacing: 4) {
+                        StageBarBrandMark(size: 16)
+                        Text("StageBar")
+                            .font(.system(size: 13, weight: .semibold))
 
-                    Spacer()
+                        Spacer()
 
-                    HUDIconButton(
-                        systemName: "square.grid.2x2",
-                        isActive: false,
-                        tooltip: HoverTooltipInfo(
-                            title: "切换为精简图标模式",
-                            detail: "缩小为 58px 极简图标条，留出更多工作区宽度。"
-                        ),
-                        onHoverChanged: { store.showTooltip($0) },
-                        action: { store.toggleCompactEdge() }
-                    )
-                    dockPositionMenuButton
-                    sameSpaceButton
-                    focusModeButton
+                        HUDIconButton(
+                            systemName: "square.grid.2x2",
+                            isActive: false,
+                            tooltip: HoverTooltipInfo(
+                                title: "切换为精简图标模式",
+                                detail: "缩小为 58px 极简图标条，留出更多工作区宽度。"
+                            ),
+                            onHoverChanged: { store.showTooltip($0) },
+                            action: { store.toggleCompactEdge() }
+                        )
+                        dockPositionMenuButton
+                        sameSpaceButton
+                        focusModeButton
+                    }
+
+                    StagePresetRibbonView(store: store, onOpenSettings: onOpenSettings)
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, 10)
                 .padding(.bottom, 8)
+            }
+
+            if store.activeSplitPair != nil {
+                Button {
+                    store.exitSplitMode()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "rectangle.split.2x1")
+                            .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold))
+                        Text(compact ? "分屏" : "双窗分屏中 · 点击恢复满屏")
+                            .font(.system(size: compact ? 9 : 10, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, compact ? 8 : 10)
+                .padding(.bottom, 6)
+                .onHover { hovering in
+                    store.showTooltip(hovering ? HoverTooltipInfo(
+                        title: "双窗并排分屏模式",
+                        detail: "点击退出分屏并恢复满屏贴合；按住 ⇧ 点击其它应用可切换分屏搭档。"
+                    ) : nil)
+                }
             }
 
             if store.sameSpaceMode && !store.hasAccessibilityPermission {
@@ -482,7 +574,7 @@ struct MonitorPanelView: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 6) {
-                    if !store.acpSessions.isEmpty {
+                    if store.hasACPSlot {
                         if compact {
                             ACPCompactHubTile(
                                 store: store,
@@ -529,14 +621,26 @@ struct MonitorPanelView: View {
                     }
 
                     ForEach(Array(store.displayedApps.enumerated()), id: \.element.id) { _, app in
+                        let appMetrics = store.metrics(for: app)
+                        let inSplit = store.activeSplitPair?.contains(app.bundleIdentifier) == true
+                        let overRAM = store.isOverMemoryThreshold(appMetrics)
+                        let others = store.stagePresets.filter { $0.id != store.activeStageID }
                         if compact {
                             CompactEdgeAppTile(
                                 app: app,
-                                metrics: store.metrics(for: app),
+                                metrics: appMetrics,
                                 slotBadge: store.slotBadge(for: app),
+                                dockPosition: store.dockPosition,
+                                isInSplitPair: inSplit,
+                                isOverMemoryThreshold: overRAM,
+                                otherStages: others,
+                                activeNamespace: activeAppNamespace,
                                 canMoveUp: store.managedApps.first != app,
                                 canMoveDown: store.managedApps.last != app,
-                                onSelect: { store.selectApp(app) },
+                                onSelect: { store.handleAppClick(app) },
+                                onSplit: { store.splitWithApp(app, ratio: $0) },
+                                onExitSplit: { store.exitSplitMode() },
+                                onCopyToStage: { store.addApp(app, toStageID: $0) },
                                 onGather: { store.gatherAppToCurrentSpace(app) },
                                 onRestart: { store.restartApp(app) },
                                 onQuit: { store.quitApp(app, force: false) },
@@ -552,14 +656,21 @@ struct MonitorPanelView: View {
                         } else {
                             MonitorAppCard(
                                 app: app,
-                                metrics: store.metrics(for: app),
+                                metrics: appMetrics,
                                 slotBadge: store.slotBadge(for: app),
                                 isKeyboardSelected: false,
                                 isNarrow: true,
+                                isInSplitPair: inSplit,
+                                isOverMemoryThreshold: overRAM,
+                                otherStages: others,
+                                activeNamespace: activeAppNamespace,
                                 canReorder: store.sortMode == .manual,
                                 canMoveUp: store.managedApps.first != app,
                                 canMoveDown: store.managedApps.last != app,
-                                onSelect: { store.selectApp(app) },
+                                onSelect: { store.handleAppClick(app) },
+                                onSplit: { store.splitWithApp(app, ratio: $0) },
+                                onExitSplit: { store.exitSplitMode() },
+                                onCopyToStage: { store.addApp(app, toStageID: $0) },
                                 onGather: { store.gatherAppToCurrentSpace(app) },
                                 onRestart: { store.restartApp(app) },
                                 onQuit: { store.quitApp(app, force: false) },
@@ -577,6 +688,7 @@ struct MonitorPanelView: View {
                         }
                     }
                 }
+                .animation(activeSlideAnimation, value: store.frontmostBundleID)
                 .padding(.horizontal, compact ? 6 : 10)
                 .padding(.vertical, 8)
             }
@@ -685,6 +797,10 @@ struct MonitorPanelView: View {
             .padding(.top, 12)
             .padding(.bottom, 10)
 
+            StagePresetRibbonView(store: store, onOpenSettings: onOpenSettings)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+
             controlsRow
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
@@ -701,7 +817,7 @@ struct MonitorPanelView: View {
                     .padding(.bottom, 8)
             }
 
-            if !store.acpSessions.isEmpty {
+            if store.hasACPSlot {
                 popoverACPBar
                     .padding(.horizontal, 14)
                     .padding(.bottom, 8)
@@ -717,16 +833,24 @@ struct MonitorPanelView: View {
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(spacing: 6) {
                             ForEach(Array(store.displayedApps.enumerated()), id: \.element.id) { index, app in
+                                let appMetrics = store.metrics(for: app)
                                 MonitorAppCard(
                                     app: app,
-                                    metrics: store.metrics(for: app),
+                                    metrics: appMetrics,
                                     slotBadge: store.slotBadge(for: app),
                                     isKeyboardSelected: index == store.selectedIndex,
                                     isNarrow: false,
+                                    isInSplitPair: store.activeSplitPair?.contains(app.bundleIdentifier) == true,
+                                    isOverMemoryThreshold: store.isOverMemoryThreshold(appMetrics),
+                                    otherStages: store.stagePresets.filter { $0.id != store.activeStageID },
+                                    activeNamespace: activeAppNamespace,
                                     canReorder: store.sortMode == .manual,
                                     canMoveUp: store.managedApps.first != app,
                                     canMoveDown: store.managedApps.last != app,
-                                    onSelect: { store.selectApp(app) },
+                                    onSelect: { store.handleAppClick(app) },
+                                    onSplit: { store.splitWithApp(app, ratio: $0) },
+                                    onExitSplit: { store.exitSplitMode() },
+                                    onCopyToStage: { store.addApp(app, toStageID: $0) },
                                     onGather: { store.gatherAppToCurrentSpace(app) },
                                     onRestart: { store.restartApp(app) },
                                     onQuit: { store.quitApp(app, force: false) },
@@ -742,6 +866,7 @@ struct MonitorPanelView: View {
                                 .id(app.id)
                             }
                         }
+                        .animation(activeSlideAnimation, value: store.frontmostBundleID)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                     }
@@ -1072,10 +1197,17 @@ private struct HorizontalAppChip: View {
     let metrics: AppMetrics
     let slotBadge: String?
     let isCompact: Bool
+    let isInSplitPair: Bool
+    let isOverMemoryThreshold: Bool
+    let otherStages: [StagePreset]
+    let activeNamespace: Namespace.ID
     let canMoveUp: Bool
     let canMoveDown: Bool
 
     let onSelect: () -> Void
+    let onSplit: (SplitRatio) -> Void
+    let onExitSplit: () -> Void
+    let onCopyToStage: (String) -> Void
     let onGather: () -> Void
     let onRestart: () -> Void
     let onQuit: () -> Void
@@ -1095,18 +1227,19 @@ private struct HorizontalAppChip: View {
     }
 
     private var memColor: Color {
-        if metrics.memoryGB >= 3.0 { return Color.statusRed }
+        if isOverMemoryThreshold || metrics.memoryGB >= 3.0 { return Color.statusRed }
         if metrics.memoryGB >= 1.5 { return Color.statusOrange }
         return .secondary
     }
 
-    private var chipBackground: Color {
-        if metrics.isFrontmost { return Color.accentColor.opacity(0.22) }
+    private var baseChipBackground: Color {
+        if isInSplitPair && !metrics.isFrontmost { return Color.accentColor.opacity(0.09) }
         return isHovered ? Color.primary.opacity(0.11) : Color.primary.opacity(0.05)
     }
 
-    private var chipBorderColor: Color {
-        if metrics.isFrontmost { return Color.accentColor.opacity(0.8) }
+    private var baseChipBorderColor: Color {
+        if isInSplitPair { return Color.accentColor.opacity(0.55) }
+        if isOverMemoryThreshold { return Color.statusRed.opacity(0.55) }
         if isOffSpace { return Color.statusOrange.opacity(0.45) }
         return Color.primary.opacity(isHovered ? 0.18 : 0.07)
     }
@@ -1134,7 +1267,7 @@ private struct HorizontalAppChip: View {
         let shortcutStr = slotBadge.map { " (\($0))" } ?? ""
         return HoverTooltipInfo(
             title: "\(app.name)\(shortcutStr)",
-            detail: detailParts.joined(separator: " · ") + "（右键可重启/退出）"
+            detail: detailParts.joined(separator: " · ") + "（⇧+点击并排分屏，右键可重启/退出）"
         )
     }
 
@@ -1145,11 +1278,31 @@ private struct HorizontalAppChip: View {
         }
         .padding(.horizontal, isCompact ? 6 : 9)
         .padding(.vertical, isCompact ? 4 : 5)
-        .background(chipBackground)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(baseChipBackground)
+                if metrics.isFrontmost {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.22))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.82), lineWidth: 1.3)
+                        )
+                        .overlay(alignment: .bottom) {
+                            Capsule()
+                                .fill(Color.accentColor)
+                                .frame(width: isCompact ? 16 : 24, height: 2.5)
+                                .padding(.bottom, 1.5)
+                        }
+                        .matchedGeometryEffect(id: "activeAppHighlight", in: activeNamespace)
+                }
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(chipBorderColor, lineWidth: metrics.isFrontmost ? 1.3 : 0.8)
+                .strokeBorder(metrics.isFrontmost ? .clear : baseChipBorderColor, lineWidth: 0.8)
         )
         .onHover { hovering in
             isHovered = hovering
@@ -1205,7 +1358,7 @@ private struct HorizontalAppChip: View {
                 }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StageBarTactileButtonStyle())
     }
 
     @ViewBuilder
@@ -1227,9 +1380,30 @@ private struct HorizontalAppChip: View {
     @ViewBuilder
     private var chipContextMenu: some View {
         Button("切换到前台并铺满剩余区域", action: onSelect)
+        Menu("与当前应用并排分屏") {
+            ForEach(SplitRatio.allCases, id: \.self) { ratio in
+                Button("并排分屏（\(ratio.label)）") {
+                    onSplit(ratio)
+                }
+            }
+        }
+        if isInSplitPair {
+            Button("退出分屏，恢复满屏", action: onExitSplit)
+        }
+        if !otherStages.isEmpty {
+            Menu("同步添加到其它舞台") {
+                ForEach(otherStages) { stage in
+                    Button {
+                        onCopyToStage(stage.id)
+                    } label: {
+                        Label(stage.name, systemImage: stage.icon)
+                    }
+                }
+            }
+        }
         if metrics.isRunning {
-            Button("收拢到当前桌面（重启）", action: onGather)
             Divider()
+            Button("收拢到当前桌面（重启）", action: onGather)
             Button("重启应用", action: onRestart)
             Button("退出应用", action: onQuit)
             Button("强制退出（卡死时）", action: onForceQuit)
@@ -1256,10 +1430,18 @@ private struct CompactEdgeAppTile: View {
     let app: ManagedApp
     let metrics: AppMetrics
     let slotBadge: String?
+    let dockPosition: DockPosition
+    let isInSplitPair: Bool
+    let isOverMemoryThreshold: Bool
+    let otherStages: [StagePreset]
+    let activeNamespace: Namespace.ID
     let canMoveUp: Bool
     let canMoveDown: Bool
 
     let onSelect: () -> Void
+    let onSplit: (SplitRatio) -> Void
+    let onExitSplit: () -> Void
+    let onCopyToStage: (String) -> Void
     let onGather: () -> Void
     let onRestart: () -> Void
     let onQuit: () -> Void
@@ -1279,18 +1461,19 @@ private struct CompactEdgeAppTile: View {
     }
 
     private var memColor: Color {
-        if metrics.memoryGB >= 3.0 { return Color.statusRed }
+        if isOverMemoryThreshold || metrics.memoryGB >= 3.0 { return Color.statusRed }
         if metrics.memoryGB >= 1.5 { return Color.statusOrange }
         return .secondary
     }
 
-    private var tileBackground: Color {
-        if metrics.isFrontmost { return Color.accentColor.opacity(0.20) }
+    private var baseTileBackground: Color {
+        if isInSplitPair && !metrics.isFrontmost { return Color.accentColor.opacity(0.09) }
         return isHovered ? Color.primary.opacity(0.10) : Color.primary.opacity(0.04)
     }
 
-    private var tileBorderColor: Color {
-        if metrics.isFrontmost { return Color.accentColor.opacity(0.8) }
+    private var baseTileBorderColor: Color {
+        if isInSplitPair { return Color.accentColor.opacity(0.55) }
+        if isOverMemoryThreshold { return Color.statusRed.opacity(0.55) }
         if isOffSpace { return Color.statusOrange.opacity(0.45) }
         return Color.primary.opacity(isHovered ? 0.16 : 0.05)
     }
@@ -1324,6 +1507,7 @@ private struct CompactEdgeAppTile: View {
         case .standard:
             break
         }
+        parts.append("⇧+点击并排分屏")
         return HoverTooltipInfo(title: "\(app.name)\(shortcutStr)", detail: parts.joined(separator: " · "))
     }
 
@@ -1331,7 +1515,7 @@ private struct CompactEdgeAppTile: View {
         Button(action: onSelect) {
             tileContent
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StageBarTactileButtonStyle())
         .onHover { hovering in
             isHovered = hovering
             onTooltip(hovering ? buildTooltip() : nil)
@@ -1366,20 +1550,61 @@ private struct CompactEdgeAppTile: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 6)
-        .background(tileBackground)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(baseTileBackground)
+                if metrics.isFrontmost {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.20))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.82), lineWidth: 1.3)
+                        )
+                        .overlay(alignment: dockPosition == .right ? .trailing : .leading) {
+                            Capsule()
+                                .fill(Color.accentColor)
+                                .frame(width: 2.8, height: 18)
+                                .padding(dockPosition == .right ? .trailing : .leading, 1.5)
+                        }
+                        .matchedGeometryEffect(id: "activeAppHighlight", in: activeNamespace)
+                }
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(tileBorderColor, lineWidth: metrics.isFrontmost ? 1.3 : 0.8)
+                .strokeBorder(metrics.isFrontmost ? .clear : baseTileBorderColor, lineWidth: 0.8)
         )
     }
 
     @ViewBuilder
     private var tileContextMenu: some View {
         Button("切换到前台并铺满剩余区域", action: onSelect)
+        Menu("与当前应用并排分屏") {
+            ForEach(SplitRatio.allCases, id: \.self) { ratio in
+                Button("并排分屏（\(ratio.label)）") {
+                    onSplit(ratio)
+                }
+            }
+        }
+        if isInSplitPair {
+            Button("退出分屏，恢复满屏", action: onExitSplit)
+        }
+        if !otherStages.isEmpty {
+            Menu("同步添加到其它舞台") {
+                ForEach(otherStages) { stage in
+                    Button {
+                        onCopyToStage(stage.id)
+                    } label: {
+                        Label(stage.name, systemImage: stage.icon)
+                    }
+                }
+            }
+        }
         if metrics.isRunning {
-            Button("收拢到当前桌面（重启）", action: onGather)
             Divider()
+            Button("收拢到当前桌面（重启）", action: onGather)
             Button("重启应用", action: onRestart)
             Button("退出应用", action: onQuit)
             Button("强制退出（卡死时）", action: onForceQuit)
@@ -1408,11 +1633,18 @@ private struct MonitorAppCard: View {
     let slotBadge: String?
     let isKeyboardSelected: Bool
     let isNarrow: Bool
+    let isInSplitPair: Bool
+    let isOverMemoryThreshold: Bool
+    let otherStages: [StagePreset]
+    let activeNamespace: Namespace.ID
     let canReorder: Bool
     let canMoveUp: Bool
     let canMoveDown: Bool
 
     let onSelect: () -> Void
+    let onSplit: (SplitRatio) -> Void
+    let onExitSplit: () -> Void
+    let onCopyToStage: (String) -> Void
     let onGather: () -> Void
     let onRestart: () -> Void
     let onQuit: () -> Void
@@ -1428,11 +1660,11 @@ private struct MonitorAppCard: View {
     @State private var isHovered = false
 
     private var isMemoryElevated: Bool {
-        metrics.memoryGB >= 1.5
+        isOverMemoryThreshold || metrics.memoryGB >= 1.5
     }
 
     private var barColor: Color {
-        if metrics.memoryGB >= 3.0 { return Color.statusRed }
+        if isOverMemoryThreshold || metrics.memoryGB >= 3.0 { return Color.statusRed }
         if isMemoryElevated { return Color.statusOrange }
         return .accentColor
     }
@@ -1448,11 +1680,25 @@ private struct MonitorAppCard: View {
         }
         .padding(.horizontal, isNarrow ? 8 : 10)
         .padding(.vertical, isNarrow ? 7 : 8)
-        .background(cardBackground)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(cardBackground)
+                if metrics.isFrontmost {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.2)
+                        )
+                        .matchedGeometryEffect(id: "activeAppHighlight", in: activeNamespace)
+                }
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: isKeyboardSelected || metrics.isFrontmost ? 1.2 : 0.8)
+                .strokeBorder(metrics.isFrontmost ? .clear : borderColor, lineWidth: isKeyboardSelected ? 1.2 : 0.8)
         )
         .overlay(alignment: .leading) {
             if metrics.isFrontmost {
@@ -1460,6 +1706,7 @@ private struct MonitorAppCard: View {
                     .fill(Color.accentColor)
                     .frame(width: 3, height: 26)
                     .padding(.leading, 2)
+                    .matchedGeometryEffect(id: "activeAppBar", in: activeNamespace)
             }
         }
         .onHover { hovering in
@@ -1479,9 +1726,30 @@ private struct MonitorAppCard: View {
     @ViewBuilder
     private var contextMenuContent: some View {
         Button("切换到前台并铺满剩余区域", action: onSelect)
+        Menu("与当前应用并排分屏") {
+            ForEach(SplitRatio.allCases, id: \.self) { ratio in
+                Button("并排分屏（\(ratio.label)）") {
+                    onSplit(ratio)
+                }
+            }
+        }
+        if isInSplitPair {
+            Button("退出分屏，恢复满屏", action: onExitSplit)
+        }
+        if !otherStages.isEmpty {
+            Menu("同步添加到其它舞台") {
+                ForEach(otherStages) { stage in
+                    Button {
+                        onCopyToStage(stage.id)
+                    } label: {
+                        Label(stage.name, systemImage: stage.icon)
+                    }
+                }
+            }
+        }
         if metrics.isRunning {
-            Button("收拢到当前桌面（重启）", action: onGather)
             Divider()
+            Button("收拢到当前桌面（重启）", action: onGather)
             Button("重启应用", action: onRestart)
             Button("退出应用", action: onQuit)
             Button("强制退出（卡死时）", action: onForceQuit)
@@ -1509,7 +1777,7 @@ private struct MonitorAppCard: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StageBarTactileButtonStyle())
     }
 
     private var appIconWithDot: some View {
@@ -1697,14 +1965,15 @@ private struct MonitorAppCard: View {
 
     private var cardBackground: Color {
         if isKeyboardSelected { return Color.accentColor.opacity(0.20) }
-        if metrics.isFrontmost { return Color.accentColor.opacity(0.14) }
+        if isInSplitPair && !metrics.isFrontmost { return Color.accentColor.opacity(0.09) }
         if isHovered { return Color.primary.opacity(0.10) }
         return Color.primary.opacity(0.045)
     }
 
     private var borderColor: Color {
         if isKeyboardSelected { return Color.accentColor.opacity(0.8) }
-        if metrics.isFrontmost { return Color.accentColor.opacity(0.6) }
+        if isInSplitPair { return Color.accentColor.opacity(0.55) }
+        if isOverMemoryThreshold { return Color.statusRed.opacity(0.55) }
         if isOffSpace { return Color.statusOrange.opacity(0.35) }
         return Color.primary.opacity(isHovered ? 0.16 : 0.06)
     }

@@ -43,6 +43,11 @@ fi
 if [[ -f "$ROOT_DIR/assets/MenuBarIcon.png" ]]; then
   cp "$ROOT_DIR/assets/MenuBarIcon.png" "$APP_BUNDLE/Contents/Resources/MenuBarIcon.png"
 fi
+for mascot_asset in "$ROOT_DIR"/assets/Mascot*.png; do
+  if [[ -f "$mascot_asset" ]]; then
+    cp "$mascot_asset" "$APP_BUNDLE/Contents/Resources/"
+  fi
+done
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -64,9 +69,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.8.0</string>
+    <string>0.9.0</string>
     <key>CFBundleVersion</key>
-    <string>15</string>
+    <string>16</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

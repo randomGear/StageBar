@@ -5,6 +5,13 @@ import Foundation
 @MainActor
 final class StageStore: ObservableObject {
     @Published var managedApps: [ManagedApp] = []
+    @Published var stagePresets: [StagePreset] = []
+    @Published var activeStageID: String = StagePreset.defaultID
+    @Published var splitRatio: SplitRatio
+    @Published var activeSplitPair: ActiveSplitPair? = nil
+    @Published var memoryAlertEnabled: Bool
+    @Published var memoryAlertThresholdGB: Double
+    @Published var activeMemoryAlert: MemoryAlertInfo? = nil
     @Published var metricsByBundleID: [String: AppMetrics] = [:]
     @Published var spaceStatusByBundleID: [String: AppSpaceStatus] = [:]
     @Published var acpSessions: [ACPSessionController] = []
@@ -25,6 +32,7 @@ final class StageStore: ObservableObject {
     @Published var launchAtLogin: LoginItemStatus = .disabled
     @Published var launchAtLoginMessage: String? = nil
     @Published var acpDefaultDirectory: String
+    @Published var showACPEntry: Bool
     @Published var isPinned: Bool = false
     @Published var frontmostBundleID: String?
     @Published var searchText: String = ""
@@ -44,12 +52,19 @@ final class StageStore: ObservableObject {
     var onHotKeysChanged: (() -> Void)?
     /// 切换应用前的过场（由 `TransitionOverlayController` 提供）。第二个参数负责真正切换，保证恰好调用一次。
     var onSwitchTransition: ((_ request: SwitchTransitionRequest, _ switching: @escaping (_ onActivated: (() -> Void)?) -> Void) -> Void)?
+    /// 高内存小人提醒状态变化回调（由 `AppDelegate` 控制贴边浮窗显示与隐藏）。
+    var onMemoryAlertChanged: ((MemoryAlertInfo?) -> Void)?
 
     private let processMonitor = ProcessMonitor()
     private let monitorQueue = DispatchQueue(label: "com.stagebar.monitor", qos: .utility)
     private var monitorTimer: Timer?
     private var isSampling = false
     private var isLoginItemBusy = false
+
+    private var lastActiveNonSelfBundleID: String? = nil
+    private var consecutiveHighMemoryTicks: [String: Int] = [:]
+    private var snoozedMemoryAlertUntil: [String: Date] = [:]
+    private var dismissedMemoryAlertPID: [String: pid_t] = [:]
 
     private var knownOnCurrentSpaceBundleIDs = Set<String>()
     private var lastStageBarSwitch: (appName: String, timestamp: Date)? = nil
@@ -65,7 +80,15 @@ final class StageStore: ObservableObject {
     private var powerObserverRemovals: [() -> Void] = []
 
     init() {
-        self.managedApps = AppStorage.loadManagedApps()
+        let loadedPresets = AppStorage.loadStagePresets()
+        let savedActiveStageID = AppStorage.loadActiveStageID()
+        let resolvedActiveStage = loadedPresets.first(where: { $0.id == savedActiveStageID }) ?? loadedPresets[0]
+        self.stagePresets = loadedPresets
+        self.activeStageID = resolvedActiveStage.id
+        self.managedApps = resolvedActiveStage.apps
+        self.splitRatio = AppStorage.loadSplitRatio()
+        self.memoryAlertEnabled = AppStorage.loadMemoryAlertEnabled()
+        self.memoryAlertThresholdGB = AppStorage.loadMemoryAlertThresholdGB()
         self.focusMode = AppStorage.loadFocusMode()
         self.sameSpaceMode = AppStorage.loadSameSpaceMode()
         self.sortMode = AppStorage.loadSortMode()
@@ -77,15 +100,19 @@ final class StageStore: ObservableObject {
         self.hotKeyScheme = AppStorage.loadHotKeyScheme()
         self.toggleHotKeyEnabled = AppStorage.loadToggleHotKeyEnabled()
         self.acpDefaultDirectory = AppStorage.loadACPDefaultDirectory()
+        self.showACPEntry = AppStorage.loadShowACPEntry()
         self.ignoredRunningAppIDs = AppStorage.loadIgnoredRunningApps()
         self.showRunningDrawerEntry = AppStorage.loadShowRunningDrawerEntry()
         self.switchTransitionStyle = AppStorage.loadSwitchTransitionStyle()
-        self.transitionShowAppIcon = AppStorage.loadTransitionShowAppIcon()
+        self.transitionSpeed = AppStorage.loadTransitionSpeed()
         self.launchAtLogin = LoginItemController.status
         self.usageToday = AppStorage.loadTodayUsage()
         self.hasAccessibilityPermission = WindowController.isAccessibilityTrusted()
         self.hasScreenCapturePermission = ScreenCapturePermission.isGranted
         self.frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if let front = self.frontmostBundleID, front != Bundle.main.bundleIdentifier {
+            self.lastActiveNonSelfBundleID = front
+        }
 
         setupWorkspaceObservers()
         refreshSpaceStatuses()
@@ -127,7 +154,7 @@ final class StageStore: ObservableObject {
     }
 
     var hasACPSlot: Bool {
-        !acpSessions.isEmpty
+        showACPEntry && !acpSessions.isEmpty
     }
 
     var activeACPSession: ACPSessionController? {
@@ -272,8 +299,18 @@ final class StageStore: ObservableObject {
         onTooltipChanged?(info)
     }
 
+    /// 停靠栏应用按钮点击入口：按住 `⇧ Shift` 时触发与当前应用的一键双窗并排分屏，否则普通切应用。
+    func handleAppClick(_ app: ManagedApp) {
+        if NSEvent.modifierFlags.contains(.shift) {
+            splitWithApp(app)
+        } else {
+            selectApp(app)
+        }
+    }
+
     func selectApp(_ app: ManagedApp) {
         onTooltipChanged?(nil)
+        activeSplitPair = nil
         lastStageBarSwitch = (app.name, Date())
         if focusMode && isACPWorkspaceVisible {
             onHideACPWorkspace?()
@@ -290,6 +327,9 @@ final class StageStore: ObservableObject {
                 onActivated: onActivated
             )
             self.frontmostBundleID = app.bundleIdentifier
+            if app.bundleIdentifier != Bundle.main.bundleIdentifier {
+                self.lastActiveNonSelfBundleID = app.bundleIdentifier
+            }
             self.onDidSwitchApp?()
             self.triggerImmediateSample()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
@@ -304,13 +344,379 @@ final class StageStore: ObservableObject {
                     spaceStatus: spaceStatusByBundleID[app.bundleIdentifier] ?? .notRunning,
                     isFrontmost: frontmostBundleID == app.bundleIdentifier,
                     style: switchTransitionStyle,
-                    showsAppIcon: transitionShowAppIcon
+                    speed: transitionSpeed,
+                    dockPosition: dockPosition
                 ),
                 switchApp
             )
         } else {
             switchApp(nil)
         }
+    }
+
+    // MARK: - Split-Screen Side by Side（一键双窗并排分屏）
+
+    func setSplitRatio(_ ratio: SplitRatio) {
+        guard splitRatio != ratio else { return }
+        splitRatio = ratio
+        AppStorage.saveSplitRatio(ratio)
+        if let pair = activeSplitPair {
+            activeSplitPair = ActiveSplitPair(leftBundleID: pair.leftBundleID, rightBundleID: pair.rightBundleID, ratio: ratio)
+            refitActiveSplitPair()
+        }
+    }
+
+    /// 把当前活跃应用留在左半区，把 `app` 唤起并贴合到右半区。若找不到搭档应用，则退回常规切应用。
+    func splitWithApp(_ app: ManagedApp, ratio: SplitRatio? = nil) {
+        onTooltipChanged?(nil)
+        let selfBundle = Bundle.main.bundleIdentifier
+        let partnerID = resolveSplitPartnerBundleID(excluding: app.bundleIdentifier, selfBundle: selfBundle)
+        guard let partnerID else {
+            selectApp(app)
+            return
+        }
+
+        let chosenRatio = ratio ?? splitRatio
+        if focusMode && isACPWorkspaceVisible {
+            onHideACPWorkspace?()
+        }
+
+        activeSplitPair = ActiveSplitPair(
+            leftBundleID: partnerID,
+            rightBundleID: app.bundleIdentifier,
+            ratio: chosenRatio
+        )
+        lastStageBarSwitch = (app.name, Date())
+
+        WindowController.splitSideBySide(
+            primaryBundleID: partnerID,
+            secondary: app,
+            workspaceRect: currentWorkspaceRect(),
+            ratio: chosenRatio,
+            allManaged: managedApps,
+            focusMode: focusMode
+        )
+
+        frontmostBundleID = app.bundleIdentifier
+        if app.bundleIdentifier != selfBundle {
+            lastActiveNonSelfBundleID = app.bundleIdentifier
+        }
+        onDidSwitchApp?()
+        triggerImmediateSample()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            self?.refreshSpaceStatuses()
+        }
+    }
+
+    func exitSplitMode() {
+        guard activeSplitPair != nil else { return }
+        activeSplitPair = nil
+        realignFrontmostApp()
+    }
+
+    private func resolveSplitPartnerBundleID(excluding targetID: String, selfBundle: String?) -> String? {
+        if let pair = activeSplitPair {
+            if pair.leftBundleID != targetID && isRunningApp(bundleID: pair.leftBundleID) {
+                return pair.leftBundleID
+            }
+            if pair.rightBundleID != targetID && isRunningApp(bundleID: pair.rightBundleID) {
+                return pair.rightBundleID
+            }
+        }
+        if let front = frontmostBundleID,
+           front != targetID,
+           front != selfBundle,
+           isRunningApp(bundleID: front) {
+            return front
+        }
+        if let recent = lastActiveNonSelfBundleID,
+           recent != targetID,
+           recent != selfBundle,
+           isRunningApp(bundleID: recent) {
+            return recent
+        }
+        return managedApps.first(where: {
+            $0.bundleIdentifier != targetID && (metricsByBundleID[$0.bundleIdentifier]?.isRunning == true)
+        })?.bundleIdentifier
+    }
+
+    private func isRunningApp(bundleID: String) -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+    }
+
+    private func refitActiveSplitPair() {
+        guard sameSpaceMode, let pair = activeSplitPair else { return }
+        let rects = WindowController.splitRects(in: currentWorkspaceRect(), leftFraction: pair.ratio.leftFraction)
+        WindowController.fitRunningApp(bundleID: pair.leftBundleID, to: rects.left)
+        WindowController.fitRunningApp(bundleID: pair.rightBundleID, to: rects.right)
+    }
+
+    // MARK: - Stage Presets（多舞台场景分组）
+
+    var activeStage: StagePreset {
+        stagePresets.first(where: { $0.id == activeStageID }) ?? stagePresets[0]
+    }
+
+    func selectStage(_ id: String) {
+        guard id != activeStageID,
+              let target = stagePresets.first(where: { $0.id == id }) else { return }
+        onTooltipChanged?(nil)
+        activeStageID = target.id
+        AppStorage.saveActiveStageID(target.id)
+        activeSplitPair = nil
+        managedApps = target.apps
+        AppStorage.saveManagedApps(managedApps)
+        selectedIndex = 0
+        refreshSpaceStatuses()
+        triggerImmediateSample()
+        notifyMenuBar()
+    }
+
+    func cycleNextStage() {
+        guard stagePresets.count > 1,
+              let idx = stagePresets.firstIndex(where: { $0.id == activeStageID }) else { return }
+        let next = stagePresets[(idx + 1) % stagePresets.count]
+        selectStage(next.id)
+    }
+
+    @discardableResult
+    func createStage(name: String, icon: String, copyingCurrentApps: Bool = false) -> StagePreset {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmed.isEmpty ? "舞台 \(stagePresets.count + 1)" : trimmed
+        let preset = StagePreset(
+            id: UUID().uuidString,
+            name: finalName,
+            icon: icon.isEmpty ? "square.stack.3d.up.fill" : icon,
+            apps: copyingCurrentApps ? managedApps : []
+        )
+        stagePresets.append(preset)
+        AppStorage.saveStagePresets(stagePresets)
+        selectStage(preset.id)
+        return preset
+    }
+
+    func renameStage(id: String, name: String, icon: String? = nil) {
+        guard let idx = stagePresets.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            stagePresets[idx].name = trimmed
+        }
+        if let icon, !icon.isEmpty {
+            stagePresets[idx].icon = icon
+        }
+        AppStorage.saveStagePresets(stagePresets)
+    }
+
+    func deleteStage(id: String) {
+        guard stagePresets.count > 1,
+              let idx = stagePresets.firstIndex(where: { $0.id == id }) else { return }
+        let wasActive = (stagePresets[idx].id == activeStageID)
+        stagePresets.remove(at: idx)
+        AppStorage.saveStagePresets(stagePresets)
+        if wasActive, let fallback = stagePresets.first {
+            activeStageID = fallback.id
+            AppStorage.saveActiveStageID(fallback.id)
+            activeSplitPair = nil
+            managedApps = fallback.apps
+            AppStorage.saveManagedApps(managedApps)
+            selectedIndex = 0
+            refreshSpaceStatuses()
+            triggerImmediateSample()
+            notifyMenuBar()
+        }
+    }
+
+    /// 把应用复制加入到其它舞台（已存在则忽略）。
+    func addApp(_ app: ManagedApp, toStageID stageID: String) {
+        guard let idx = stagePresets.firstIndex(where: { $0.id == stageID }) else { return }
+        if stageID == activeStageID {
+            addApp(app)
+            return
+        }
+        guard !stagePresets[idx].apps.contains(where: { $0.bundleIdentifier == app.bundleIdentifier }) else { return }
+        stagePresets[idx].apps.append(app)
+        AppStorage.saveStagePresets(stagePresets)
+    }
+
+    private func syncManagedAppsToActiveStage() {
+        if let idx = stagePresets.firstIndex(where: { $0.id == activeStageID }) {
+            stagePresets[idx].apps = managedApps
+            AppStorage.saveStagePresets(stagePresets)
+        }
+        AppStorage.saveManagedApps(managedApps)
+    }
+
+    // MARK: - High-Memory Mascot Alert（高内存小人提醒 & 一键减负）
+
+    func isOverMemoryThreshold(_ metrics: AppMetrics) -> Bool {
+        memoryAlertEnabled && metrics.isRunning && metrics.memoryGB >= memoryAlertThresholdGB
+    }
+
+    func setMemoryAlertEnabled(_ enabled: Bool) {
+        guard memoryAlertEnabled != enabled else { return }
+        memoryAlertEnabled = enabled
+        AppStorage.saveMemoryAlertEnabled(enabled)
+        if !enabled {
+            clearMemoryAlert()
+        }
+    }
+
+    func setMemoryAlertThresholdGB(_ gb: Double) {
+        let clamped = min(16.0, max(1.0, (gb * 2).rounded() / 2))
+        guard abs(memoryAlertThresholdGB - clamped) > 0.01 else { return }
+        memoryAlertThresholdGB = clamped
+        AppStorage.saveMemoryAlertThresholdGB(clamped)
+        consecutiveHighMemoryTicks.removeAll()
+    }
+
+    /// 在贴边位置立即弹出一条预览卡片，方便用户测试新小人表情与视觉位置（不会真的重启应用）。
+    func showMemoryAlertPreview() {
+        let heaviestManaged = managedApps
+            .compactMap { app -> (ManagedApp, AppMetrics)? in
+                guard let m = metricsByBundleID[app.bundleIdentifier], m.isRunning else { return nil }
+                return (app, m)
+            }
+            .max(by: { $0.1.memoryBytes < $1.1.memoryBytes })
+
+        let previewBytes = max(
+            UInt64((memoryAlertThresholdGB + 1.8) * 1024 * 1024 * 1024),
+            heaviestManaged?.1.memoryBytes ?? 0
+        )
+        let preview = MemoryAlertInfo(
+            bundleIdentifier: heaviestManaged?.0.bundleIdentifier ?? "com.google.Chrome",
+            appName: heaviestManaged?.0.name ?? "Google Chrome",
+            appPath: heaviestManaged?.0.appPath ?? "",
+            memoryBytes: previewBytes,
+            thresholdGB: memoryAlertThresholdGB,
+            isManaged: true,
+            isPreview: true
+        )
+        publishMemoryAlert(preview)
+    }
+
+    func snoozeMemoryAlert(minutes: Int = 30) {
+        guard let alert = activeMemoryAlert else { return }
+        if !alert.isPreview {
+            snoozedMemoryAlertUntil[alert.bundleIdentifier] = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        }
+        clearMemoryAlert()
+    }
+
+    func dismissMemoryAlert() {
+        guard let alert = activeMemoryAlert else { return }
+        if !alert.isPreview,
+           let pid = WindowController.primaryRunningApp(for: alert.bundleIdentifier)?.processIdentifier {
+            dismissedMemoryAlertPID[alert.bundleIdentifier] = pid
+        }
+        clearMemoryAlert()
+    }
+
+    func politeRestartForMemoryRelief(_ alert: MemoryAlertInfo) {
+        clearMemoryAlert()
+        consecutiveHighMemoryTicks[alert.bundleIdentifier] = nil
+        snoozedMemoryAlertUntil[alert.bundleIdentifier] = nil
+        dismissedMemoryAlertPID[alert.bundleIdentifier] = nil
+
+        guard !alert.isPreview else { return }
+
+        let target = managedApps.first(where: { $0.bundleIdentifier == alert.bundleIdentifier })
+            ?? ManagedApp(bundleIdentifier: alert.bundleIdentifier, name: alert.appName, appPath: alert.appPath)
+        WindowController.restartApp(
+            target: target,
+            allManaged: alert.isManaged ? managedApps : [],
+            workspaceRect: currentWorkspaceRect(),
+            focusMode: false,
+            sameSpaceMode: sameSpaceMode && alert.isManaged,
+            activateAfter: frontmostBundleID == alert.bundleIdentifier
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            self?.refreshSpaceStatuses()
+            self?.triggerImmediateSample()
+        }
+    }
+
+    /// 每次进程采样结束后评估是否有应用持续超过内存警戒线（连续 2 个节拍约 4 秒以上才触发，防瞬时尖峰误报）。
+    func evaluateMemoryAlerts(
+        sampled: [String: AppMetrics],
+        managedApps: [ManagedApp],
+        unmanagedApps: [UnmanagedRunningApp],
+        now: Date = Date()
+    ) {
+        guard memoryAlertEnabled else {
+            if activeMemoryAlert?.isPreview != true {
+                clearMemoryAlert()
+            }
+            return
+        }
+        if activeMemoryAlert?.isPreview == true {
+            return
+        }
+
+        let thresholdBytes = UInt64(memoryAlertThresholdGB * 1024.0 * 1024.0 * 1024.0)
+        var offenderIDs = Set<String>()
+        var candidates: [MemoryAlertInfo] = []
+
+        let managedByID = Dictionary(uniqueKeysWithValues: managedApps.map { ($0.bundleIdentifier, $0) })
+        let unmanagedByID = Dictionary(uniqueKeysWithValues: unmanagedApps.map { ($0.bundleIdentifier, $0) })
+
+        for (bid, metric) in sampled where metric.isRunning && metric.memoryBytes >= thresholdBytes {
+            offenderIDs.insert(bid)
+            let ticks = (consecutiveHighMemoryTicks[bid] ?? 0) + 1
+            consecutiveHighMemoryTicks[bid] = ticks
+
+            guard ticks >= 2 else { continue }
+            if let snoozeUntil = snoozedMemoryAlertUntil[bid], now < snoozeUntil {
+                continue
+            }
+            if let dismissedPID = dismissedMemoryAlertPID[bid],
+               let currentPID = metric.pid,
+               dismissedPID == currentPID {
+                continue
+            }
+
+            if let app = managedByID[bid] {
+                candidates.append(MemoryAlertInfo(
+                    bundleIdentifier: bid,
+                    appName: app.name,
+                    appPath: app.appPath,
+                    memoryBytes: metric.memoryBytes,
+                    thresholdGB: memoryAlertThresholdGB,
+                    isManaged: true
+                ))
+            } else if let app = unmanagedByID[bid] {
+                candidates.append(MemoryAlertInfo(
+                    bundleIdentifier: bid,
+                    appName: app.name,
+                    appPath: app.appPath,
+                    memoryBytes: metric.memoryBytes,
+                    thresholdGB: memoryAlertThresholdGB,
+                    isManaged: false
+                ))
+            }
+        }
+
+        // 清掉已回落到阈值以下的应用计数
+        for existingID in Array(consecutiveHighMemoryTicks.keys) where !offenderIDs.contains(existingID) {
+            consecutiveHighMemoryTicks.removeValue(forKey: existingID)
+        }
+
+        if let top = candidates.max(by: { $0.memoryBytes < $1.memoryBytes }) {
+            publishMemoryAlert(top)
+        } else {
+            clearMemoryAlert()
+        }
+    }
+
+    private func publishMemoryAlert(_ alert: MemoryAlertInfo) {
+        guard activeMemoryAlert != alert else { return }
+        activeMemoryAlert = alert
+        onMemoryAlertChanged?(alert)
+    }
+
+    private func clearMemoryAlert() {
+        guard activeMemoryAlert != nil else { return }
+        activeMemoryAlert = nil
+        onMemoryAlertChanged?(nil)
     }
 
     // MARK: - ACP Agent Management
@@ -384,6 +790,14 @@ final class StageStore: ObservableObject {
         for session in acpSessions {
             session.disconnect()
         }
+    }
+
+    /// 设置是否在停靠栏显示 ACP AI 入口；关闭后 `⌥1` 会直接还给第一个受管 GUI 应用。
+    func setShowACPEntry(_ enabled: Bool) {
+        guard showACPEntry != enabled else { return }
+        showACPEntry = enabled
+        AppStorage.saveShowACPEntry(enabled)
+        onTooltipChanged?(nil)
     }
 
     /// 设置默认项目目录；仅更新尚未建立进程的会话，已连接的会话保持其当前工作目录。
@@ -474,13 +888,27 @@ final class StageStore: ObservableObject {
 
     func realignFrontmostApp() {
         guard sameSpaceMode,
-              let bid = frontmostBundleID,
-              managedApps.contains(where: { $0.bundleIdentifier == bid }) else { return }
+              let bid = frontmostBundleID else { return }
+        if let pair = activeSplitPair, pair.contains(bid) {
+            let rects = WindowController.splitRects(in: currentWorkspaceRect(), leftFraction: pair.ratio.leftFraction)
+            let rect = (bid == pair.leftBundleID) ? rects.left : rects.right
+            WindowController.fitRunningApp(bundleID: bid, to: rect)
+            return
+        }
+        guard managedApps.contains(where: { $0.bundleIdentifier == bid }) else { return }
         WindowController.fitRunningApp(bundleID: bid, to: currentWorkspaceRect())
     }
 
     func realignAllVisibleApps() {
         guard sameSpaceMode else { return }
+        if let pair = activeSplitPair {
+            let rects = WindowController.splitRects(in: currentWorkspaceRect(), leftFraction: pair.ratio.leftFraction)
+            WindowController.fitRunningApp(bundleID: pair.leftBundleID, to: rects.left)
+            WindowController.fitRunningApp(bundleID: pair.rightBundleID, to: rects.right)
+            let others = managedApps.filter { !pair.contains($0.bundleIdentifier) }
+            WindowController.fitAllVisibleManagedApps(others, to: currentWorkspaceRect())
+            return
+        }
         WindowController.fitAllVisibleManagedApps(managedApps, to: currentWorkspaceRect())
     }
 
@@ -544,14 +972,14 @@ final class StageStore: ObservableObject {
     func addApp(_ app: ManagedApp) {
         guard !managedApps.contains(where: { $0.bundleIdentifier == app.bundleIdentifier }) else { return }
         managedApps.append(app)
-        AppStorage.saveManagedApps(managedApps)
+        syncManagedAppsToActiveStage()
         refreshSpaceStatuses()
         triggerImmediateSample()
     }
 
     func removeApp(_ app: ManagedApp) {
         managedApps.removeAll { $0.bundleIdentifier == app.bundleIdentifier }
-        AppStorage.saveManagedApps(managedApps)
+        syncManagedAppsToActiveStage()
         refreshSpaceStatuses()
         notifyMenuBar()
     }
@@ -599,7 +1027,7 @@ final class StageStore: ObservableObject {
         if sortMode != .manual {
             setSortMode(.manual)
         }
-        AppStorage.saveManagedApps(managedApps)
+        syncManagedAppsToActiveStage()
     }
 
     func setSortMode(_ mode: AppSortMode) {
@@ -655,8 +1083,9 @@ final class StageStore: ObservableObject {
     // MARK: - Switch Transition（切换应用的过场动画）
 
     @Published var switchTransitionStyle: SwitchTransitionStyle
-    @Published var transitionShowAppIcon: Bool
-    /// 屏幕录制权限，仅「截屏交叉淡出」需要；只查询、从不在这里弹窗。
+    /// 小人拖入动画速度倍率（0.5× ~ 2.0×，数值越大越快）。
+    @Published var transitionSpeed: Double
+    /// 屏幕录制权限，仅「小人拖入」需要；只查询、从不在这里弹窗。
     @Published var hasScreenCapturePermission: Bool = false
 
     func setSwitchTransitionStyle(_ style: SwitchTransitionStyle) {
@@ -665,10 +1094,11 @@ final class StageStore: ObservableObject {
         AppStorage.saveSwitchTransitionStyle(style)
     }
 
-    func setTransitionShowAppIcon(_ enabled: Bool) {
-        guard transitionShowAppIcon != enabled else { return }
-        transitionShowAppIcon = enabled
-        AppStorage.saveTransitionShowAppIcon(enabled)
+    func setTransitionSpeed(_ speed: Double) {
+        let clamped = min(2.0, max(0.5, (speed * 10).rounded() / 10))
+        guard abs(transitionSpeed - clamped) > 0.001 else { return }
+        transitionSpeed = clamped
+        AppStorage.saveTransitionSpeed(clamped)
     }
 
     func refreshScreenCapturePermission() {
@@ -1040,6 +1470,9 @@ final class StageStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.frontmostBundleID = bid
+                if let bid, bid != Bundle.main.bundleIdentifier {
+                    self.lastActiveNonSelfBundleID = bid
+                }
                 self.refreshAccessibilityPermission()
                 // 有应用被激活说明图形会话里有活动：万一解锁通知丢失，借此兜底恢复轮询
                 if self.isScreenLocked {
@@ -1049,9 +1482,19 @@ final class StageStore: ObservableObject {
                 self.refreshSpaceStatuses()
                 if let bid,
                    self.sameSpaceMode,
-                   self.dockPosition.isEdgeDocked,
-                   self.managedApps.contains(where: { $0.bundleIdentifier == bid }) {
-                    WindowController.fitRunningApp(bundleID: bid, to: self.currentWorkspaceRect())
+                   self.dockPosition.isEdgeDocked {
+                    if let pair = self.activeSplitPair, pair.contains(bid) {
+                        let rects = WindowController.splitRects(
+                            in: self.currentWorkspaceRect(),
+                            leftFraction: pair.ratio.leftFraction
+                        )
+                        WindowController.fitRunningApp(
+                            bundleID: bid,
+                            to: bid == pair.leftBundleID ? rects.left : rects.right
+                        )
+                    } else if self.managedApps.contains(where: { $0.bundleIdentifier == bid }) {
+                        WindowController.fitRunningApp(bundleID: bid, to: self.currentWorkspaceRect())
+                    }
                 }
             }
         }
@@ -1298,6 +1741,11 @@ final class StageStore: ObservableObject {
                 guard let self else { return }
                 self.metricsByBundleID = sampled.filter { managedIDs.contains($0.key) }
                 self.unmanagedMetricsByBundleID = sampled.filter { !managedIDs.contains($0.key) }
+                self.evaluateMemoryAlerts(
+                    sampled: sampled,
+                    managedApps: self.managedApps,
+                    unmanagedApps: self.unmanagedRunningApps
+                )
                 for session in self.acpSessions {
                     if let pid = session.childPID, let stats = acpSampled[pid] {
                         session.memoryBytes = stats.memoryBytes

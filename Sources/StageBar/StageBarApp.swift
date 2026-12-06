@@ -114,6 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var runningDrawerObservation: Any?
     private var isRunningDrawerRelayoutPending = false
 
+    private var memoryAlertPanel: NSPanel?
+    private var memoryAlertHosting: NSHostingView<MemoryAlertCardView>?
+
     private let popoverSize = NSSize(width: 420, height: 530)
     private let edgeMargin: CGFloat = 6
     private let stageGap: CGFloat = 6
@@ -179,13 +182,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 switching(nil)
                 return
             }
-            self.transitionController.dockPosition = self.store.dockPosition
             self.transitionController.perform(request, switching: switching)
         }
-        // 用户切到「截屏交叉淡出」后在后台预热截屏所需的 ShareableContent（未授权时什么都不做，不弹授权框）；
+        store.onMemoryAlertChanged = { [weak self] alert in
+            self?.updateMemoryAlertPanel(with: alert)
+        }
+        // 用户切到「小人拉幕」后在后台预热截屏所需的 ShareableContent（未授权时什么都不做，不弹授权框）；
         // 启动时的那次切换由下面的延迟预热负责，这里跳过订阅时的首个值
         transitionStyleObservation = store.$switchTransitionStyle.dropFirst().sink { [weak self] style in
-            if style == .snapshotCrossfade {
+            if style == .mascotPull {
                 self?.transitionController.prewarmIfNeeded()
             }
         }
@@ -194,6 +199,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         transitionController.anchorWindow = hudPanel
         transitionController.workspaceRectProvider = { [weak self] in
             self?.remainingWorkspaceRect() ?? (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        }
+        transitionController.targetWindowFrameProvider = { bundleID in
+            WindowController.frontmostWindowFrame(for: bundleID)
         }
         // 工作区上露着本应用自己的普通层级窗口（ACP 工作台、偏好设置）时不能用截屏过场：
         // 它们会被从截图里排除，快照里只剩背后的桌面。停靠栏 / 抽屉 / 气泡都在 .floating 及以上，不受影响。
@@ -205,13 +213,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 window.isVisible && window.level.rawValue < NSWindow.Level.floating.rawValue
             }
         }
-        // 刚在「系统设置」里授权屏幕录制、且当前用的是「截屏交叉淡出」：立即预热，
+        // 刚在「系统设置」里授权屏幕录制、且当前用的是「小人拉幕」：立即预热，
         // 免得第一次切换因 SCShareableContent 冷加载超出 80ms 预算而跳过过场（启动时已授权的情况由下面的延迟预热负责）
         screenCapturePermissionObservation = store.$hasScreenCapturePermission
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] granted in
-                guard granted, let self, self.store.switchTransitionStyle == .snapshotCrossfade else { return }
+                guard granted, let self, self.store.switchTransitionStyle == .mascotPull else { return }
                 self.transitionController.prewarmIfNeeded()
             }
         applyAppearance()
@@ -222,7 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // 启动 5 秒后静默检查更新（24 小时内最多自动检查一次），失败不打扰用户
         updateChecker.scheduleAutomaticCheckIfDue()
-        if store.switchTransitionStyle == .snapshotCrossfade {
+        if store.switchTransitionStyle == .mascotPull {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 self?.transitionController.prewarmIfNeeded()
             }
@@ -276,6 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 窗口级：同步到 HUDPanel、全桌面运行中抽屉、切换过场遮罩、ACP 工作台、添加应用窗口、偏好设置窗口与悬浮气泡面板
         hudPanel?.appearance = appearance
         runningDrawerPanel?.appearance = appearance
+        memoryAlertPanel?.appearance = appearance
         transitionController.appearance = appearance
         acpWorkspaceWindow?.appearance = appearance
         addAppWindow?.appearance = appearance
@@ -466,6 +475,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 // 折叠入口只存在于边缘停靠栏上
                 collapseRunningDrawer()
+            }
+        }
+
+        if let alert = store.activeMemoryAlert {
+            if animated {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.layoutMemoryAlertPanel(for: alert)
+                }
+            } else {
+                layoutMemoryAlertPanel(for: alert)
             }
         }
     }
@@ -1037,6 +1056,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSEvent.removeMonitor(monitor)
         }
         runningDrawerDismissMonitors = []
+    }
+
+    // MARK: - High-Memory Mascot Alert Panel（高内存小人贴边提醒浮窗）
+
+    private func updateMemoryAlertPanel(with alert: MemoryAlertInfo?) {
+        guard let alert else {
+            hideMemoryAlertPanel()
+            return
+        }
+
+        let card = MemoryAlertCardView(
+            alert: alert,
+            onRestart: { [weak self] in
+                self?.store.politeRestartForMemoryRelief(alert)
+            },
+            onSnooze: { [weak self] in
+                self?.store.snoozeMemoryAlert(minutes: 30)
+            },
+            onDismiss: { [weak self] in
+                self?.store.dismissMemoryAlert()
+            }
+        )
+
+        let wasVisible = memoryAlertPanel?.isVisible == true
+        let panel: NSPanel
+        if let existing = memoryAlertPanel {
+            panel = existing
+            memoryAlertHosting?.rootView = card
+        } else {
+            panel = NSPanel(
+                contentRect: NSRect(origin: .zero, size: MemoryAlertMetrics.size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.level = hudPanel?.level ?? .floating
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.hidesOnDeactivate = false
+            panel.isReleasedWhenClosed = false
+            panel.becomesKeyOnlyIfNeeded = true
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            panel.appearance = store.appearanceMode.nsAppearance
+
+            let hosting = NSHostingView(rootView: card)
+            hosting.frame = NSRect(origin: .zero, size: MemoryAlertMetrics.size)
+            panel.contentView = hosting
+            self.memoryAlertHosting = hosting
+            self.memoryAlertPanel = panel
+        }
+
+        layoutMemoryAlertPanel(for: alert)
+
+        if !wasVisible {
+            let finalFrame = panel.frame
+            var start = finalFrame
+            switch store.dockPosition {
+            case .left: start.origin.x -= 16
+            case .right: start.origin.x += 16
+            case .top: start.origin.y += 16
+            case .bottom, .popover: start.origin.y -= 16
+            }
+            panel.alphaValue = 0
+            panel.setFrame(start, display: false)
+            panel.orderFrontRegardless()
+            let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.22
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = duration
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+                panel.animator().setFrame(finalFrame, display: true)
+            }
+        } else {
+            panel.orderFrontRegardless()
+        }
+    }
+
+    private func layoutMemoryAlertPanel(for _: MemoryAlertInfo) {
+        guard let panel = memoryAlertPanel else { return }
+        let screen = hudPanel?.screen ?? activeScreen()
+        let hudVisibleFrame = (hudPanel?.isVisible == true && store.dockPosition.isEdgeDocked) ? hudPanel?.frame : nil
+        let targetFrame = MemoryAlertMetrics.panelFrame(
+            dock: store.dockPosition,
+            hudFrame: hudVisibleFrame,
+            visible: screen.visibleFrame
+        )
+        if panel.frame != targetFrame {
+            panel.setFrame(targetFrame, display: true)
+        }
+    }
+
+    private func hideMemoryAlertPanel() {
+        guard let panel = memoryAlertPanel, panel.isVisible else { return }
+        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.16
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self, weak panel] in
+            MainActor.assumeIsolated {
+                guard let self, self.store.activeMemoryAlert == nil else { return }
+                panel?.orderOut(nil)
+                panel?.alphaValue = 1
+            }
+        })
     }
 
     // MARK: - Hotkeys & Local Keyboard Navigation

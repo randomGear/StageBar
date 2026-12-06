@@ -165,10 +165,16 @@ StageBarApp.swift (AppDelegate / HUDPanel / FloatingTooltipController / Transiti
 | `StageBar.acpExpanded.v1` | `Bool`（默认 `false`） | 侧边栏 ACP Hub 是否展开子 Agent 列表 |
 | `StageBar.dailyUsage.v1` | JSON `DailyUsageRecord` | 当日各 App 前台活跃秒数（按 `yyyy-MM-dd` 跨天自动清零） |
 | `StageBar.lastUpdateCheck.v1` | `Date` | 上次自动更新检查的时间戳（非用户设置，仅用于 24 小时节流） |
+| `StageBar.showACPEntry.v1` | `Bool`（默认 `true`） | 是否在停靠栏显示 ACP AI 入口；关闭后 `⌥1` 自动归还给第 1 个受管 GUI 应用 |
 | `StageBar.ignoredRunningApps.v1` | JSON `[String]`（默认空） | 「全桌面运行中」里被忽略的 bundleID（按字典序保存），这些应用不再出现在抽屉与入口角标中 |
 | `StageBar.showRunningDrawerEntry.v1` | `Bool`（默认 `true`） | 是否在边缘停靠栏上显示「全桌面运行中」折叠入口（关闭时同时收起已展开的抽屉） |
-| `StageBar.switchTransitionStyle.v1` | `String`（默认 `frostedPulse`） | 切换应用的过场动画：`none` / `frostedPulse` / `snapshotCrossfade` |
-| `StageBar.transitionShowAppIcon.v1` | `Bool`（默认 `true`） | 轻量毛玻璃过场是否居中显示目标应用图标 |
+| `StageBar.switchTransitionStyle.v1` | `String`（默认 `focusGlow`） | 切换应用的过场动画：`none` / `focusGlow`（窗口聚焦微光）/ `mascotPull`（四向小人拖入）；旧值 `frostedPulse` / `snapshotCrossfade` 自动迁移 |
+| `StageBar.transitionSpeed.v1` | `Double`（默认 `1.0`） | 小人拖入过场播放速度倍率（`0.5` ~ `2.0`） |
+| `StageBar.splitRatio.v1` | `String`（默认 `half`） | `⇧ + 点击` 一键双窗并排分屏的默认左右比例：`half`（50/50）/ `primaryWide`（60/40）/ `secondaryWide`（40/60） |
+| `StageBar.stagePresets.v1` | JSON `[StagePreset]` | 多舞台场景分组列表；首次升级时自动将旧 `managedApps` 迁移为「默认」舞台 |
+| `StageBar.activeStageID.v1` | `String`（默认 `default`） | 当前激活的舞台分组 ID |
+| `StageBar.memoryAlertEnabled.v1` | `Bool`（默认 `true`） | 是否开启高内存小人贴边提醒 |
+| `StageBar.memoryAlertThresholdGB.v1` | `Double`（默认 `4.0`） | 高内存小人警戒阈值（单位 GB，范围 `1.0` ~ `16.0`） |
 
 > 历史键 `StageBar.showMenuBarStats.v1` 已由 `StageBar.menuBarDisplayMode.v1` 取代。新增设置项请延续 `StageBar.<feature>.v1` 命名规范并统一收口到 `AppStorage`（自定义 ACP CLI 列表等尚未实现的设置项不在上表中）。
 
@@ -186,17 +192,26 @@ StageBarApp.swift (AppDelegate / HUDPanel / FloatingTooltipController / Transiti
 
 ### 2.12 切换过场动画（`TransitionOverlayController.swift`）
 
-- **三档**：`SwitchTransitionStyle`（`none` 极速瞬切 / `frostedPulse` 轻量毛玻璃 / `snapshotCrossfade` 截屏交叉淡出），持久化于 `StageBar.switchTransitionStyle.v1`，默认 `frostedPulse`；「过渡时显示目标应用图标」是独立开关。
-- **衔接**：`StageStore.selectApp(_:)` 把 `SwitchTransitionRequest`（目标应用、Space 状态、是否前台、风格、图标开关）交给 `onSwitchTransition`，`AppDelegate` 转给常驻的 `transitionController.perform(_:switching:)`。`switching` 闭包负责真正调用 `WindowController.switchTo(…, onActivated:)`，控制器保证它**恰好执行一次**（跳过时立即执行，否则在遮罩就位后执行）。
-- **跳过规则**：风格为 `none`；目标已是前台应用且不在原生全屏（画面本来不会变化）；目标在其它桌面（系统会播放滑屏动画，遮罩只会碍事）。
-- **遮罩面板**：常驻复用的无边框 `NSPanel`（`.nonactivatingPanel`、`isOpaque = false`、`backgroundColor = .clear`、`hasShadow = false`、`ignoresMouseEvents = true`、`.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle`），每次都重新贴合 `remainingWorkspaceRect()`，外观跟随 `applyAppearance()`。显示时 `level = .floating`；`hudPanel` 可见则 `order(.below, relativeTo: hudPanel.windowNumber)`，**绝不盖住停靠栏**。
-- **毛玻璃 `frostedPulse`**：`NSVisualEffectView`（深色 `.hudWindow` / 浅色 `.menu`，随 `effectiveAppearance` 切换，圆角 12pt）+ 可选的 52×52 目标图标；0.05s 淡入到 `alphaValue = 0.55`，`switchTo` 的 `onActivated` 到达（或最晚 0.09s）后 0.14s easeOut 淡出并 `orderOut`。
-- **截屏交叉淡出 `snapshotCrossfade`**：两种情况自动降级为 `frostedPulse`，不弹系统授权框——未授权屏幕录制；或工作区上露着本应用自己的普通层级窗口（典型是从 ACP 工作台切到原生应用：这些窗口会被从截图里排除，快照里只剩背后的桌面，画面会跳变）。判定是纯函数 `canUseSnapshot(style:isGranted:isWorkspaceCoveredByOwnWindow:)`，「露着」由 `AppDelegate` 提供：StageBar 处于激活状态且存在低于 `.floating` 层级的可见窗口——切走后 StageBar 失活、窗口被目标应用盖住，之后的切换照常可以截屏。已授权时用 ScreenCaptureKit 截取当前显示器上工作区矩形内的画面——`SCContentFilter(display:excludingApplications:exceptingWindows:)` 排除 StageBar 自己的全部窗口（按应用排除，之后新建的窗口也不会被截进来），`SCScreenshotManager.captureImage`，`showsCursor = false`——全铺显示在 `NSImageView` 上（`alphaValue = 1`，此时画面与屏幕一致），再执行切换；`onActivated` 到达后 0.18s 淡出至 0（可叠加朝远离停靠栏方向 10pt 的位移），结束即 `orderOut` 并清空 `image`。截屏超过 80ms 或失败则直接放行切换。不使用已废弃的 `CGWindowListCreateImage`。
-- **截屏坐标**：`SCStreamConfiguration.sourceRect` 是显示器左上角原点、单位为点：`x = rect.minX − screen.frame.minX`，`y = screen.frame.maxY − rect.maxY`；输出宽高 = 矩形宽高 × `backingScaleFactor`，`captureResolution = .best`。
-- **`SCShareableContent` 缓存**：它比截图本身慢得多，首次获取常超出 80ms 预算，所以缓存复用、超过 5 秒在后台换新；以下三种情况在后台预热——启动 2 秒后（仅当风格为 `snapshotCrossfade`）、用户切到该风格、`hasScreenCapturePermission` 由 false 变为 true 且当前风格为 `snapshotCrossfade`（刚在系统设置里授权）。预热与截图都只在 `CGPreflightScreenCaptureAccess()` 为真时进行。`CGRequestScreenCaptureAccess()` 与打开系统设置只由设置页按钮触发（`StageStore.requestScreenCapturePermission()`），**严禁在应用启动时调用**。
-- **防抖与保底**：每次 `perform` 递增 `generation`，新的切换立即中断上一次（取消挂起的 `DispatchWorkItem`、撤掉遮罩）；所有延迟回调都先核对 `generation`。无论卡在哪一步（截屏不返回、`openApplication` 回调不来、动画被打断），0.45s 的保底 `DispatchWorkItem` 都会把切换发出去并 `orderOut`、释放图像，绝不卡屏。
-- **减弱动态效果**：`NSWorkspace.shared.accessibilityDisplayShouldReduceMotion` 为真时取消位移与淡入，淡出缩短为 0.08s 纯透明度。
-- **内置 ACP 工作台**：`openACPWorkspaceWindow()` / `hideACPWorkspaceWindow()` 用 `NSAnimationContext` 做 0.14s 淡入 / 淡出（减弱动态效果时不做），用递增的代次作废过期的完成回调，淡出途中重新打开不会把窗口藏掉。
+- **三档**：`SwitchTransitionStyle`（`none` 极速瞬切 / `focusGlow` 窗口聚焦微光 / `mascotPull` 四向小人拖入），持久化于 `StageBar.switchTransitionStyle.v1`，默认 `focusGlow`（旧值 `frostedPulse` → `focusGlow`、`snapshotCrossfade` → `mascotPull` 自动迁移）。
+- **窗口聚焦微光 `focusGlow`**：免权限、零切换延迟。目标应用就位后，经 `WindowController.frontmostWindowFrame(for:)`（只读 `CGWindowListCopyWindowInfo`）读取目标前台窗口的精确 AppKit 坐标，沿真实窗口外框短暂亮起一圈双层强调色微光并柔和散去，不遮挡内容。
+- **四向小人拖入 `mascotPull`**：需要屏幕录制权限，未授权或工作区被本应用自身普通窗口遮挡时自动降级为 `focusGlow`。授权后先截取当前工作区画面 A 锁定在屏，星标蓝帽小人从停靠栏所在边缘探头并在幕后切至目标应用 B、穿透 StageBar 截下 B，随即以 6 帧小短腿狂蹬（`MascotRun0~5`）+ 抛物线蓝汗珠 + 脚底烟尘顺停靠方向把 B 拖/推满工作区（**左→右、右→左镜像、顶→下、底→上**），落位后站稳擦汗（`MascotWipe1`）→ 甩汗（`MascotWipe2`）退场并无缝淡出交还真实窗口。支持 `0.5× ~ 2.0×` 速度倍率（`StageBar.transitionSpeed.v1`），所有 layer 动画一律显式 `CABasicAnimation` + 看门狗兜底。
+- **离线验证注入口**：`systemEnvironment`（替换屏幕录制权限与减弱动态效果查询）、`captureOverride`（替换截图来源）与 `abortForDiagnostics()`。
+- **内置 ACP 工作台**：`openACPWorkspaceWindow()` / `hideACPWorkspaceWindow()` 用 `NSAnimationContext` 做 0.14s 淡入 / 淡出（减弱动态效果时不做），用递增代次作废过期回调。
+
+### 2.15 一键双窗并排分屏（`WindowController.splitSideBySide` + `StageStore`）
+
+- **触发**：按住 `⇧ Shift` + 点击停靠栏上任意受管应用（`StageStore.handleAppClick`），或右键选择「与当前应用并排分屏」（`50/50`、`60/40`、`40/60`）。
+- **几何与保持**：`WindowController.splitRects(in:leftFraction:gap:)` 将剩余工作区切为左右两半（中间留 6pt 细缝），状态记录在 `StageStore.activeSplitPair`。在分屏期间，点击左右任一分屏窗口触发 `didActivateApplicationNotification` 时，自动避让只将其贴合回对应的半屏区域而不会拉回满屏；普通点击任意应用或点击「退出分屏」胶囊即解除分屏。
+
+### 2.16 多舞台场景分组（`StagePreset` + `Views/StagePresetViews.swift`）
+
+- **数据层**：`StageStore.stagePresets` + `activeStageID`，首次升级时自动把既有的 `managedApps` 迁移进 `default`（「默认」）舞台，每次增删排序受管应用时同步写回当前激活舞台与旧键。
+- **入口**：精简边栏与顶/底横条提供紧凑 `StagePresetCompactMenu`，展开边栏与弹出面板顶部展示水平 `StagePresetRibbonView`；右键应用菜单支持「同步添加到其它舞台」；「偏好设置 › 工作区」提供完整增删改名与复制管理。
+
+### 2.17 高内存小人提醒（`Views/MemoryAlertView.swift` + `StageBarApp.swift`）
+
+- **监测与防抖**：在 `StageStore.triggerImmediateSample()` 的单次进程树采样结束后调用 `evaluateMemoryAlerts(...)`，仅当应用连续 2 个采样节拍（约 4 秒）持续超过阈值（默认 `4.0 GB`，可调 `1.0 ~ 16.0 GB`）才触发，防瞬时尖峰误报。支持「30 分钟后再说」静默与同 PID 会话内忽略。
+- **表现**：独立的无边框非激活贴边面板 `memoryAlertPanel`（`MemoryAlertMetrics.panelFrame` 适配五种停靠位置），展示专属双帧扛重型珊瑚红 `RAM` 砖块小人（`MascotHeavy1.png` ↔ `MascotHeavy2.png`），支持一键礼貌重启减负与设置页「预览高内存小人提醒」。
 
 ### 2.13 受管应用拖拽排序（`Views/AppReorderSupport.swift`）
 

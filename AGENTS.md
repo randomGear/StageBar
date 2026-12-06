@@ -9,7 +9,7 @@
 
 - **项目名称**：StageBar（`com.stagebar.app`）
 - **仓库地址**：`https://github.com/randomGear/StageBar`（公开仓库，默认分支 `main`）
-- **当前版本**：`v0.8.0`（Build `15`），由 `.github/workflows/release.yml` 自动发布 GitHub Release
+- **当前版本**：`v0.9.0`（Build `16`），由 `.github/workflows/release.yml` 自动发布 GitHub Release
 - **技术栈**：纯原生 Swift（`AppKit` + `SwiftUI` + `Carbon` + `ApplicationServices` + `Darwin/libproc`），**零第三方依赖**，最低支持 `macOS 14.0+`（Apple Silicon `arm64`）
 - **产品定位**：轻量级 macOS **混合 AI 工作台 & 原生应用四向停靠切换栏**
   - **ACP AI 工作台**：自动扫描本机 ACP CLI（`claude-code-acp`、`opencode`、`gemini`、`codex-acp`、`goose`、`kimi`），发送真实 JSON-RPC 2.0 `initialize` 握手，在边缘栏折叠为单一 `⌥1` 入口（支持展开/收起子 Agent），点击后在剩余屏幕空间弹出内置原生多标签对话 / 工具调用 / 权限审批窗口。
@@ -102,20 +102,23 @@ D=$(mktemp -d) && gh release download vX.Y.Z --repo randomGear/StageBar --patter
 | `Sources/StageBar/HotKeyManager.swift` | Carbon `RegisterEventHotKey` 全局快捷键；修饰键方案可配置（`option` / `control` / `commandShift` / `disabled`），`apply(scheme:toggleEnabled:)` 注销后按新方案重注册 |
 | `Sources/StageBar/UpdateChecker.swift` | GitHub Releases `releases/latest` 版本检查（`URLSession`、semver 比较、24 小时节流）+ 应用内更新状态机 `UpdateCheckState`（下载 / 校验 / 安装阶段，`onStateChanged` 只在阶段变化时回调）与菜单栏更新条目 `updateMenuItems` |
 | `Sources/StageBar/AppUpdater.swift` | 应用内自动更新：安装位置预检、`URLSessionDownloadDelegate` 断点下载（进度节流、可取消）、SHA-256 / Bundle ID / `codesign --verify` 三道校验、签名身份比对与变化确认、脱离式 `/bin/sh` 替换脚本（等待旧进程、备份回滚、清隔离标记、拉起新版）；纯函数与外部命令封装在 `UpdaterSupport` |
-| `Sources/StageBar/TransitionOverlayController.swift` | 应用切换过场动画：非激活覆盖面板、毛玻璃脉冲 / ScreenCaptureKit 截屏交叉淡入、看门狗超时兜底、权限与「工作区被自身窗口遮挡」时自动降级 |
+| `Sources/StageBar/TransitionOverlayController.swift` | 应用切换过场动画：免权限零延迟「窗口聚焦微光（`focusGlow`）」+ ScreenCaptureKit 四向「小人拖入（`mascotPull`，6 帧小短腿狂蹬 + 抛物线蓝汗珠 + 速度倍率 + 落位擦汗退场）」、看门狗超时兜底、权限与「工作区被自身窗口遮挡」时自动降级（离线测试注入口 `systemEnvironment` / `captureOverride`） |
 | `scripts/setup_signing_cert.sh` | 生成 10 年期自签名代码签名证书「StageBar Dev Signer」并导入钥匙串、信任用于代码签名；可导出 `.p12` 供 GitHub Actions 使用 |
 | `Sources/StageBar/ACPDiscovery.swift` | 增强 `PATH`（Homebrew/nvm/bun/cargo/opencode/local）扫描 ACP CLI、真实 JSON-RPC `initialize` 握手、常见原生 AI/ACP App 标签分类 |
 | `Sources/StageBar/ACPClient.swift` | 原生 Swift ACP v1 JSON-RPC 2.0 客户端（stdio 管道、流式 `session/update`、权限审批、`fs/read_text_file` / `fs/write_text_file` 回调、`session/cancel`） |
-| `Sources/StageBar/Views/SidebarView.swift` | 四向停靠条（紧凑/展开）、菜单栏弹出面板、单图标 `DockPositionMenuButton`、折叠式 ACP Hub、`StageBarBrandMark`、同屏/异屏/切屏指示器、设置齿轮按钮 |
+| `Sources/StageBar/Views/SidebarView.swift` | 四向停靠条（紧凑/展开）、菜单栏弹出面板、弹簧高亮滑块 + 按压反馈、单图标 `DockPositionMenuButton`、折叠式 ACP Hub（可隐藏）、`StageBarBrandMark`、同屏/异屏/切屏/分屏指示器、设置齿轮按钮 |
 | `Sources/StageBar/Views/ACPWorkspaceView.swift` | 原生多标签 ACP 对话容器、折叠思考过程、工具调用卡片、权限审批卡片、工作目录选择器、子进程 RAM/CPU 胶囊 |
-| `Sources/StageBar/Views/SettingsView.swift` | `⌘,` 偏好设置窗口：通用 / 快捷键 / 工作区 / ACP 代理 4 个 Tab；「版本」区块按更新状态分发到 `UpdateControls.swift`，更新开始 / 出错时把该区块滚进视野 |
+| `Sources/StageBar/Views/SettingsView.swift` | `⌘,` 偏好设置窗口：通用 / 快捷键 / 工作区（含分屏比例、多舞台管理、高内存小人提醒与预览、过场速度滑块） / ACP 代理（含入口显示开关）4 个 Tab；「版本」区块按更新状态分发到 `UpdateControls.swift` |
 | `Sources/StageBar/Views/UpdateControls.swift` | 应用内更新控件：主按钮「立即更新到 vX」、下载进度条（确定 / 不确定）+「取消」、校验 / 安装转圈、失败原因 +「重试」「前往下载」、Markdown 更新说明（三行折叠可展开） |
 | `Sources/StageBar/Views/AppReorderSupport.swift` | 受管应用拖拽排序：`AppReorderLink` 接线、仅本进程可见的拖拽载荷、`AppReorderDropDelegate` 实时让位、`AppDragSessionWatcher` 监测松手 |
 | `Sources/StageBar/Views/Theme.swift` | 浅色 / 深色 / 强调色自适应语义色（`accentFill`、`onAccent`、`status*`、`contrastInk`、`shadowInk`） |
 | `Sources/StageBar/Views/AddAppSheet.swift` | 运行中应用 / 已安装应用 / Finder `.app` 选择器 |
 | `Sources/StageBar/Views/RunningDrawerView.swift` | 「全桌面运行中」横向抽屉（双列卡片、筛选、底栏一键收拢异屏）、三种停靠布局各 1 格的折叠入口、`RunningDrawerMetrics` 贴边定位（纯函数，与 `StageBarApp.swift` 共用同一组常量） |
+| `Sources/StageBar/Views/StagePresetViews.swift` | 多舞台场景分组：`StagePresetCompactMenu`（精简边栏/横条紧凑切换菜单）、`StagePresetRibbonView`（展开边栏/弹窗水平胶囊栏）、`StagePresetsSettingsSection`（设置页完整管理） |
+| `Sources/StageBar/Views/MemoryAlertView.swift` | 高内存小人提醒：`MemoryAlertCardView`（双帧扛 RAM 砖块小人 + 一键礼貌重启 / 30 分钟后再说）与 `MemoryAlertMetrics`（四向贴边定位纯函数） |
 | `assets/AppIcon.icns` & `assets/icon.png` | 最终定稿的「蓝底白人用力把星标 App 拖入容器」双色萌系 Apple HIG squircle 图标（**勿随意替换**） |
 | `assets/MenuBarIcon.png` | 72×72 矢量轮廓模板图（`isTemplate = true` 自动适配深浅菜单栏，**勿随意替换**） |
+| `assets/Mascot*.png` | 星标蓝帽糯米小人精灵图：`MascotPeek`、`MascotRun0~5`、`MascotWipe1~2`（四向拖入过场）与 `MascotHeavy1~2`（高内存扛 RAM 砖块提醒） |
 
 ---
 
@@ -154,6 +157,10 @@ D=$(mktemp -d) && gh release download vX.Y.Z --repo randomGear/StageBar --patter
 - **`didFinishDownloadingTo` 返回后临时文件即被删除**：必须在该回调里同步挪进工作目录（目的地挂在 `task.taskDescription` 上），不能等 `didCompleteWithError` 再搬。
 - **应用内更新只有「同一张证书」可以静默替换**：Ad-hoc → Ad-hoc 也必须弹确认框。Ad-hoc 的指定要求是 `designated => cdhash H"…"`，每次编译都不同，macOS 视为另一个客户端，辅助功能 / 屏幕录制权限照样失效。判断统一走 `UpdaterSupport.needsSignatureChangeConfirmation`，不要退回成只比较 `kind` 是否相等。
 - **`URLSession` delegate 回调进主线程必须校验会话身份**：取消后立刻重新开始时，旧会话的完成回调（`URLError.cancelled`）会迟到；若不校验，它会以新任务的 `currentInfo` / `workDirectory` 走进 `fail()`，中止新下载并删掉新的工作目录。`downloadDidComplete(session:…)` 与 `reportProgress(_:from:)` 入口都是 `guard session === self.session`。delegate 队列与主线程之间传值用加锁存储（`UpdaterSupport.LockedStorage`）随同一个回调带走，不要靠两个无序 `Task { @MainActor }` 的先后顺序。
+- **layer-backed `NSView` 的 layer 没有隐式动画**：AppKit 把 layer 的委托设为视图本身，`actionForLayer:forKey:` 对 `opacity` / `transform` / `position` 一律返回 `NSNull`。直接改 `layer.opacity` / `layer.transform` **不会产生任何动画**，包在 `CATransaction.setAnimationDuration` 或 `NSAnimationContext.runAnimationGroup` 里也一样（实测 `animationKeys()` 为空、`CATransaction` 的完成回调立刻触发、画面直接跳到终值）；对照组里不属于 `NSView` 的普通 `CALayer` 用同样的写法是会动画的。要动画就显式构造 `CABasicAnimation` 并 `add`（`TransitionOverlayController.animateLayer`），或者走 `animator()` 代理 / 窗口 `alphaValue`。
+- **模型值 ≠ 屏幕上的值，验证动画必须确认动画对象真的挂上了**：上一轮探针只读 `layer.opacity` 这类模型值，隐式动画被屏蔽的 bug 照样「17 项全过」并装进了真机——模型值会立刻变成终值。离线验证 layer 动画要看 `animationKeys()`、`CABasicAnimation` 的 `toValue` / `duration` 与各段动画的启动时刻；离屏窗口没有 render tree，`layer.presentation()` 返回 nil，读不到中间插值。另外窗口 `alphaValue` 的 `animator()` 动画在离屏窗口里、系统高负载时可能整段不推进（定时器照常触发）：这类用例要按「环境停滞」跳过并说明，不能当作产品失败，也不能靠放宽断言蒙混。
+- **过场动画：先盖上再切换，退场不早于淡入完成**：真机反馈原实现「完全没看到，只闪了一下 / 原 App 抖了一下」，原因有三——遮罩还没站住就发了切换（硬切之后才补一层雾）；退场早于淡入完成，雾面升到一半就开始散；截图与眼前画面一模一样，只做淡出几乎察觉不到。现在切换固定在遮罩就位后才发出（毛玻璃等淡入完成，截屏晚一帧），毛玻璃有最短停留，截屏退场带缩放 / 雾面 / 目标图标。不要为了「零延迟」把切换提前回去：要零延迟的用户选「关闭」。
+- **被打断的 layer 动画必须 `removeAllAnimations()`**：只复位模型值的话，上一次退场做到一半的动画会继续驱动画面的表现值（新一张旧画面接着往下淡、动画结束又跳回不透明）。`resetLayer(of:alpha:)` 在撤遮罩与每次入场前都会做这件事。
 
 ### 已明确否决的设计方向（不要走回头路）
 - ❌ **假大框容器套壳原生 App（v0.2 已废弃）**：macOS WindowServer 不允许跨进程 window reparenting，假大框包住外部窗口会造成双红绿灯和菜单栏跳变，割裂感极强。
@@ -170,5 +177,6 @@ D=$(mktemp -d) && gh release download vX.Y.Z --repo randomGear/StageBar --patter
 1. **真机验收（最高优先级）**：以下项目只能通过安装到 `/Applications` 后人工操作确认——浅色 / 深色 / 各强调色下的实际观感与半透明效果；`⌘,` 偏好设置窗口、`⌘W`、⌘C / ⌘V；「开机自动启动」在 Release 构建上的登记结果；真实熄屏 / 锁屏后轮询是否暂停；切换修饰键方案后的实际按键行为；「全桌面运行中」抽屉的滑出动画、点击外部与 `Esc` 收起、接管 / 收拢 / 忽略的实际效果；真实拖拽排序手势与过场动画观感。
    **已在真机验证（2026-12-05，`v0.8.0` 发布时）**：`scripts/setup_signing_cert.sh` 在登录钥匙串上的实际效果（会弹系统授权窗口）；CI 签名版发布全流程；**应用内更新主链路**——`/Applications` 里装 0.7.6（证书签名）→「立即更新到 v0.8.0」→ 从 GitHub Release 下载 → 校验 → 替换 → 自动重启，装上的二进制与 Release 的 CDHash 一致，同一张证书时不弹确认框。
    **仍未在真机验证**：签名身份变化时的 `NSAlert` 确认框（ad-hoc → 证书、或用户点「取消」的分支，只在离线 harness 里用注入的闭包测过）；在挂载的 DMG / App Translocation 里运行时的拦截提示；更新后辅助功能 / 屏幕录制开关是否确实保持开启（TCC 数据库受保护，无法用脚本读取，需要人工看一眼系统设置）。离线 harness 覆盖不了这些：它没有 Screen Recording 权限、不能改系统信任设置、也不会真的替换 `/Applications` 里的应用。
+   **过场动画重做（2026-12-06，`v0.8.0` 之后的未提交改动）的实际观感同样待真机确认**：离线探针只能证明时序与动画对象（`animationKeys()`、时长、各段接力的时刻），证明不了观感——需要人工看毛玻璃 / 截屏两种效果各自的强度与时长是否合适、目标图标是否多余、浅色 / 深色下的可读性、截屏模式里雾面的渐变是否真的可见（`NSVisualEffectView` 的 layer 透明度是否作用于窗口后方的模糊，离线测不了），以及快速连按两次切换时被打断的表现。
 2. **发版**：仅当用户明确要求发新版时，按第 2 节「发版流程」走（已随 `v0.8.0` 实测）：先递增 `build_app.sh` 的版本号与 Build（下一版为 `0.9.0` / Build `16`），再提交、打标签、推送，然后核对 Release 产物的签名。
 3. **之后进入 [docs/ROADMAP.md](docs/ROADMAP.md) 的 Milestone 2（P1）**，从 P1-1 首次启动引导开始。

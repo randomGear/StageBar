@@ -161,25 +161,120 @@ enum AppSortMode: String, CaseIterable, Codable {
     case duration = "时长"
 }
 
-/// 切换应用时的过场动画（见 `TransitionOverlayController`）。
-enum SwitchTransitionStyle: String, CaseIterable, Codable {
-    /// 关闭：极速瞬切。
-    case none
-    /// 轻量毛玻璃：免权限，在剩余工作区上闪过一层半透明材质。
-    case frostedPulse
-    /// 截屏交叉淡出：需要屏幕录制权限，未授权时自动退回 `frostedPulse`。
-    case snapshotCrossfade
+/// 一键双窗并排分屏的左右宽度比例。
+enum SplitRatio: String, CaseIterable, Codable {
+    case half
+    case primaryWide
+    case secondaryWide
 
     var label: String {
         switch self {
-        case .none: return "关闭（极速瞬切）"
-        case .frostedPulse: return "轻量毛玻璃"
-        case .snapshotCrossfade: return "截屏交叉淡出"
+        case .half: return "50 / 50（均分）"
+        case .primaryWide: return "60 / 40（左主右辅）"
+        case .secondaryWide: return "40 / 60（左辅右主）"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .half: return "50/50"
+        case .primaryWide: return "60/40"
+        case .secondaryWide: return "40/60"
+        }
+    }
+
+    var leftFraction: CGFloat {
+        switch self {
+        case .half: return 0.5
+        case .primaryWide: return 0.6
+        case .secondaryWide: return 0.4
         }
     }
 }
 
-/// 屏幕录制权限，仅「截屏交叉淡出」过场使用。
+/// 当前激活的双窗并排分屏会话。
+struct ActiveSplitPair: Equatable {
+    let leftBundleID: String
+    let rightBundleID: String
+    let ratio: SplitRatio
+
+    func contains(_ bundleID: String) -> Bool {
+        bundleID == leftBundleID || bundleID == rightBundleID
+    }
+}
+
+/// 多舞台场景分组（如「默认」「工作」「创作」「日常」）：每组独立保存自己的受管应用列表与顺序。
+struct StagePreset: Identifiable, Codable, Equatable {
+    var id: String
+    var name: String
+    /// SF Symbol 名称（例如 `square.stack.3d.up.fill`、`laptopcomputer`、`paintbrush.fill`）。
+    var icon: String
+    var apps: [ManagedApp]
+
+    static let defaultID = "default"
+
+    static let iconChoices: [(symbol: String, label: String)] = [
+        ("square.stack.3d.up.fill", "默认"),
+        ("laptopcomputer", "工作"),
+        ("paintbrush.fill", "创作"),
+        ("cup.and.saucer.fill", "日常"),
+        ("terminal.fill", "开发"),
+        ("book.fill", "阅读"),
+        ("sparkles", "专注"),
+        ("gamecontroller.fill", "娱乐")
+    ]
+
+    static let templates: [(name: String, icon: String)] = [
+        ("工作", "laptopcomputer"),
+        ("创作", "paintbrush.fill"),
+        ("日常", "cup.and.saucer.fill"),
+        ("开发", "terminal.fill"),
+        ("专注", "sparkles")
+    ]
+}
+
+/// 高内存小人提醒的状态载荷。
+struct MemoryAlertInfo: Equatable {
+    let bundleIdentifier: String
+    let appName: String
+    let appPath: String
+    let memoryBytes: UInt64
+    let thresholdGB: Double
+    let isManaged: Bool
+    var isPreview: Bool = false
+
+    var memoryGB: Double {
+        Double(memoryBytes) / (1024.0 * 1024.0 * 1024.0)
+    }
+
+    var formattedMemory: String {
+        String(format: "%.1f GB", memoryGB)
+    }
+
+    var icon: NSImage {
+        ManagedApp(bundleIdentifier: bundleIdentifier, name: appName, appPath: appPath).icon
+    }
+}
+
+/// 切换应用时的过场动画（见 `TransitionOverlayController`）。
+enum SwitchTransitionStyle: String, CaseIterable, Codable {
+    /// 关闭：极速瞬切。
+    case none
+    /// 窗口聚焦微光：免权限、零切换延迟，目标窗口外框短暂亮起强调色微光。
+    case focusGlow
+    /// 小人拖入：需要屏幕录制权限；截下旧画面与目标画面，由 StageBar 小人冒汗把新画面从左往右拖入，落位后擦汗退场。未授权时退回 `focusGlow`。
+    case mascotPull
+
+    var label: String {
+        switch self {
+        case .none: return "关闭（极速瞬切）"
+        case .focusGlow: return "窗口聚焦微光"
+        case .mascotPull: return "小人拖入"
+        }
+    }
+}
+
+/// 屏幕录制权限，仅「小人拖入」过场使用。
 enum ScreenCapturePermission {
     /// 只查询、不弹窗，可以随时调用。
     static var isGranted: Bool {
@@ -331,6 +426,7 @@ enum AppStorage {
     private static let hotKeySchemeKey = "StageBar.hotKeyScheme.v1"
     private static let toggleHotKeyEnabledKey = "StageBar.toggleHotKeyEnabled.v1"
     private static let acpDefaultDirectoryKey = "StageBar.acpDefaultDirectory.v1"
+    private static let showACPEntryKey = "StageBar.showACPEntry.v1"
     private static let ignoredRunningAppsKey = "StageBar.ignoredRunningApps.v1"
     private static let showRunningDrawerEntryKey = "StageBar.showRunningDrawerEntry.v1"
     private static let dockPositionKey = "StageBar.dockPosition.v1"
@@ -339,7 +435,12 @@ enum AppStorage {
     private static let usageKey = "StageBar.dailyUsage.v1"
     private static let appearanceModeKey = "StageBar.appearanceMode.v1"
     private static let switchTransitionStyleKey = "StageBar.switchTransitionStyle.v1"
-    private static let transitionShowAppIconKey = "StageBar.transitionShowAppIcon.v1"
+    private static let transitionSpeedKey = "StageBar.transitionSpeed.v1"
+    private static let splitRatioKey = "StageBar.splitRatio.v1"
+    private static let stagePresetsKey = "StageBar.stagePresets.v1"
+    private static let activeStageIDKey = "StageBar.activeStageID.v1"
+    private static let memoryAlertEnabledKey = "StageBar.memoryAlertEnabled.v1"
+    private static let memoryAlertThresholdGBKey = "StageBar.memoryAlertThresholdGB.v1"
 
     static func todayKey() -> String {
         let formatter = DateFormatter()
@@ -444,6 +545,18 @@ enum AppStorage {
         UserDefaults.standard.set(path, forKey: acpDefaultDirectoryKey)
     }
 
+    /// 停靠栏上是否显示 ACP AI 入口，默认开启；关闭后 `⌥1` 自动还给第一个 GUI 应用。
+    static func loadShowACPEntry() -> Bool {
+        if UserDefaults.standard.object(forKey: showACPEntryKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: showACPEntryKey)
+    }
+
+    static func saveShowACPEntry(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: showACPEntryKey)
+    }
+
     /// 「全桌面运行中」抽屉里被忽略的应用 bundleID。持久化为排序后的数组。
     static func loadIgnoredRunningApps() -> Set<String> {
         Set(UserDefaults.standard.stringArray(forKey: ignoredRunningAppsKey) ?? [])
@@ -508,29 +621,116 @@ enum AppStorage {
         UserDefaults.standard.set(mode.rawValue, forKey: appearanceModeKey)
     }
 
-    /// 切换应用的过场动画，默认轻量毛玻璃。
+    /// 切换应用的过场动画，默认窗口聚焦微光（免权限、零延迟）；平滑迁移旧版键值。
     static func loadSwitchTransitionStyle() -> SwitchTransitionStyle {
-        if let raw = UserDefaults.standard.string(forKey: switchTransitionStyleKey),
-           let style = SwitchTransitionStyle(rawValue: raw) {
+        guard let raw = UserDefaults.standard.string(forKey: switchTransitionStyleKey) else {
+            return .focusGlow
+        }
+        if let style = SwitchTransitionStyle(rawValue: raw) {
             return style
         }
-        return .frostedPulse
+        switch raw {
+        case "frostedPulse":
+            saveSwitchTransitionStyle(.focusGlow)
+            return .focusGlow
+        case "snapshotCrossfade":
+            saveSwitchTransitionStyle(.mascotPull)
+            return .mascotPull
+        default:
+            return .focusGlow
+        }
     }
 
     static func saveSwitchTransitionStyle(_ style: SwitchTransitionStyle) {
         UserDefaults.standard.set(style.rawValue, forKey: switchTransitionStyleKey)
     }
 
-    /// 轻量毛玻璃过场时是否居中显示目标应用图标，默认开启。
-    static func loadTransitionShowAppIcon() -> Bool {
-        if UserDefaults.standard.object(forKey: transitionShowAppIconKey) == nil {
-            return true
+    /// 小人拖入过场的播放倍率（`0.5` 最慢 ~ `2.0` 最快，默认 `1.0`）。
+    static func loadTransitionSpeed() -> Double {
+        guard UserDefaults.standard.object(forKey: transitionSpeedKey) != nil else {
+            return 1.0
         }
-        return UserDefaults.standard.bool(forKey: transitionShowAppIconKey)
+        let raw = UserDefaults.standard.double(forKey: transitionSpeedKey)
+        return min(2.0, max(0.5, raw))
     }
 
-    static func saveTransitionShowAppIcon(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: transitionShowAppIconKey)
+    static func saveTransitionSpeed(_ speed: Double) {
+        let clamped = min(2.0, max(0.5, (speed * 10).rounded() / 10))
+        UserDefaults.standard.set(clamped, forKey: transitionSpeedKey)
+    }
+
+    /// 默认分屏左右比例（`⇧ + 点击` 时生效，默认 `50 / 50`）。
+    static func loadSplitRatio() -> SplitRatio {
+        if let raw = UserDefaults.standard.string(forKey: splitRatioKey),
+           let ratio = SplitRatio(rawValue: raw) {
+            return ratio
+        }
+        return .half
+    }
+
+    static func saveSplitRatio(_ ratio: SplitRatio) {
+        UserDefaults.standard.set(ratio.rawValue, forKey: splitRatioKey)
+    }
+
+    /// 多舞台场景分组；首次升级时自动把既有的 `managedApps` 迁移为「默认」舞台，老用户列表零丢失。
+    static func loadStagePresets() -> [StagePreset] {
+        if let data = UserDefaults.standard.data(forKey: stagePresetsKey),
+           let decoded = try? JSONDecoder().decode([StagePreset].self, from: data),
+           !decoded.isEmpty {
+            return decoded
+        }
+        let legacyApps = loadManagedApps()
+        let initial = [
+            StagePreset(
+                id: StagePreset.defaultID,
+                name: "默认",
+                icon: "square.stack.3d.up.fill",
+                apps: legacyApps
+            )
+        ]
+        saveStagePresets(initial)
+        return initial
+    }
+
+    static func saveStagePresets(_ presets: [StagePreset]) {
+        guard !presets.isEmpty else { return }
+        if let data = try? JSONEncoder().encode(presets) {
+            UserDefaults.standard.set(data, forKey: stagePresetsKey)
+        }
+    }
+
+    static func loadActiveStageID() -> String {
+        UserDefaults.standard.string(forKey: activeStageIDKey) ?? StagePreset.defaultID
+    }
+
+    static func saveActiveStageID(_ id: String) {
+        UserDefaults.standard.set(id, forKey: activeStageIDKey)
+    }
+
+    /// 高内存小人提醒开关（默认开启）。
+    static func loadMemoryAlertEnabled() -> Bool {
+        if UserDefaults.standard.object(forKey: memoryAlertEnabledKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: memoryAlertEnabledKey)
+    }
+
+    static func saveMemoryAlertEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: memoryAlertEnabledKey)
+    }
+
+    /// 高内存警戒阈值（单位 GB，默认 4.0 GB，范围 1.0 ~ 16.0 GB）。
+    static func loadMemoryAlertThresholdGB() -> Double {
+        guard UserDefaults.standard.object(forKey: memoryAlertThresholdGBKey) != nil else {
+            return 4.0
+        }
+        let raw = UserDefaults.standard.double(forKey: memoryAlertThresholdGBKey)
+        return min(16.0, max(1.0, (raw * 2).rounded() / 2))
+    }
+
+    static func saveMemoryAlertThresholdGB(_ gb: Double) {
+        let clamped = min(16.0, max(1.0, (gb * 2).rounded() / 2))
+        UserDefaults.standard.set(clamped, forKey: memoryAlertThresholdGBKey)
     }
 
     static func loadTodayUsage() -> [String: TimeInterval] {

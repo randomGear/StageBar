@@ -24,6 +24,34 @@ final class WindowController {
         return apps.first(where: { $0.activationPolicy == .regular }) ?? apps.first
     }
 
+    /// 返回指定应用在当前桌面上最靠前的标准可见窗口位置（AppKit 坐标）；
+    /// 只读 `CGWindowListCopyWindowInfo`，不需要辅助功能或屏幕录制权限。
+    static func frontmostWindowFrame(for bundleID: String) -> NSRect? {
+        let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map(\.processIdentifier))
+        guard !pids.isEmpty,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid) else {
+                continue
+            }
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.05 {
+                continue
+            }
+            if let onScreen = info[kCGWindowIsOnscreen as String] as? Bool, !onScreen {
+                continue
+            }
+            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+               let rect = CGRect(dictionaryRepresentation: boundsDict),
+               rect.width >= 200 && rect.height >= 160 {
+                return fromQuartzRect(rect)
+            }
+        }
+        return nil
+    }
+
     /// Detects whether each managed app has windows on the current Space, another Space, or native Full-Screen.
     /// `knownOnCurrentSpace` remembers apps that were confirmed on the active Space before Focus Mode hid them.
     /// `axDetail` 为 false 时只依据窗口列表分类、不发起任何 AX 调用（用于未接管的应用：某个卡死的应用
@@ -163,6 +191,92 @@ final class WindowController {
         exitFullScreenAndFillRect(for: instances, targetRect: workspaceRect)
     }
 
+    /// 把剩余工作区按 `leftFraction` 切成左右并排的两块区域（中间留出干净的细缝）。
+    nonisolated static func splitRects(
+        in workspaceRect: NSRect,
+        leftFraction: CGFloat,
+        gap: CGFloat = 6
+    ) -> (left: NSRect, right: NSRect) {
+        let clampedFraction = min(0.75, max(0.25, leftFraction))
+        let effectiveGap = workspaceRect.width > gap * 4 ? gap : 0
+        let leftWidth = ((workspaceRect.width - effectiveGap) * clampedFraction).rounded(.down)
+        let rightWidth = max(1, workspaceRect.width - effectiveGap - leftWidth)
+        let left = NSRect(x: workspaceRect.minX, y: workspaceRect.minY, width: leftWidth, height: workspaceRect.height)
+        let right = NSRect(x: left.maxX + effectiveGap, y: workspaceRect.minY, width: rightWidth, height: workspaceRect.height)
+        return (left, right)
+    }
+
+    /// 一键双窗并排分屏：把主应用贴在左半区，把目标应用激活并贴在右半区（中间留 6pt 细缝）。
+    static func splitSideBySide(
+        primaryBundleID: String,
+        secondary: ManagedApp,
+        workspaceRect: NSRect,
+        ratio: SplitRatio,
+        allManaged: [ManagedApp],
+        focusMode: Bool
+    ) {
+        let rects = splitRects(in: workspaceRect, leftFraction: ratio.leftFraction)
+        let trusted = isAccessibilityTrusted()
+
+        if focusMode {
+            hideOtherManagedApps(except: [primaryBundleID, secondary.bundleIdentifier], allManaged: allManaged)
+        }
+
+        // 先把左半区主应用唤回并贴到左半区
+        let primaryInstances = NSRunningApplication.runningApplications(withBundleIdentifier: primaryBundleID)
+        if let primary = primaryInstances.first(where: { $0.activationPolicy == .regular }) ?? primaryInstances.first {
+            if primary.isHidden { primary.unhide() }
+            if trusted {
+                unminimizeIfPossible(for: primaryInstances)
+                exitFullScreenAndFillRect(for: primaryInstances, targetRect: rects.left)
+            }
+            primary.activate()
+        }
+
+        // 再把右半区目标应用唤起 / 启动并贴到右半区
+        let secondaryInstances = NSRunningApplication.runningApplications(withBundleIdentifier: secondary.bundleIdentifier)
+        let secondaryPrimary = secondaryInstances.first(where: { $0.activationPolicy == .regular }) ?? secondaryInstances.first
+        let secondaryAlreadyRunning = (secondaryPrimary != nil)
+
+        if let secApp = secondaryPrimary {
+            if secApp.isHidden { secApp.unhide() }
+            if trusted { unminimizeIfPossible(for: secondaryInstances) }
+            secApp.activate()
+        }
+
+        let applySplitFrames: () -> Void = {
+            guard trusted else { return }
+            let latestPrimary = NSRunningApplication.runningApplications(withBundleIdentifier: primaryBundleID)
+            let latestSecondary = NSRunningApplication.runningApplications(withBundleIdentifier: secondary.bundleIdentifier)
+            exitFullScreenAndFillRect(for: latestPrimary, targetRect: rects.left)
+            exitFullScreenAndFillRect(for: latestSecondary, targetRect: rects.right)
+        }
+
+        if let url = resolveAppURL(for: secondary, runningApp: secondaryPrimary) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            config.hidesOthers = false
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { launchedApp, _ in
+                DispatchQueue.main.async {
+                    if let launchedApp {
+                        launchedApp.unhide()
+                        launchedApp.activate()
+                    }
+                    let delays: [TimeInterval] = secondaryAlreadyRunning ? [0.08, 0.35] : [0.55, 1.35]
+                    for delay in delays {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                            applySplitFrames()
+                        }
+                    }
+                }
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                applySplitFrames()
+            }
+        }
+    }
+
     /// Fits all managed apps currently visible on the active Space into `workspaceRect` so none overlap StageBar.
     static func fitAllVisibleManagedApps(_ managedApps: [ManagedApp], to workspaceRect: NSRect) {
         guard isAccessibilityTrusted() else { return }
@@ -300,8 +414,12 @@ final class WindowController {
     }
 
     static func hideOtherManagedApps(except activeBundleID: String, allManaged: [ManagedApp]) {
+        hideOtherManagedApps(except: [activeBundleID], allManaged: allManaged)
+    }
+
+    static func hideOtherManagedApps(except excludedBundleIDs: Set<String>, allManaged: [ManagedApp]) {
         let managedIDs = Set(allManaged.map(\.bundleIdentifier))
-        for bid in managedIDs where bid != activeBundleID {
+        for bid in managedIDs where !excludedBundleIDs.contains(bid) {
             for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
                 if !app.isHidden {
                     app.hide()
@@ -381,6 +499,18 @@ final class WindowController {
             y: axY,
             width: appKitRect.size.width,
             height: appKitRect.size.height
+        )
+    }
+
+    private static func fromQuartzRect(_ quartzRect: CGRect) -> NSRect {
+        let primaryScreen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
+        let primaryHeight = primaryScreen?.frame.height ?? 1080
+        let appKitY = primaryHeight - (quartzRect.origin.y + quartzRect.size.height)
+        return NSRect(
+            x: quartzRect.origin.x,
+            y: appKitY,
+            width: quartzRect.size.width,
+            height: quartzRect.size.height
         )
     }
 

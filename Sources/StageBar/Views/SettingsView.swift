@@ -325,8 +325,35 @@ private struct WorkspaceSettingsTab: View {
         Binding(get: { store.switchTransitionStyle }, set: { store.setSwitchTransitionStyle($0) })
     }
 
-    private var transitionShowAppIcon: Binding<Bool> {
-        Binding(get: { store.transitionShowAppIcon }, set: { store.setTransitionShowAppIcon($0) })
+    private var transitionSpeed: Binding<Double> {
+        Binding(get: { store.transitionSpeed }, set: { store.setTransitionSpeed($0) })
+    }
+
+    private var splitRatio: Binding<SplitRatio> {
+        Binding(get: { store.splitRatio }, set: { store.setSplitRatio($0) })
+    }
+
+    private var memoryAlertEnabled: Binding<Bool> {
+        Binding(get: { store.memoryAlertEnabled }, set: { store.setMemoryAlertEnabled($0) })
+    }
+
+    private var memoryAlertThresholdGB: Binding<Double> {
+        Binding(get: { store.memoryAlertThresholdGB }, set: { store.setMemoryAlertThresholdGB($0) })
+    }
+
+    private var transitionSpeedLabel: String {
+        let speed = store.transitionSpeed
+        let tag: String
+        if speed >= 1.6 {
+            tag = "极快"
+        } else if speed >= 1.2 {
+            tag = "轻快"
+        } else if speed <= 0.8 {
+            tag = "舒缓"
+        } else {
+            tag = "标准"
+        }
+        return String(format: "%.1f× · %@", speed, tag)
     }
 
     var body: some View {
@@ -341,7 +368,41 @@ private struct WorkspaceSettingsTab: View {
             Section("窗口行为") {
                 Toggle("自动避让剩余工作区", isOn: sameSpaceMode)
                 Toggle("单页专注模式", isOn: focusMode)
-                Text("专注模式：切换到某个应用时，自动隐藏列表里的其它受管应用。")
+                Picker("双窗并排分屏比例", selection: splitRatio) {
+                    ForEach(SplitRatio.allCases, id: \.self) { ratio in
+                        Text(ratio.label).tag(ratio)
+                    }
+                }
+                Text("普通点击应用铺满工作区；按住 ⇧ Shift 点击另一个应用（或右键选择分屏），即可把当前应用与目标应用并排贴合在剩余工作区内。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            StagePresetsSettingsSection(store: store)
+            Section("高内存小人提醒") {
+                Toggle("超过警戒线时弹出小人提醒", isOn: memoryAlertEnabled)
+                if store.memoryAlertEnabled {
+                    LabeledContent("警戒阈值") {
+                        HStack(spacing: 8) {
+                            Slider(value: memoryAlertThresholdGB, in: 1.0...16.0, step: 0.5)
+                                .frame(width: 150)
+                            Text(String(format: "%.1f GB", store.memoryAlertThresholdGB))
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 56, alignment: .trailing)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Button("预览高内存小人提醒") {
+                            store.showMemoryAlertPreview()
+                        }
+                        if store.activeMemoryAlert != nil {
+                            Button("收起提醒") {
+                                store.dismissMemoryAlert()
+                            }
+                        }
+                    }
+                }
+                Text("某个应用持续占用超过警戒线的内存时，扛着重型 RAM 块的小人会在停靠栏旁冒汗求救，可一键礼貌重启给 Mac 减负，或点击「30分钟后再说」暂缓提醒。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -368,13 +429,34 @@ private struct WorkspaceSettingsTab: View {
                         Text(style.label).tag(style)
                     }
                 }
-                if store.switchTransitionStyle == .frostedPulse {
-                    Toggle("过渡时显示目标应用图标", isOn: transitionShowAppIcon)
-                    Text("切换应用的瞬间，在剩余工作区上闪过一层半透明毛玻璃，约 0.2 秒后自动消失；不需要任何权限。")
+                if store.switchTransitionStyle == .focusGlow {
+                    Text("零延迟瞬切，目标窗口就位瞬间沿外框短暂亮起一圈强调色微光并柔和散去，不遮挡内容，也不需要任何权限。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                if store.switchTransitionStyle == .snapshotCrossfade {
+                if store.switchTransitionStyle == .mascotPull {
+                    LabeledContent("动画速度") {
+                        HStack(spacing: 8) {
+                            Text("慢")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Slider(value: transitionSpeed, in: 0.5...2.0, step: 0.1)
+                                .frame(width: 136)
+                            Text("快")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(transitionSpeedLabel)
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 72, alignment: .trailing)
+                            if abs(store.transitionSpeed - 1.0) > 0.05 {
+                                Button("默认") {
+                                    store.setTransitionSpeed(1.0)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
                     LabeledContent("屏幕录制权限") {
                         HStack(spacing: 5) {
                             Circle()
@@ -386,7 +468,7 @@ private struct WorkspaceSettingsTab: View {
                     Button("打开系统设置…") {
                         store.requestScreenCapturePermission()
                     }
-                    Text("未授权时自动改用轻量毛玻璃，不会弹出授权请求。授权后：切换的瞬间先截取当前工作区的一张画面盖住切换过程，约 0.2 秒内淡出。截图只在本机内存中使用，随即释放，不写入磁盘、也不上传；StageBar 不会在启动时自行申请这项权限。")
+                    Text("未授权时自动改用「窗口聚焦微光」，不会弹出授权请求。授权后：截取当前与目标画面，由戴着 StageBar 星标蓝帽的小人抡起小短腿冒汗把新窗口顺着停靠栏方向拖/推进来（左→右、右→左、顶→下、底→上），落位后抬手擦汗退场并无缝接管。截图仅在本机内存中使用并随即释放，不写入磁盘、也不上传。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -417,6 +499,10 @@ private struct WorkspaceSettingsTab: View {
 private struct ACPSettingsTab: View {
     @ObservedObject var store: StageStore
 
+    private var showACPEntry: Binding<Bool> {
+        Binding(get: { store.showACPEntry }, set: { store.setShowACPEntry($0) })
+    }
+
     private var directoryPath: String {
         let path = store.acpDefaultDirectory.isEmpty ? store.resolvedACPWorkingDirectory : store.acpDefaultDirectory
         return path.hasPrefix(NSHomeDirectory()) ? "~" + path.dropFirst(NSHomeDirectory().count) : path
@@ -424,6 +510,12 @@ private struct ACPSettingsTab: View {
 
     var body: some View {
         Form {
+            Section("停靠栏入口") {
+                Toggle("在停靠栏显示 ACP AI 入口", isOn: showACPEntry)
+                Text("关闭后将从停靠栏隐藏 ACP 槽位，第 1 组快捷键会自动分配给列表里的第 1 个常用应用；需要时仍可从菜单栏右键菜单打开 ACP 工作台。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             Section("已扫描到的 ACP CLI") {
                 if store.acpSessions.isEmpty {
                     Text("未检测到本机 ACP Agent CLI（支持 claude-code-acp、opencode、gemini、codex-acp、goose、kimi）")
