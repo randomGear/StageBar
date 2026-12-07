@@ -100,7 +100,7 @@ D=$(mktemp -d) && gh release download vX.Y.Z --repo randomGear/StageBar --patter
 | `Sources/StageBar/WindowController.swift` | `NSWorkspace.shared.openApplication` 强力切应用、`.regular` 进程甄别、`AXUIElement` 窗口贴合与退出原生全屏、`CGWindowListCopyWindowInfo` 跨桌面探测与礼貌重启收拢 |
 | `Sources/StageBar/ProcessMonitor.swift` | `libproc` 进程树 + `.app/` 路径前缀聚合（`ri_phys_footprint` 内存 + `mach_timebase_info` CPU）以及 `sampleSubprocessTrees(rootPIDs:)`（供 ACP 子进程监控） |
 | `Sources/StageBar/HotKeyManager.swift` | Carbon `RegisterEventHotKey` 全局快捷键；修饰键方案可配置（`option` / `control` / `commandShift` / `disabled`），`apply(scheme:toggleEnabled:)` 注销后按新方案重注册 |
-| `Sources/StageBar/UpdateChecker.swift` | GitHub Releases `releases/latest` 版本检查（`URLSession`、semver 比较、24 小时节流）+ 应用内更新状态机 `UpdateCheckState`（下载 / 校验 / 安装阶段，`onStateChanged` 只在阶段变化时回调）与菜单栏更新条目 `updateMenuItems` |
+| `Sources/StageBar/UpdateChecker.swift` | GitHub Releases `releases/latest` 版本检查（`URLSession`、semver 比较、每 1 小时静默定时 + 唤醒补查）+ 应用内更新状态机 `UpdateCheckState`（下载 / 校验 / 安装阶段，`onStateChanged` 只在阶段变化时回调）与菜单栏更新条目 `updateMenuItems` |
 | `Sources/StageBar/AppUpdater.swift` | 应用内自动更新：安装位置预检、`URLSessionDownloadDelegate` 断点下载（进度节流、可取消）、SHA-256 / Bundle ID / `codesign --verify` 三道校验、签名身份比对与变化确认、脱离式 `/bin/sh` 替换脚本（等待旧进程、备份回滚、清隔离标记、拉起新版）；纯函数与外部命令封装在 `UpdaterSupport` |
 | `Sources/StageBar/TransitionOverlayController.swift` | 应用切换过场动画：免权限零延迟「窗口聚焦微光（`focusGlow`）」+ ScreenCaptureKit 四向「小人拖入（`mascotPull`，6 帧小短腿狂蹬 + 抛物线蓝汗珠 + 速度倍率 + 落位擦汗退场）」、看门狗超时兜底、权限与「工作区被自身窗口遮挡」时自动降级（离线测试注入口 `systemEnvironment` / `captureOverride`） |
 | `scripts/setup_signing_cert.sh` | 生成 10 年期自签名代码签名证书「StageBar Dev Signer」并导入钥匙串、信任用于代码签名；可导出 `.p12` 供 GitHub Actions 使用 |

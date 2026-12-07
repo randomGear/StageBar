@@ -107,15 +107,25 @@ final class UpdateChecker: ObservableObject {
     private static let releasesLatestAPI = URL(string: "https://api.github.com/repos/randomGear/StageBar/releases/latest")!
     private static let releasesPageURL = URL(string: "https://github.com/randomGear/StageBar/releases/latest")!
     private static let lastCheckKey = "StageBar.lastUpdateCheck.v1"
-    private static let autoCheckThrottle: TimeInterval = 24 * 60 * 60
+    /// 自动静默检查周期与节流间隔：每 1 小时检查一次。
+    static let autoCheckInterval: TimeInterval = 60 * 60
 
     private let session: URLSession
     private let updater: AppUpdater
+    private var periodicCheckTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
 
     /// `updater` 传 nil 时在 init 体内创建：`@MainActor` 类型的默认参数会在非隔离上下文里求值。
     init(session: URLSession = UpdateChecker.makeSession(), updater: AppUpdater? = nil) {
         self.session = session
         self.updater = updater ?? AppUpdater()
+    }
+
+    deinit {
+        periodicCheckTimer?.invalidate()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
     }
 
     /// `nonisolated`：默认参数在非隔离上下文中求值，而 URLSession 的创建本身与主线程无关。
@@ -146,13 +156,54 @@ final class UpdateChecker: ObservableObject {
     /// 应用内更新失败时留下的版本信息：菜单据此提示「查看详情」，「重试」据此直接重新下载。
     private(set) var failedUpdate: UpdateInfo?
 
-    /// 启动后的静默检查：延迟 `delay` 秒执行，且 24 小时内最多自动检查一次。
+    /// 启动后的静默检查 + 常驻后台每 1 小时定时检查（休眠唤醒满 1 小时也会顺带静默查一次）。
     func scheduleAutomaticCheckIfDue(delay: TimeInterval = 5) {
+        startPeriodicCheckLoopIfNeeded()
         guard !isAutoCheckThrottled else { return }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delay))
-            await self?.check(manual: false)
+            await self?.checkIfDueSilently()
         }
+    }
+
+    func stopAutomaticChecks() {
+        periodicCheckTimer?.invalidate()
+        periodicCheckTimer = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+    }
+
+    private func startPeriodicCheckLoopIfNeeded() {
+        if periodicCheckTimer == nil {
+            let timer = Timer.scheduledTimer(withTimeInterval: Self.autoCheckInterval, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.checkIfDueSilently()
+                }
+            }
+            // 允许系统合并唤醒（Timer Coalescing），兼顾续航
+            timer.tolerance = 60
+            periodicCheckTimer = timer
+        }
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    // 刚唤醒时 Wi-Fi 往往还在重连，稍等 10 秒再按节流规则静默检查
+                    try? await Task.sleep(for: .seconds(10))
+                    await self?.checkIfDueSilently()
+                }
+            }
+        }
+    }
+
+    private func checkIfDueSilently() async {
+        guard !isAutoCheckThrottled else { return }
+        await check(manual: false)
     }
 
     func checkManually() {
@@ -167,9 +218,13 @@ final class UpdateChecker: ObservableObject {
         case .checking, .downloading, .verifying, .installing: return
         default: break
         }
-        state = .checking
+        let previousState = state
+        // 静默后台检查时，若此前已发现新版本，不先把状态切成 .checking 避免菜单闪烁
+        if manual || !isAvailable(previousState) {
+            state = .checking
+        }
         failedUpdate = nil
-        // 无论成败都记一次时间戳，避免离线时每次启动都重试
+        // 无论成败都记一次时间戳，避免离线时反复请求
         UserDefaults.standard.set(Date(), forKey: Self.lastCheckKey)
 
         var request = URLRequest(url: Self.releasesLatestAPI)
@@ -195,9 +250,18 @@ final class UpdateChecker: ObservableObject {
             }
             state = info.map { .available($0) } ?? .upToDate
         } catch {
-            // 自动检查失败保持静默；手动检查才向用户展示原因
-            state = manual ? .failed("无法完成检查：\(error.localizedDescription)") : .idle
+            // 自动检查失败保持静默（若之前已经发现新版本则继续保留提示）；手动检查才向用户展示原因
+            if manual {
+                state = .failed("无法完成检查：\(error.localizedDescription)")
+            } else {
+                state = isAvailable(previousState) ? previousState : .idle
+            }
         }
+    }
+
+    private func isAvailable(_ state: UpdateCheckState) -> Bool {
+        if case .available = state { return true }
+        return false
     }
 
     // MARK: - 应用内更新
@@ -273,7 +337,7 @@ final class UpdateChecker: ObservableObject {
 
     private var isAutoCheckThrottled: Bool {
         guard let last = UserDefaults.standard.object(forKey: Self.lastCheckKey) as? Date else { return false }
-        return Date().timeIntervalSince(last) < Self.autoCheckThrottle
+        return Date().timeIntervalSince(last) < Self.autoCheckInterval
     }
 
     // MARK: - 菜单栏右键菜单

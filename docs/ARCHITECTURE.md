@@ -139,7 +139,7 @@ StageBarApp.swift (AppDelegate / HUDPanel / FloatingTooltipController / Transiti
 
 - **零依赖实现**：`URLSession` + `URLSessionConfiguration.ephemeral`（`waitsForConnectivity = false`，请求超时 15 秒），`GET https://api.github.com/repos/randomGear/StageBar/releases/latest`，带 `Accept: application/vnd.github+json` 与 `User-Agent: StageBar/<版本>`。
 - **版本比较**：`normalize` 去掉 `v` 前缀与 `-rc1` / `+build` 后缀，`isNewer` 按语义化逐段比较；仅当远程版本**严格大于**本地版本时才提示，本地版本号缺失时不提示（避免误报）。
-- **自动检查节流**：启动 5 秒后静默检查，时间戳写入 `StageBar.lastUpdateCheck.v1`，24 小时内不重复；无论成败都记时间戳，离线时不会每次启动都重试。
+- **自动静默检查**：启动 5 秒后检查一次，此后常驻每 1 小时定时静默检查（`tolerance = 60s`），休眠唤醒后若满 1 小时也会延迟 10 秒补查；时间戳写入 `StageBar.lastUpdateCheck.v1`，1 小时内不重复，离线失败不覆盖已发现的新版本提示。
 - **失败策略**：自动检查失败回到 `.idle`（静默）；手动检查失败进入 `.failed` 并展示可读原因（含 GitHub 未鉴权接口限流的 403 / 429）。
 - **产物解析**：`UpdateInfo` 除版本与发布页外，还带 `zipDownloadURL`（资产名 `StageBar-<tag>-macos-arm64.zip`，与 `package_release.sh` 约定一致）、`checksumsURL`（`SHA256SUMS.txt`）与 `releaseNotes`（Release 正文）；`canAutoUpdate` 即 `zipDownloadURL != nil`，Release 没有 ZIP 时界面退回「前往下载」手动安装。
 - **状态机**：`UpdateCheckState = idle / checking / upToDate / available / downloading(info:, progress:) / verifying / installing / failed`。`onStateChanged` **只在「阶段」变化时回调**（`UpdateCheckPhase`），下载进度每 100ms 一变但不触发，所以菜单栏 `NSMenu` 不会被高频重建。更新进行中 `check()` 直接返回，不会被新的检查打断。
@@ -164,7 +164,7 @@ StageBarApp.swift (AppDelegate / HUDPanel / FloatingTooltipController / Transiti
 | `StageBar.compactEdge.v2` | `Bool`（默认 `true`） | 边缘停靠栏是否处于精简纯图标模式 |
 | `StageBar.acpExpanded.v1` | `Bool`（默认 `false`） | 侧边栏 ACP Hub 是否展开子 Agent 列表 |
 | `StageBar.dailyUsage.v1` | JSON `DailyUsageRecord` | 当日各 App 前台活跃秒数（按 `yyyy-MM-dd` 跨天自动清零） |
-| `StageBar.lastUpdateCheck.v1` | `Date` | 上次自动更新检查的时间戳（非用户设置，仅用于 24 小时节流） |
+| `StageBar.lastUpdateCheck.v1` | `Date` | 上次自动更新检查的时间戳（非用户设置，仅用于 1 小时节流） |
 | `StageBar.showACPEntry.v1` | `Bool`（默认 `true`） | 是否在停靠栏显示 ACP AI 入口；关闭后 `⌥1` 自动归还给第 1 个受管 GUI 应用 |
 | `StageBar.ignoredRunningApps.v1` | JSON `[String]`（默认空） | 「全桌面运行中」里被忽略的 bundleID（按字典序保存），这些应用不再出现在抽屉与入口角标中 |
 | `StageBar.showRunningDrawerEntry.v1` | `Bool`（默认 `true`） | 是否在边缘停靠栏上显示「全桌面运行中」折叠入口（关闭时同时收起已展开的抽屉） |

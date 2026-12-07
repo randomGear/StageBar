@@ -1474,6 +1474,7 @@ final class StageStore: ObservableObject {
                     self.lastActiveNonSelfBundleID = bid
                 }
                 self.refreshAccessibilityPermission()
+                self.refreshScreenCapturePermission()
                 // 有应用被激活说明图形会话里有活动：万一解锁通知丢失，借此兜底恢复轮询
                 if self.isScreenLocked {
                     self.isScreenLocked = false

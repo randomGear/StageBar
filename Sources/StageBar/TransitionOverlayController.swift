@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import QuartzCore
 import ScreenCaptureKit
 
@@ -50,6 +51,8 @@ struct SwitchTransitionRequest {
 /// 任何一次过场都会在看门狗上限内强制收尾；所有挂起的任务与回调均校验 `self.run === run`，新的切换会立即中断上一次。
 @MainActor
 final class TransitionOverlayController {
+    private static let logger = Logger(subsystem: "com.stagebar.app", category: "Transition")
+
     // 窗口聚焦微光时序与几何
     private static let focusGlowPadding: CGFloat = 12
     private static let focusGlowCornerRadius: CGFloat = 11
@@ -60,8 +63,9 @@ final class TransitionOverlayController {
     private static let focusGlowReducedOutDuration: TimeInterval = 0.16
     private static let focusGlowMaxDuration: TimeInterval = 0.65
 
-    // 小人拖入时序与几何（从左往右）
-    private static let captureABudget: TimeInterval = 0.15
+    // 小人拖入时序与几何（四向自适应）
+    /// 截取画面 A 的超时预算：留足冷刷新 `SCShareableContent` 与 Retina 截屏的余量，避免休眠唤醒后误判超时跳过。
+    private static let captureABudget: TimeInterval = 0.55
     /// 刚 `orderFront` 的窗口要过几帧才真正上屏（真机实测约 45ms）。
     private static let overlayOnScreenPollInterval: TimeInterval = 1.0 / 120.0
     private static let overlayOnScreenMaxWait: TimeInterval = 0.2
@@ -218,11 +222,13 @@ final class TransitionOverlayController {
         )
         self.run = run
 
+        let isGranted = systemEnvironment.isScreenCaptureGranted()
+        let isCovered = isWorkspaceCoveredByOwnWindow?() == true
         if Self.canUseMascotPull(
             style: request.style,
             spaceStatus: request.spaceStatus,
-            isGranted: systemEnvironment.isScreenCaptureGranted(),
-            isWorkspaceCoveredByOwnWindow: isWorkspaceCoveredByOwnWindow?() == true
+            isGranted: isGranted,
+            isWorkspaceCoveredByOwnWindow: isCovered
         ) {
             let initialWatchdog = Self.captureABudget + Self.overlayOnScreenMaxWait + Self.captureBBudget
                 + (Self.curtainDragDuration + Self.mascotWipePopDuration + Self.mascotWipeHoldDuration + Self.mascotFlickHoldDuration + Self.mascotExitDuration) * run.durationScale
@@ -230,6 +236,9 @@ final class TransitionOverlayController {
             scheduleWatchdog(for: run, after: max(Self.mascotMaxDuration, initialWatchdog))
             beginMascotPull(run: run)
         } else {
+            if request.style == .mascotPull {
+                Self.logger.notice("mascotPull fallback to focusGlow: granted=\(isGranted) covered=\(isCovered) spaceStatus=\(String(describing: request.spaceStatus), privacy: .public)")
+            }
             scheduleWatchdog(for: run, after: Self.focusGlowMaxDuration)
             beginFocusGlow(run: run)
         }
@@ -256,6 +265,13 @@ final class TransitionOverlayController {
         Task { [weak self] in
             _ = await self?.refreshShareableContent()
         }
+    }
+
+    /// 休眠唤醒或显示器拓扑变化后清掉可能过期的 `SCShareableContent` 缓存并后台预热。
+    func invalidateShareableContentCacheAndPrewarm() {
+        shareableContent = nil
+        shareableContentDate = .distantPast
+        prewarmIfNeeded()
     }
 
     func abortForDiagnostics() {
@@ -367,8 +383,9 @@ final class TransitionOverlayController {
 
         let budgetWork = scheduleWork(after: Self.captureABudget) { [weak self] in
             guard let self, self.run === run, !run.isSwitchStarted else { return }
-            run.startSwitch(nil)
-            self.teardown(run)
+            Self.logger.notice("captureA timed out after \(Self.captureABudget)s; falling back to focusGlow")
+            self.scheduleWatchdog(for: run, after: Self.focusGlowMaxDuration)
+            self.beginFocusGlow(run: run)
         }
 
         Task { [weak self] in
@@ -377,8 +394,9 @@ final class TransitionOverlayController {
             guard self.run === run, !run.isSwitchStarted else { return }
             budgetWork.cancel()
             guard let imageA else {
-                run.startSwitch(nil)
-                self.teardown(run)
+                Self.logger.notice("captureA returned nil; falling back to focusGlow")
+                self.scheduleWatchdog(for: run, after: Self.focusGlowMaxDuration)
+                self.beginFocusGlow(run: run)
                 return
             }
             self.lockImageAAndSwitchBehind(imageA, in: rect, run: run)
@@ -791,6 +809,7 @@ final class TransitionOverlayController {
         do {
             return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
         } catch {
+            Self.logger.error("SCScreenshotManager.captureImage failed: \(error.localizedDescription, privacy: .public)")
             shareableContent = nil
             return nil
         }
@@ -804,12 +823,16 @@ final class TransitionOverlayController {
     }
 
     private func refreshShareableContent() async -> SCShareableContent? {
-        guard ScreenCapturePermission.isGranted, let content = try? await SCShareableContent.current else {
+        guard ScreenCapturePermission.isGranted else { return nil }
+        do {
+            let content = try await SCShareableContent.current
+            shareableContent = content
+            shareableContentDate = Date()
+            return content
+        } catch {
+            Self.logger.error("SCShareableContent.current failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
-        shareableContent = content
-        shareableContentDate = Date()
-        return content
     }
 
     private func refreshShareableContentInBackgroundIfStale() {

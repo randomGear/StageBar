@@ -102,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusMenu: NSMenu!
     private var keyMonitor: Any?
     private var screenObserver: NSObjectProtocol?
+    private var wakeTransitionObserver: NSObjectProtocol?
     private var hasCustomPinnedOrigin: Bool = false
     private var transitionStyleObservation: AnyCancellable?
     private var screenCapturePermissionObservation: AnyCancellable?
@@ -228,7 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupHotKeys()
         setupLocalKeyMonitor()
 
-        // 启动 5 秒后静默检查更新（24 小时内最多自动检查一次），失败不打扰用户
+        // 启动 5 秒后静默检查更新，此后常驻每 1 小时（及休眠唤醒满 1 小时）自动静默检查一次，失败不打扰用户
         updateChecker.scheduleAutomaticCheckIfDue()
         if store.switchTransitionStyle == .mascotPull {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -242,8 +243,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.store.dockPosition.isEdgeDocked else { return }
+                guard let self else { return }
+                if self.store.switchTransitionStyle == .mascotPull {
+                    self.transitionController.invalidateShareableContentCacheAndPrewarm()
+                }
+                guard self.store.dockPosition.isEdgeDocked else { return }
                 self.applyDockLayout(animated: false)
+            }
+        }
+        wakeTransitionObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.store.refreshScreenCapturePermission()
+                if self.store.switchTransitionStyle == .mascotPull {
+                    self.transitionController.invalidateShareableContentCacheAndPrewarm()
+                }
             }
         }
 
@@ -260,6 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updateChecker.stopAutomaticChecks()
         store?.persistUsageNow()
         store?.shutdownAllACPSessions()
         HotKeyManager.shared.unregisterAll()
@@ -268,6 +287,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let obs = screenObserver {
             NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = wakeTransitionObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         removeRunningDrawerDismissMonitors()
     }
