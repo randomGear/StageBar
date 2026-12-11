@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import SwiftUI
 
 final class HUDPanel: NSPanel {
@@ -10,6 +11,12 @@ final class HUDPanel: NSPanel {
 /// 「全桌面运行中」抽屉：独立的无边框面板。可成为 key 窗口以接收 Esc，
 /// 但保持 nonactivating —— 不激活应用、不改变菜单栏，也不会触发桌面切换。
 final class RunningAppsDrawerPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// 「AI 协作」速览浮层：与抽屉同一种面板——可成为 key 窗口以接收 Esc，但保持 nonactivating，不激活应用。
+final class AgentOverviewPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -96,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let transitionController = TransitionOverlayController()
     private var updateChecker = UpdateChecker()
     private var acpWorkspaceWindow: NSWindow?
+    private var agentMailWindow: NSWindow?
     private var addAppWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var statusItem: NSStatusItem!
@@ -115,6 +123,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var runningDrawerObservation: Any?
     private var isRunningDrawerRelayoutPending = false
 
+    private var agentOverviewPanel: AgentOverviewPanel?
+    private var agentOverviewHosting: NSHostingView<AgentCollaborationOverviewView>?
+    private var agentOverviewDismissMonitors: [Any] = []
+    /// 浮层当前内容里的角色数（-1 = 还没建过内容）；面板高度跟着它走。
+    private var agentOverviewRoleCount = -1
+    /// 打开浮层那一下点击的位置（邮局按钮所在）。
+    private var agentOverviewAnchor: NSPoint = .zero
+    private var agentOverviewRelayoutPending = false
+    /// 浮层刚被「点击外部」收起的时刻：同一次点击随后触发的按钮动作不再把它重新打开（邮局按钮 = 开关）。只用一次。
+    private var agentOverviewDismissedAt: Date?
+    /// 那一下收起点击落在屏幕上的位置：随后的按钮动作要鼠标还停在这里（10pt 内）才算「同一次点击」。
+    private var agentOverviewDismissedAtPoint: NSPoint = .zero
+    /// 这一下收起是不是由点在停靠栏自己身上触发的（「弹出」模式下这时不能把停靠栏也藏掉，否则这一下点击落空）。
+    private var agentOverviewDismissedByDockClick = false
+
     private var memoryAlertPanel: NSPanel?
     private var memoryAlertHosting: NSHostingView<MemoryAlertCardView>?
 
@@ -127,6 +150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let compactVerticalWidth: CGFloat = 58
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 忽略 SIGPIPE：向刚退出的 ACP 子进程管道写 stdin 时应收到 EPIPE 错误而非终止整个应用
+        signal(SIGPIPE, SIG_IGN)
         NSApp.setActivationPolicy(.accessory)
 
         store = StageStore()
@@ -148,6 +173,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         store.onDidSwitchApp = { [weak self] in
             guard let self else { return }
+            // 切到别的应用了：速览浮层不该留在新应用上面
+            self.dismissAgentOverview(keepingDock: true)
             if !self.store.dockPosition.isEdgeDocked && !self.store.isPinned {
                 self.hidePanel()
             }
@@ -161,11 +188,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.onHideACPWorkspace = { [weak self] in
             self?.hideACPWorkspaceWindow()
         }
+        store.onOpenAgentMail = { [weak self] focus in
+            self?.openAgentMailWindow(focus: focus)
+        }
+        store.onMailUnreadCountChanged = { [weak self] in
+            guard let self else { return }
+            self.statusMenu = self.makeStatusMenu()
+        }
         store.onAppearanceChanged = { [weak self] in
             self?.applyAppearance()
         }
         store.onHotKeysChanged = { [weak self] in
             self?.handleHotKeysChanged()
+        }
+        // 方向键快速切换：「弹出」模式的停靠栏平时藏着，预览态期间临时显示，预览结束后恢复原状
+        store.onQuickSwitchPreviewChanged = { [weak self] target in
+            self?.handleQuickSwitchPreviewChanged(target != nil)
         }
         store.onRunningDrawerToggle = { [weak self] open in
             if open {
@@ -177,6 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 抽屉的内容（数量 / 筛选 / 异屏状态）一变就重新贴合停靠栏
         runningDrawerObservation = store.objectWillChange.sink { [weak self] _ in
             self?.scheduleRunningDrawerRelayout()
+            self?.scheduleAgentOverviewRelayout()
         }
         store.onSwitchTransition = { [weak self] request, switching in
             guard let self else {
@@ -187,6 +226,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         store.onMemoryAlertChanged = { [weak self] alert in
             self?.updateMemoryAlertPanel(with: alert)
+        }
+        // store 在回调前已经把要选中的 Tab 写好，这里只需要把偏好设置窗口打开 / 提到前面
+        store.onOpenAgentSignalSettings = { [weak self] in
+            self?.openSettingsWindow()
         }
         // 用户切到「小人拉幕」后在后台预热截屏所需的 ShareableContent（未授权时什么都不做，不弹授权框）；
         // 启动时的那次切换由下面的延迟预热负责，这里跳过订阅时的首个值
@@ -281,6 +324,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateChecker.stopAutomaticChecks()
         store?.persistUsageNow()
         store?.shutdownAllACPSessions()
+        store?.shutdownAgentSignals()
+        store?.shutdownAgentMCPServer()
+        store?.stopArrowQuickSwitch()
         HotKeyManager.shared.unregisterAll()
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
@@ -292,6 +338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         removeRunningDrawerDismissMonitors()
+        removeAgentOverviewDismissMonitors()
     }
 
     // MARK: - Appearance (跟随系统 / 浅色 / 深色)
@@ -306,9 +353,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 窗口级：同步到 HUDPanel、全桌面运行中抽屉、切换过场遮罩、ACP 工作台、添加应用窗口、偏好设置窗口与悬浮气泡面板
         hudPanel?.appearance = appearance
         runningDrawerPanel?.appearance = appearance
+        agentOverviewPanel?.appearance = appearance
         memoryAlertPanel?.appearance = appearance
         transitionController.appearance = appearance
         acpWorkspaceWindow?.appearance = appearance
+        agentMailWindow?.appearance = appearance
         addAppWindow?.appearance = appearance
         settingsWindow?.appearance = appearance
         tooltipController.appearance = appearance
@@ -450,6 +499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             store: store,
             onOpenAddApp: { [weak self] in self?.openAddAppWindow() },
             onHidePanel: { [weak self] in self?.hidePanel() },
+            onOpenAgentOverview: { [weak self] in self?.toggleAgentOverview() },
             onOpenSettings: { [weak self] in self?.openSettingsWindow() },
             onQuitStageBar: { NSApp.terminate(nil) }
         )
@@ -500,6 +550,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        if isAgentOverviewOpen {
+            relayoutAgentOverview(afterDockAnimation: animated)
+        }
+
         if let alert = store.activeMemoryAlert {
             if animated {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -513,6 +567,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func showPanel(anchorToStatusBar: Bool) {
         guard let panel = hudPanel else { return }
+        // 用户主动呼出：之后不再因为「预览结束」而收回去
+        wasPanelRevealedForQuickSwitch = false
         store.resetSelection()
         store.refreshSpaceStatuses()
         store.triggerImmediateSample()
@@ -535,7 +591,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func hidePanel() {
         tooltipController.update(with: nil)
-        // 停靠栏隐藏时抽屉随之收起（折叠入口就在停靠栏上）
+        // 停靠栏隐藏时速览浮层与抽屉随之收起（入口都在停靠栏上）
+        dismissAgentOverview(keepingDock: true)
         collapseRunningDrawer()
         hudPanel?.orderOut(nil)
         store.monitoringContextDidChange()
@@ -547,6 +604,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             showPanel(anchorToStatusBar: anchorToStatusBar)
         }
+    }
+
+    // MARK: - 方向键快速切换（松开即切）
+
+    /// 预览态期间停靠栏是不是被临时显示出来的；预览结束后据此收回去。
+    private var wasPanelRevealedForQuickSwitch = false
+
+    private func handleQuickSwitchPreviewChanged(_ isPreviewing: Bool) {
+        if isPreviewing {
+            dismissAgentOverview()
+            revealPanelForQuickSwitch()
+        } else {
+            restorePanelAfterQuickSwitch()
+        }
+    }
+
+    /// 停靠栏藏着（「弹出」模式被收起）而用户按了修饰键 + 方向键：把它显示出来，好让用户看见高亮。
+    /// 与 `showPanel` 的区别是不激活 StageBar——焦点留在当前应用上，松开修饰键后照常切过去。
+    private func revealPanelForQuickSwitch() {
+        guard let panel = hudPanel, !panel.isVisible else { return }
+        wasPanelRevealedForQuickSwitch = true
+        tooltipController.update(with: nil)
+        store.refreshSpaceStatuses(triggerAXProbe: false)
+        store.triggerImmediateSample()
+
+        if !(store.isPinned && hasCustomPinnedOrigin) {
+            let frame = frameForCurrentDockPosition(on: activeScreen(), anchorToStatusBar: true)
+            panel.setFrame(frame, display: false)
+        }
+        panel.orderFrontRegardless()
+        store.monitoringContextDidChange()
+    }
+
+    /// 预览结束（松开修饰键、按 Esc、换方案、换了舞台）：只在「确实是预览期间临时显示的」情况下收回去。
+    /// 预览期间用户把停靠方式改成了贴边的话，贴边栏本来就常驻，不动它。
+    private func restorePanelAfterQuickSwitch() {
+        guard wasPanelRevealedForQuickSwitch else { return }
+        wasPanelRevealedForQuickSwitch = false
+        guard let panel = hudPanel, !store.dockPosition.isEdgeDocked else { return }
+        panel.orderOut(nil)
+        store.monitoringContextDidChange()
     }
 
     private func computePopoverOrigin(anchorToStatusBar: Bool) -> NSPoint {
@@ -576,6 +674,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) {
         guard (notification.object as? NSWindow) === hudPanel else { return }
         tooltipController.update(with: nil)
+        // 速览浮层接着成为 key 窗口：那不是「点到别处」，停靠栏先留着（浮层收起时再按原规则处理）
+        if isAgentOverviewOpen { return }
         if store.dockPosition.isEdgeDocked || store.isPinned { return }
         if let addWin = addAppWindow, addWin.isVisible { return }
         hidePanel()
@@ -732,6 +832,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: togglePanelTitle, action: #selector(menuTogglePanel), keyEquivalent: "")
         menu.addItem(withTitle: "打开 ACP AI 工作台", action: #selector(menuOpenACP), keyEquivalent: "")
+        let mailTitle = store.totalUnreadMailCount > 0
+            ? "打开协作台（\(store.totalUnreadMailCount)）"
+            : "打开协作台"
+        menu.addItem(withTitle: mailTitle, action: #selector(menuOpenAgentMail), keyEquivalent: "")
         menu.addItem(withTitle: "切换 精简图标 / 展开详情", action: #selector(menuToggleCompact), keyEquivalent: "")
         menu.addItem(withTitle: "立刻整理窗口避让 StageBar", action: #selector(menuRealignAll), keyEquivalent: "")
         menu.addItem(.separator())
@@ -783,6 +887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func menuTogglePanel() { togglePanel(anchorToStatusBar: true) }
     @objc private func menuOpenACP() { store.openDefaultACPWorkspace() }
+    @objc private func menuOpenAgentMail() { openAgentMailWindow() }
     @objc private func menuToggleCompact() { store.toggleCompactEdge() }
     @objc private func menuRealignAll() { store.realignAllVisibleApps() }
     @objc private func menuDockLeft() { store.setDockPosition(.left) }
@@ -864,6 +969,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // MARK: - Agent Mail Window
+
+    /// `focus` 非空时窗口选中它的项目并落到那个角色上（收件箱 / 发信）。
+    private func openAgentMailWindow(focus: MailFocusRequest? = nil) {
+        tooltipController.update(with: nil)
+        // 浮层开着会成为 key 窗口，压住邮局窗口的焦点：先收
+        dismissAgentOverview()
+        store.refreshAgentMailSnapshot()
+
+        if let existing = agentMailWindow {
+            existing.appearance = store.appearanceMode.nsAppearance
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            publishMailFocus(focus)
+            return
+        }
+
+        let hosting = NSHostingController(rootView: AgentMailWindowView(store: store))
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "StageBar · 协作台"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.isReleasedWhenClosed = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.collectionBehavior = [.moveToActiveSpace]
+        window.appearance = store.appearanceMode.nsAppearance
+        window.minSize = NSSize(width: 880, height: 560)
+        window.setContentSize(NSSize(width: 1060, height: 660))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        self.agentMailWindow = window
+        publishMailFocus(focus)
+    }
+
+    /// 定位请求在窗口已经到前台之后再发布：窗口已存在时视图不会再次 `onAppear`，只靠 `pendingMailFocus` 的变化来响应。
+    private func publishMailFocus(_ focus: MailFocusRequest?) {
+        guard focus != nil else { return }
+        store.requestMailFocus(focus)
+    }
+
     // MARK: - Preferences Window (⌘,)
 
     private func openSettingsWindow() {
@@ -926,6 +1074,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         tooltipController.update(with: nil)
+        // 两个面板互斥：点开抽屉时速览浮层收起（反过来的那一半在 showAgentOverview 里）
+        dismissAgentOverview()
 
         let panel: RunningAppsDrawerPanel
         if let existing = runningDrawerPanel {
@@ -1080,6 +1230,230 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         runningDrawerDismissMonitors = []
     }
 
+    // MARK: - AI 协作速览浮层（停靠栏邮局按钮左键）
+
+    private var isAgentOverviewOpen: Bool {
+        agentOverviewPanel?.isVisible == true
+    }
+
+    /// 邮局按钮左键：浮层开着就收起，否则打开。
+    private func toggleAgentOverview() {
+        if isAgentOverviewOpen {
+            dismissAgentOverview()
+            return
+        }
+        // 这一下点击在鼠标按下时已被「点击外部」监听收起过（按钮动作要到松开才触发）：不再重新打开。
+        // 判定在 AgentOverviewToggle.isSameClick（时间 + 鼠标位置）；记录只用一次，取出来就清掉。
+        let dismissedAt = agentOverviewDismissedAt
+        let dismissedAtPoint = agentOverviewDismissedAtPoint
+        agentOverviewDismissedAt = nil
+        if AgentOverviewToggle.isSameClick(dismissedAt: dismissedAt, dismissedAtPoint: dismissedAtPoint,
+                                           now: Date(), mouse: NSEvent.mouseLocation) {
+            return
+        }
+        showAgentOverview()
+    }
+
+    private func showAgentOverview() {
+        guard let hud = hudPanel, hud.isVisible else { return }
+        tooltipController.update(with: nil)
+        // 两个面板互斥（反过来的那一半在 showRunningDrawer 里）
+        collapseRunningDrawer()
+        store.refreshAgentMailSnapshot()
+
+        let panel: AgentOverviewPanel
+        if let existing = agentOverviewPanel {
+            panel = existing
+        } else {
+            panel = makeAgentOverviewPanel()
+            agentOverviewPanel = panel
+        }
+        panel.appearance = store.appearanceMode.nsAppearance
+        agentOverviewAnchor = NSEvent.mouseLocation
+        agentOverviewRoleCount = -1
+        refreshAgentOverviewContent()
+
+        let finalFrame = layoutAgentOverview()
+        animateAgentOverviewIn(panel, to: finalFrame)
+        installAgentOverviewDismissMonitors()
+    }
+
+    private func makeAgentOverviewPanel() -> AgentOverviewPanel {
+        let panel = AgentOverviewPanel(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: AgentOverviewMetrics.width, height: 200)),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        // 层级与 Space 行为和 HUDPanel 一致：所有桌面可见、可浮在全屏应用之上
+        panel.level = hudPanel.level
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let hosting = NSHostingView(rootView: agentOverviewRootView())
+        panel.contentView = hosting
+        agentOverviewHosting = hosting
+        return panel
+    }
+
+    private func agentOverviewRootView() -> AgentCollaborationOverviewView {
+        AgentCollaborationOverviewView(
+            store: store,
+            onClose: { [weak self] in self?.dismissAgentOverview() },
+            onOpenMailWindow: { [weak self] focus in
+                // openAgentMailWindow 自己会先收浮层
+                self?.openAgentMailWindow(focus: focus)
+            }
+        )
+    }
+
+    /// 角色数变了才重建根视图（面板高度跟着角色数走）；未读数、活跃状态由视图观察 store 自己更新。
+    private func refreshAgentOverviewContent() {
+        guard let hosting = agentOverviewHosting else { return }
+        let roleCount = store.agentOverviewProject?.roles.count ?? 0
+        if roleCount != agentOverviewRoleCount {
+            agentOverviewRoleCount = roleCount
+            hosting.rootView = agentOverviewRootView()
+        }
+    }
+
+    /// 让浮层贴着停靠栏、挨着邮局按钮，返回最终位置。
+    @discardableResult
+    private func layoutAgentOverview() -> NSRect {
+        guard let panel = agentOverviewPanel else { return .zero }
+        let size = NSSize(
+            width: AgentOverviewMetrics.width,
+            height: AgentOverviewMetrics.height(roleCount: max(0, agentOverviewRoleCount))
+        )
+        agentOverviewHosting?.frame = NSRect(origin: .zero, size: size)
+        let frame = AgentOverviewMetrics.frame(
+            dock: store.dockPosition,
+            hudFrame: hudPanel?.frame ?? .zero,
+            anchor: agentOverviewAnchor,
+            visible: (hudPanel?.screen ?? activeScreen()).visibleFrame,
+            size: size
+        )
+        if panel.frame != frame {
+            panel.setFrame(frame, display: true)
+        }
+        return frame
+    }
+
+    /// 从停靠栏一侧滑出并淡入。尺寸在动画前就定好，内容不会在动画里重新排版。
+    private func animateAgentOverviewIn(_ panel: AgentOverviewPanel, to finalFrame: NSRect) {
+        var start = finalFrame
+        switch store.dockPosition {
+        case .left: start.origin.x -= 12
+        case .right: start.origin.x += 12
+        case .top, .popover: start.origin.y += 12
+        case .bottom: start.origin.y -= 12
+        }
+
+        panel.alphaValue = 0
+        panel.setFrame(start, display: false)
+        // 先 orderFront 再交出 key：停靠栏失去 key 时 windowDidResignKey 要靠 isVisible 认出「浮层开着」
+        panel.orderFront(nil)
+        // 成为 key 窗口以接收 Esc；nonactivating 面板不会激活应用，前台应用与菜单栏保持不变
+        panel.makeKeyAndOrderFront(nil)
+
+        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.16
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            panel.animator().alphaValue = 1
+            panel.animator().setFrame(finalFrame, display: true)
+        }
+        // 窗口透明度的 animator() 动画在系统高负载时可能整段不推进：到点兜底复位，别留下一个看不见的 key 窗口
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak panel] in
+            if let panel, panel.isVisible, panel.alphaValue < 1 {
+                panel.alphaValue = 1
+            }
+        }
+    }
+
+    /// - Parameter keepingDock: 调用方自己就要把停靠栏收起（`hidePanel`、切应用）时传 true，这里不绕回去。
+    private func dismissAgentOverview(keepingDock: Bool = false) {
+        guard isAgentOverviewOpen else { return }
+        removeAgentOverviewDismissMonitors()
+        agentOverviewPanel?.orderOut(nil)
+        let fromDockClick = agentOverviewDismissedByDockClick
+        agentOverviewDismissedByDockClick = false
+        guard !keepingDock else { return }
+        guard !store.dockPosition.isEdgeDocked, !store.isPinned,
+              hudPanel?.isVisible == true, addAppWindow?.isVisible != true else { return }
+        if fromDockClick {
+            // 这一下点在停靠栏自己身上（再点一次邮局按钮、或点了某个应用）：停靠栏留着接住这次点击，
+            // 并重新成为 key 窗口，之后点到别处照常由 windowDidResignKey 收起
+            hudPanel?.makeKey()
+        } else if hudPanel?.isKeyWindow != true {
+            // 「弹出」模式下停靠栏本来会在失去 key 时收起，刚才因为浮层开着才留着；现在补上那一步
+            hidePanel()
+        }
+    }
+
+    /// 浮层开着时 store 一变（新角色注册、切了项目）就按新的角色数重新贴合。
+    private func scheduleAgentOverviewRelayout() {
+        guard isAgentOverviewOpen, !agentOverviewRelayoutPending else { return }
+        agentOverviewRelayoutPending = true
+        // objectWillChange 早于实际变更：推到下一个 runloop 再按新状态计算
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.agentOverviewRelayoutPending = false
+            guard self.isAgentOverviewOpen else { return }
+            self.refreshAgentOverviewContent()
+            self.layoutAgentOverview()
+        }
+    }
+
+    private func relayoutAgentOverview(afterDockAnimation animated: Bool) {
+        if animated {
+            // 等停靠栏自身的尺寸动画结束，再让浮层贴到新位置
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.isAgentOverviewOpen else { return }
+                self.layoutAgentOverview()
+            }
+        } else {
+            layoutAgentOverview()
+        }
+    }
+
+    /// 点击浮层外部即收起（与抽屉同一套做法）：
+    /// - 其它应用里的点击经全局监听器（一定是浮层之外）；
+    /// - 本应用窗口里的点击经本地监听器，事件原样放行；浮层自身与菜单层级的窗口除外。
+    private func installAgentOverviewDismissMonitors() {
+        guard agentOverviewDismissMonitors.isEmpty else { return }
+
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+
+        let global = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+            DispatchQueue.main.async { self?.dismissAgentOverview() }
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            guard let self, self.isAgentOverviewOpen else { return event }
+            // 下拉菜单 / 右键菜单开在菜单层级的窗口里：点选菜单项是「在浮层上操作」，不能当成点击外部
+            if let window = event.window, window.level.rawValue >= NSWindow.Level.popUpMenu.rawValue {
+                return event
+            }
+            if event.window === self.agentOverviewPanel { return event }
+            // 记下时刻和位置：如果点的是邮局按钮自己，松开时触发的按钮动作就知道这是「收起」而不是「打开」
+            self.agentOverviewDismissedAt = Date()
+            self.agentOverviewDismissedAtPoint = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+            self.agentOverviewDismissedByDockClick = (event.window === self.hudPanel)
+            self.dismissAgentOverview()
+            return event
+        }
+        agentOverviewDismissMonitors = [global, local].compactMap { $0 }
+    }
+
+    private func removeAgentOverviewDismissMonitors() {
+        for monitor in agentOverviewDismissMonitors {
+            NSEvent.removeMonitor(monitor)
+        }
+        agentOverviewDismissMonitors = []
+    }
+
     // MARK: - High-Memory Mascot Alert Panel（高内存小人贴边提醒浮窗）
 
     private func updateMemoryAlertPanel(with alert: MemoryAlertInfo?) {
@@ -1191,6 +1565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         HotKeyManager.shared.configure(
             scheme: store.hotKeyScheme,
             toggleEnabled: store.toggleHotKeyEnabled,
+            arrowQuickSwitch: store.arrowQuickSwitchScheme,
             onSelectSlot: { [weak self] slotIndex in
                 Task { @MainActor [weak self] in
                     self?.store.selectSlot(slotIndex)
@@ -1200,6 +1575,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 Task { @MainActor [weak self] in
                     self?.togglePanel(anchorToStatusBar: false)
                 }
+            },
+            onArrowQuickSwitch: { [weak self] key in
+                Task { @MainActor [weak self] in
+                    self?.store.handleArrowQuickSwitch(key)
+                }
+            },
+            onArrowQuickSwitchCancel: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.store.cancelArrowQuickSwitch()
+                }
             }
         )
         reflectHotKeysInUI()
@@ -1207,7 +1592,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// 快捷键方案变更：立即注销旧 HotKey 并按新方案重新注册，旧快捷键即刻失效。
     private func handleHotKeysChanged() {
-        HotKeyManager.shared.apply(scheme: store.hotKeyScheme, toggleEnabled: store.toggleHotKeyEnabled)
+        HotKeyManager.shared.apply(
+            scheme: store.hotKeyScheme,
+            toggleEnabled: store.toggleHotKeyEnabled,
+            arrowQuickSwitch: store.arrowQuickSwitchScheme
+        )
         reflectHotKeysInUI()
     }
 
@@ -1230,6 +1619,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                event.window === drawer || drawer.isKeyWindow {
                 if event.keyCode == 53 { // Escape
                     self.collapseRunningDrawer()
+                    return nil
+                }
+                return event
+            }
+
+            // 速览浮层同理
+            if let overview = self.agentOverviewPanel, overview.isVisible,
+               event.window === overview || overview.isKeyWindow {
+                if event.keyCode == 53 { // Escape
+                    self.dismissAgentOverview()
                     return nil
                 }
                 return event

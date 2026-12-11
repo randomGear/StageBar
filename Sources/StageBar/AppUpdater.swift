@@ -332,14 +332,47 @@ enum UpdaterSupport {
           fi
         fi
 
-        # 3) 去掉下载隔离标记（应用内下载的包通常没有，这里是保险），拉起新版
+        # 3) 去掉下载隔离标记（应用内下载的包通常没有，这里是保险），拉起新版；失败则回滚旧版
         xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-        open "$TARGET_APP"
+        if ! open "$TARGET_APP"; then
+          if [ -e "$WORK_DIR/StageBar.backup.app" ]; then
+            rm -rf "$TARGET_APP"
+            if mv "$WORK_DIR/StageBar.backup.app" "$TARGET_APP"; then
+              open "$TARGET_APP" 2>/dev/null || true
+              rm -rf "$WORK_DIR"
+            fi
+          fi
+          exit 1
+        fi
 
-        # 4) 给 LaunchServices 一点时间，然后清掉备份与工作目录
-        sleep 1
+        # 4) 等新进程启动（最多 5 秒），再清掉备份与工作目录
+        i=0
+        while [ "$i" -lt 25 ]; do
+          if pgrep -x StageBar >/dev/null 2>&1; then
+            break
+          fi
+          i=$((i + 1))
+          sleep 0.2
+        done
         rm -rf "$WORK_DIR"
         """#
+
+    /// 允许用于应用内更新下载与校验的 HTTPS Host 白名单（覆盖 GitHub Releases 及资产 CDN）。
+    static let allowedDownloadHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    ]
+
+    static func isAllowedDownloadURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        return allowedDownloadHosts.contains(host)
+    }
 
     /// 脱离式启动替换脚本的参数：外层 `/bin/sh -c` 只负责把脚本放到后台，自己立即退出。
     static func launchArguments(script: URL, oldPID: Int32, targetApp: URL, newApp: URL, workDir: URL) -> [String] {
@@ -436,8 +469,8 @@ final class AppUpdater: NSObject, URLSessionDownloadDelegate {
     func start(info: UpdateInfo, onEvent: @escaping (Event) -> Void) {
         generation += 1
         eventHandler = onEvent
-        guard let zipURL = info.zipDownloadURL, zipURL.scheme?.lowercased() == "https" else {
-            fail(.badInstallLocation("这个 Release 没有可供应用内更新的 HTTPS 安装包，请前往下载页手动安装。"))
+        guard let zipURL = info.zipDownloadURL, UpdaterSupport.isAllowedDownloadURL(zipURL) else {
+            fail(.badInstallLocation("这个 Release 的安装包下载地址不在受信任的 GitHub 域名范围内，请前往下载页手动安装。"))
             return
         }
         // 位置不合适时连下载都不开始
@@ -591,22 +624,24 @@ final class AppUpdater: NSObject, URLSessionDownloadDelegate {
         }
 
         do {
-            // 1) SHA-256：对照 Release 里的 SHA256SUMS.txt
-            if let checksumsURL = info.checksumsURL {
-                guard let session else { throw AppUpdaterError.checksumMissing }
-                let (data, response) = try await session.data(from: checksumsURL)
-                guard (response as? HTTPURLResponse)?.statusCode == 200,
-                      let expected = UpdaterSupport.expectedChecksum(
-                        in: String(decoding: data, as: UTF8.self), forFileName: zipURL.lastPathComponent
-                      ) else {
-                    throw AppUpdaterError.checksumMissing
-                }
-                let actual = try await Task.detached(priority: .userInitiated) {
-                    try UpdaterSupport.sha256Hex(ofFileAt: zipURL)
-                }.value
-                guard expected.caseInsensitiveCompare(actual) == .orderedSame else {
-                    throw AppUpdaterError.checksumMismatch(expected: expected, actual: actual)
-                }
+            // 1) SHA-256：对照 Release 里的 SHA256SUMS.txt（fail-closed：缺失或非受信任域名拒绝安装）
+            guard let checksumsURL = info.checksumsURL,
+                  UpdaterSupport.isAllowedDownloadURL(checksumsURL),
+                  let downloadSession = self.session else {
+                throw AppUpdaterError.checksumMissing
+            }
+            let (data, response) = try await downloadSession.data(from: checksumsURL)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let expected = UpdaterSupport.expectedChecksum(
+                    in: String(decoding: data, as: UTF8.self), forFileName: zipURL.lastPathComponent
+                  ) else {
+                throw AppUpdaterError.checksumMissing
+            }
+            let actual = try await Task.detached(priority: .userInitiated) {
+                try UpdaterSupport.sha256Hex(ofFileAt: zipURL)
+            }.value
+            guard expected.caseInsensitiveCompare(actual) == .orderedSame else {
+                throw AppUpdaterError.checksumMismatch(expected: expected, actual: actual)
             }
             guard !isStale() else { return }
 

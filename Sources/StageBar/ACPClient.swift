@@ -61,12 +61,179 @@ struct ACPPermissionOption: Identifiable, Equatable {
     let kind: String
 }
 
+enum ACPJSONRPCID: Hashable, Sendable {
+    case int(Int)
+    case string(String)
+
+    init(raw: Any) {
+        if let value = raw as? Int {
+            self = .int(value)
+        } else if let value = raw as? String {
+            self = .string(value)
+        } else {
+            self = .string("\(raw)")
+        }
+    }
+
+    var jsonValue: Any {
+        switch self {
+        case .int(let v): return v
+        case .string(let v): return v
+        }
+    }
+}
+
 struct ACPPermissionRequest: Identifiable, Equatable {
     let id = UUID()
-    let rawRequestID: AnyHashable
+    let rawRequestID: ACPJSONRPCID
     let title: String
     let detail: String
     let options: [ACPPermissionOption]
+}
+
+enum ACPFileAccessError: Error, LocalizedError, Equatable, Sendable {
+    case emptyPath
+    case outsideWorkspace(String)
+    case unsupportedFileType(String)
+    case fileTooLarge(Int)
+    case ioFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyPath:
+            return "File path is empty"
+        case .outsideWorkspace(let path):
+            return "Access denied: path is outside workspace directory (\(path))"
+        case .unsupportedFileType(let path):
+            return "Refusing to access non-regular file: \(path)"
+        case .fileTooLarge(let limit):
+            return "File exceeds maximum readable size (\(limit) bytes)"
+        case .ioFailed(let message):
+            return message
+        }
+    }
+}
+
+enum ACPWorkspaceFileAccess {
+    static let maxReadBytes = 2 * 1024 * 1024 // 2 MB
+
+    static func resolveAllowedURL(
+        for requestedPath: String,
+        within workingDirectory: String
+    ) -> Result<URL, ACPFileAccessError> {
+        let trimmed = requestedPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.emptyPath) }
+
+        let rootURL = URL(fileURLWithPath: workingDirectory, isDirectory: true)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let rootPath = rootURL.path == "/" ? "/" : rootURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let normalizedRoot = rootPath == "/" ? "/" : "/" + rootPath
+
+        let rawURL: URL
+        if trimmed.hasPrefix("/") {
+            rawURL = URL(fileURLWithPath: trimmed)
+        } else {
+            rawURL = rootURL.appendingPathComponent(trimmed)
+        }
+        let standardized = rawURL.standardizedFileURL
+        let resolved = resolveSymlinksSafely(standardized)
+
+        let targetPath = resolved.path
+        let isInside: Bool
+        if normalizedRoot == "/" {
+            isInside = targetPath.hasPrefix("/")
+        } else {
+            isInside = (targetPath == normalizedRoot) || targetPath.hasPrefix(normalizedRoot + "/")
+        }
+        guard isInside else {
+            return .failure(.outsideWorkspace(requestedPath))
+        }
+        return .success(resolved)
+    }
+
+    /// Resolves symlinks on the target path, or on the nearest existing ancestor when the target does not yet exist.
+    private static func resolveSymlinksSafely(_ standardizedURL: URL) -> URL {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: standardizedURL.path) || isSymlink(atPath: standardizedURL.path) {
+            return standardizedURL.resolvingSymlinksInPath().standardizedFileURL
+        }
+        var trailingComponents: [String] = []
+        var cursor = standardizedURL
+        while cursor.path != "/" && !fm.fileExists(atPath: cursor.path) && !isSymlink(atPath: cursor.path) {
+            trailingComponents.append(cursor.lastPathComponent)
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path { break }
+            cursor = parent
+        }
+        var resolved = cursor.resolvingSymlinksInPath().standardizedFileURL
+        for component in trailingComponents.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL
+    }
+
+    private static func isSymlink(atPath path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    static func readTextFile(path: String, workingDirectory: String) -> Result<String, ACPFileAccessError> {
+        let resolved: URL
+        switch resolveAllowedURL(for: path, within: workingDirectory) {
+        case .success(let url): resolved = url
+        case .failure(let err): return .failure(err)
+        }
+
+        var st = stat()
+        guard stat(resolved.path, &st) == 0 else {
+            return .failure(.ioFailed("Unable to stat file: \(path)"))
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            return .failure(.unsupportedFileType(path))
+        }
+        if st.st_size > Int64(maxReadBytes) {
+            return .failure(.fileTooLarge(maxReadBytes))
+        }
+
+        do {
+            let data = try Data(contentsOf: resolved)
+            guard data.count <= maxReadBytes else {
+                return .failure(.fileTooLarge(maxReadBytes))
+            }
+            guard let text = String(data: data, encoding: .utf8) else {
+                return .failure(.ioFailed("File is not valid UTF-8: \(path)"))
+            }
+            return .success(text)
+        } catch {
+            return .failure(.ioFailed(error.localizedDescription))
+        }
+    }
+
+    static func writeTextFile(path: String, content: String, workingDirectory: String) -> Result<Void, ACPFileAccessError> {
+        let resolved: URL
+        switch resolveAllowedURL(for: path, within: workingDirectory) {
+        case .success(let url): resolved = url
+        case .failure(let err): return .failure(err)
+        }
+
+        var st = stat()
+        if stat(resolved.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFREG {
+            return .failure(.unsupportedFileType(path))
+        }
+
+        do {
+            let parent = resolved.deletingLastPathComponent()
+            if !FileManager.default.fileExists(atPath: parent.path) {
+                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            }
+            try content.write(to: resolved, atomically: true, encoding: .utf8)
+            return .success(())
+        } catch {
+            return .failure(.ioFailed(error.localizedDescription))
+        }
+    }
 }
 
 @MainActor
@@ -83,13 +250,30 @@ final class ACPSessionController: ObservableObject, Identifiable {
     @Published var memoryBytes: UInt64 = 0
     @Published var cpuPercent: Double = 0.0
     @Published var lastStderrSnippet: String = ""
+    /// 代理在 `initialize` 里是否声明支持 Streamable HTTP MCP；未声明时回退到 Stdio 桥接脚本。
+    @Published var supportsHTTPMCP: Bool = false
+
+    /// 由 `StageStore` 注入：建立 ACP 会话（`session/new`）时动态组装要携带的 `mcpServers` 列表。
+    var mcpServersProvider: ((_ supportsHTTP: Bool) -> [[String: Any]])? = nil
+
+    /// 由 `StageStore` 注入：真实的 `initialize` 握手把这个 Agent 升级成 verified 之后回调（在主线程上）。
+    /// 协作框架的 Agent 池靠它知道这个 CLI 现在在线了——握手是用户开会话时才发生的，不在启动时的探测里。
+    var onAgentVerified: (() -> Void)? = nil
 
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var nextRequestID: Int = 1
     private var pendingMethodByID: [Int: String] = [:]
     private var stdoutBuffer = Data()
+    private var handshakeTimeoutTask: Task<Void, Never>?
     private let ioQueue = DispatchQueue(label: "com.stagebar.acp.io", qos: .userInitiated)
+    private let fileIOQueue = DispatchQueue(label: "com.stagebar.acp.fileio", qos: .userInitiated)
+    private static let maxStdoutBufferBytes = 8 * 1024 * 1024 // 8 MB
+    private static let handshakeTimeoutSeconds: Double = 15.0
+
+    nonisolated static var clientVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.9.0"
+    }
 
     init(agent: DiscoveredACPAgent, workingDirectory: String) {
         self.id = agent.id
@@ -166,6 +350,9 @@ final class ACPSessionController: ObservableObject, Identifiable {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.process === terminated {
+                    self.cancelHandshakeTimeout()
+                    self.pendingMethodByID.removeAll()
+                    self.stdoutBuffer.removeAll(keepingCapacity: false)
                     self.childPID = nil
                     self.sessionID = nil
                     self.pendingPermission = nil
@@ -192,14 +379,17 @@ final class ACPSessionController: ObservableObject, Identifiable {
     }
 
     func disconnect() {
-        if let proc = process, proc.isRunning {
-            proc.terminate()
+        cancelHandshakeTimeout()
+        dismissPendingPermissionAsCancelled()
+        if let proc = process {
+            ACPDiscovery.terminateProcessWithEscalation(proc)
         }
         process = nil
         stdinHandle = nil
         childPID = nil
         sessionID = nil
-        pendingPermission = nil
+        pendingMethodByID.removeAll()
+        stdoutBuffer.removeAll(keepingCapacity: false)
         memoryBytes = 0
         cpuPercent = 0
         runState = .disconnected
@@ -207,7 +397,7 @@ final class ACPSessionController: ObservableObject, Identifiable {
 
     func startNewSession() {
         messages.removeAll()
-        pendingPermission = nil
+        dismissPendingPermissionAsCancelled()
         if process?.isRunning == true {
             sendSessionNew()
         } else {
@@ -245,8 +435,8 @@ final class ACPSessionController: ObservableObject, Identifiable {
 
     func cancelCurrentTurn() {
         guard let sid = sessionID else { return }
+        dismissPendingPermissionAsCancelled()
         sendNotification(method: "session/cancel", params: ["sessionId": sid])
-        pendingPermission = nil
         if runState == .thinking || runState == .needsApproval {
             runState = .ready
         }
@@ -256,7 +446,7 @@ final class ACPSessionController: ObservableObject, Identifiable {
         guard let req = pendingPermission else { return }
         let response: [String: Any] = [
             "jsonrpc": "2.0",
-            "id": req.rawRequestID.base,
+            "id": req.rawRequestID.jsonValue,
             "result": [
                 "outcome": [
                     "outcome": "selected",
@@ -270,10 +460,17 @@ final class ACPSessionController: ObservableObject, Identifiable {
     }
 
     func cancelPermission() {
+        guard pendingPermission != nil else { return }
+        dismissPendingPermissionAsCancelled()
+        runState = .thinking
+    }
+
+    private func dismissPendingPermissionAsCancelled() {
         guard let req = pendingPermission else { return }
+        pendingPermission = nil
         let response: [String: Any] = [
             "jsonrpc": "2.0",
-            "id": req.rawRequestID.base,
+            "id": req.rawRequestID.jsonValue,
             "result": [
                 "outcome": [
                     "outcome": "cancelled"
@@ -281,8 +478,23 @@ final class ACPSessionController: ObservableObject, Identifiable {
             ]
         ]
         writeJSON(response)
-        pendingPermission = nil
-        runState = .thinking
+    }
+
+    private func armHandshakeTimeout(stage: String) {
+        cancelHandshakeTimeout()
+        let activeProcess = process
+        handshakeTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.handshakeTimeoutSeconds))
+            guard !Task.isCancelled, let self, self.process === activeProcess else { return }
+            guard self.runState == .connecting else { return }
+            self.disconnect()
+            self.runState = .error("ACP \(stage) 握手超时（\(Int(Self.handshakeTimeoutSeconds)) 秒未响应）")
+        }
+    }
+
+    private func cancelHandshakeTimeout() {
+        handshakeTimeoutTask?.cancel()
+        handshakeTimeoutTask = nil
     }
 
     // MARK: - JSON-RPC Outbound
@@ -292,7 +504,7 @@ final class ACPSessionController: ObservableObject, Identifiable {
             "protocolVersion": 1,
             "clientInfo": [
                 "name": "StageBar",
-                "version": "0.7.0"
+                "version": Self.clientVersion
             ],
             "clientCapabilities": [
                 "fs": [
@@ -301,15 +513,18 @@ final class ACPSessionController: ObservableObject, Identifiable {
                 ]
             ]
         ]
+        armHandshakeTimeout(stage: "initialize")
         sendRequest(method: "initialize", params: params)
     }
 
     private func sendSessionNew() {
         runState = .connecting
+        let servers = mcpServersProvider?(supportsHTTPMCP) ?? []
         let params: [String: Any] = [
             "cwd": workingDirectory,
-            "mcpServers": []
+            "mcpServers": servers
         ]
+        armHandshakeTimeout(stage: "session/new")
         sendRequest(method: "session/new", params: params)
     }
 
@@ -364,6 +579,12 @@ final class ACPSessionController: ObservableObject, Identifiable {
             }
             handleIncomingMessage(obj)
         }
+
+        if stdoutBuffer.count > Self.maxStdoutBufferBytes {
+            stdoutBuffer.removeAll(keepingCapacity: false)
+            disconnect()
+            runState = .error("ACP 输出超出缓冲区上限（8 MB）")
+        }
     }
 
     private func handleIncomingMessage(_ msg: [String: Any]) {
@@ -372,11 +593,9 @@ final class ACPSessionController: ObservableObject, Identifiable {
 
         // 1. Incoming request FROM agent to client (has both method and id)
         if let method, let rawID {
-            let hashableID: AnyHashable = (rawID as? Int).map(AnyHashable.init)
-                ?? (rawID as? String).map(AnyHashable.init)
-                ?? AnyHashable("\(rawID)")
+            let rpcID = ACPJSONRPCID(raw: rawID)
             let params = msg["params"] as? [String: Any] ?? [:]
-            handleAgentRequest(method: method, id: hashableID, params: params)
+            handleAgentRequest(method: method, id: rpcID, params: params)
             return
         }
 
@@ -393,6 +612,9 @@ final class ACPSessionController: ObservableObject, Identifiable {
         if let intID = rawID as? Int, let origMethod = pendingMethodByID.removeValue(forKey: intID) {
             if let err = msg["error"] as? [String: Any] {
                 let errMsg = (err["message"] as? String) ?? "ACP 请求失败 (\(origMethod))"
+                if origMethod == "initialize" || origMethod == "session/new" {
+                    cancelHandshakeTimeout()
+                }
                 if origMethod == "session/prompt" {
                     appendAssistantText("\n\n[错误] \(errMsg)")
                     runState = .ready
@@ -410,14 +632,21 @@ final class ACPSessionController: ObservableObject, Identifiable {
     private func handleResponse(for method: String, result: [String: Any]) {
         switch method {
         case "initialize":
+            cancelHandshakeTimeout()
             let protoV = result["protocolVersion"] as? Int ?? 1
             let agentInfo = result["agentInfo"] as? [String: Any]
             let title = (agentInfo?["title"] as? String) ?? (agentInfo?["name"] as? String) ?? agent.displayName
             let ver = (agentInfo?["version"] as? String) ?? ""
+            let agentCaps = result["agentCapabilities"] as? [String: Any]
+            let mcpCaps = agentCaps?["mcpCapabilities"] as? [String: Any]
+            self.supportsHTTPMCP = (mcpCaps?["http"] as? Bool) == true
             agent.probeStatus = .verified(protocolVersion: protoV, title: title, version: ver)
+            // 这里在 IO 队列上：回到主线程再通知，Agent 池里的在线状态才能跟着变
+            DispatchQueue.main.async { [weak self] in self?.onAgentVerified?() }
             sendSessionNew()
 
         case "session/new":
+            cancelHandshakeTimeout()
             if let sid = result["sessionId"] as? String {
                 self.sessionID = sid
                 self.runState = .ready
@@ -465,7 +694,7 @@ final class ACPSessionController: ObservableObject, Identifiable {
         }
     }
 
-    private func handleAgentRequest(method: String, id: AnyHashable, params: [String: Any]) {
+    private func handleAgentRequest(method: String, id: ACPJSONRPCID, params: [String: Any]) {
         switch method {
         case "session/request_permission":
             let toolCall = params["toolCall"] as? [String: Any] ?? [:]
@@ -498,42 +727,61 @@ final class ACPSessionController: ObservableObject, Identifiable {
 
         case "fs/read_text_file":
             let path = (params["path"] as? String) ?? ""
-            if let content = try? String(contentsOfFile: path, encoding: .utf8) {
-                writeJSON([
-                    "jsonrpc": "2.0",
-                    "id": id.base,
-                    "result": ["content": content]
-                ])
-            } else {
-                writeJSON([
-                    "jsonrpc": "2.0",
-                    "id": id.base,
-                    "error": ["code": -32000, "message": "Unable to read file: \(path)"]
-                ])
+            let cwd = workingDirectory
+            let activeProcess = process
+            let requestID = id
+            fileIOQueue.async { [weak self] in
+                let result = ACPWorkspaceFileAccess.readTextFile(path: path, workingDirectory: cwd)
+                Task { @MainActor [weak self] in
+                    guard let self, self.process === activeProcess else { return }
+                    switch result {
+                    case .success(let content):
+                        self.writeJSON([
+                            "jsonrpc": "2.0",
+                            "id": requestID.jsonValue,
+                            "result": ["content": content]
+                        ])
+                    case .failure(let error):
+                        self.writeJSON([
+                            "jsonrpc": "2.0",
+                            "id": requestID.jsonValue,
+                            "error": ["code": -32000, "message": error.localizedDescription]
+                        ])
+                    }
+                }
             }
 
         case "fs/write_text_file":
             let path = (params["path"] as? String) ?? ""
             let content = (params["content"] as? String) ?? ""
-            do {
-                try content.write(toFile: path, atomically: true, encoding: .utf8)
-                writeJSON([
-                    "jsonrpc": "2.0",
-                    "id": id.base,
-                    "result": [:]
-                ])
-            } catch {
-                writeJSON([
-                    "jsonrpc": "2.0",
-                    "id": id.base,
-                    "error": ["code": -32000, "message": error.localizedDescription]
-                ])
+            let cwd = workingDirectory
+            let activeProcess = process
+            let requestID = id
+            fileIOQueue.async { [weak self] in
+                let result = ACPWorkspaceFileAccess.writeTextFile(path: path, content: content, workingDirectory: cwd)
+                Task { @MainActor [weak self] in
+                    guard let self, self.process === activeProcess else { return }
+                    switch result {
+                    case .success:
+                        self.writeJSON([
+                            "jsonrpc": "2.0",
+                            "id": requestID.jsonValue,
+                            "result": [:]
+                        ])
+                    case .failure(let error):
+                        self.writeJSON([
+                            "jsonrpc": "2.0",
+                            "id": requestID.jsonValue,
+                            "error": ["code": -32000, "message": error.localizedDescription]
+                        ])
+                    }
+                }
             }
 
         default:
             writeJSON([
                 "jsonrpc": "2.0",
-                "id": id.base,
+                "id": id.jsonValue,
                 "error": ["code": -32601, "message": "Method not supported by StageBar: \(method)"]
             ])
         }

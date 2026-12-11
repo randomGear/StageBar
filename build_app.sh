@@ -31,6 +31,10 @@ TMPDIR=/tmp CLANG_MODULE_CACHE_PATH="$CACHE_DIR" swiftc \
   -framework CryptoKit \
   -framework ServiceManagement \
   -framework ScreenCaptureKit \
+  -framework Network \
+  -framework ImageIO \
+  -framework Security \
+  -lsqlite3 \
   -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
   "$ROOT_DIR"/Sources/StageBar/*.swift \
   "$ROOT_DIR"/Sources/StageBar/Views/*.swift

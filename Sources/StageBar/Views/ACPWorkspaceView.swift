@@ -134,7 +134,7 @@ struct ACPWorkspaceView: View {
                 .foregroundStyle(.secondary)
             Text("未检测到本机 ACP Agent CLI")
                 .font(.system(size: 15, weight: .semibold))
-            Text("支持自动探测 claude-code-acp、opencode、gemini、codex-acp、goose、kimi 等命令行代理。")
+            Text("支持自动探测 agy、claude-code-acp、opencode、gemini、codex-acp、goose、kimi 等命令行代理。")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -204,7 +204,7 @@ private struct ACPTabButton: View {
                 if session.runState == .needsApproval {
                     Text("待审批")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.unreadBadgeText)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
                         .background(Color.statusOrange)
@@ -445,7 +445,7 @@ private struct ACPActiveSessionPane: View {
                 } label: {
                     Image(systemName: "stop.fill")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.unreadBadgeText)
                         .frame(width: 34, height: 34)
                         .background(Color.statusRed.opacity(0.85))
                         .clipShape(Circle())

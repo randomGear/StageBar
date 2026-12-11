@@ -1,23 +1,28 @@
 import AppKit
 import SwiftUI
 
-/// 标准 `⌘,` 偏好设置窗口：通用 / 快捷键 / 工作区 / ACP 代理。
+/// 标准 `⌘,` 偏好设置窗口：通用 / 快捷键 / 工作区 / AI 协作（4 个 Tab）。
 struct SettingsView: View {
     @ObservedObject var store: StageStore
     @ObservedObject var updateChecker: UpdateChecker
 
     var body: some View {
-        TabView {
+        // 选中的 Tab 放在 store 里：侧边栏右键「开启工作状态灯…」可以直接请求定位到「AI 协作」
+        TabView(selection: $store.selectedSettingsTab) {
             GeneralSettingsTab(store: store, updateChecker: updateChecker)
                 .tabItem { Label("通用", systemImage: "gearshape") }
+                .tag(SettingsTab.general)
             HotKeySettingsTab(store: store)
                 .tabItem { Label("快捷键", systemImage: "keyboard") }
+                .tag(SettingsTab.hotKeys)
             WorkspaceSettingsTab(store: store)
                 .tabItem { Label("工作区", systemImage: "rectangle.inset.filled") }
-            ACPSettingsTab(store: store)
-                .tabItem { Label("ACP 代理", systemImage: "sparkles") }
+                .tag(SettingsTab.workspace)
+            AICollaborationSettingsTab(store: store)
+                .tabItem { Label("AI 协作", systemImage: "sparkles") }
+                .tag(SettingsTab.aiCollaboration)
         }
-        .frame(width: 560, height: 520)
+        .frame(width: 610, height: 540)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             // 用户从「系统设置」授权回来时立即刷新辅助功能与屏幕录制状态
             store.refreshAccessibilityPermission()
@@ -228,7 +233,8 @@ private struct GeneralSettingsTab: View {
 
 // MARK: - 快捷键
 
-private struct HotKeySettingsTab: View {
+// 不设为 private：离线自测单独渲染这一页（整个 `SettingsView` 依赖 `UpdateChecker`，而它的初始化会清理临时目录）。
+struct HotKeySettingsTab: View {
     @ObservedObject var store: StageStore
 
     private var scheme: Binding<HotKeyModifierScheme> {
@@ -239,11 +245,31 @@ private struct HotKeySettingsTab: View {
         Binding(get: { store.toggleHotKeyEnabled }, set: { store.setToggleHotKeyEnabled($0) })
     }
 
+    private var arrowScheme: Binding<ArrowQuickSwitchScheme> {
+        Binding(get: { store.arrowQuickSwitchScheme }, set: { store.setArrowQuickSwitchScheme($0) })
+    }
+
+    private var showSlotNumberBadge: Binding<Bool> {
+        Binding(get: { store.showSlotNumberBadge }, set: { store.setShowSlotNumberBadge($0) })
+    }
+
     private var slotSummary: String {
         guard let first = store.hotKeyScheme.slotBadge(1), let last = store.hotKeyScheme.slotBadge(9) else {
             return "已关闭"
         }
         return "\(first) ~ \(last)"
+    }
+
+    /// 当前方案下值得提醒的按键冲突；没有可提醒的（关闭）时为 nil。
+    private var arrowConflictNote: String? {
+        switch store.arrowQuickSwitchScheme {
+        case .off:
+            return nil
+        case .shiftOption:
+            return "Shift + Option + 方向键 与 VS Code、Cursor 等编辑器里「按词移动 / 选词」的按键相同：开启期间编辑器收不到这组按键。需要用到选词时，请换成 Control + Option 或关闭。"
+        case .controlOption:
+            return "Control + Option + 方向键 不是 macOS 的默认快捷键（切换桌面用的是 Control + 方向键）。如果给系统或其它应用设过同样的组合，两边会同时响应。"
+        }
     }
 
     var body: some View {
@@ -258,12 +284,37 @@ private struct HotKeySettingsTab: View {
                     Text(slotSummary)
                         .font(.callout.monospaced())
                 }
+                Toggle("在应用图标左下角显示槽位序号（1~9）", isOn: showSlotNumberBadge)
+                Text("序号就是上面的槽位快捷键数字，只在快捷键开启、且应用排在前 9 个槽位时显示；拖拽排序后跟着新顺序更新。停靠栏显示 ACP AI 入口时入口占第 1 槽位，第一个应用是第 2 位。展开态的卡片右侧已有快捷键标识，图标上不再重复。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
             Section("呼出 / 隐藏停靠栏") {
                 Toggle(isOn: toggleEnabled) {
                     Text(toggleTitle)
                 }
                 .disabled(store.hotKeyScheme == .disabled)
+            }
+            Section("方向键快速切换（松开即切）") {
+                Picker("修饰键", selection: arrowScheme) {
+                    ForEach(ArrowQuickSwitchScheme.allCases) { scheme in
+                        Text(scheme.label).tag(scheme)
+                    }
+                }
+                LabeledContent("移动高亮") {
+                    Text("→ / ↓ 下一个 · ← / ↑ 上一个（到头循环）")
+                }
+                LabeledContent("切换 / 取消") {
+                    Text("松开修饰键即切换 · Esc 取消")
+                }
+                Text("按住修饰键再用方向键移动高亮，松开即切换；只按一次就松开则直接切到相邻应用。停靠栏隐藏时会临时显示出来，预览结束后自动收回。检测松开不需要「输入监控」权限。修改后立即生效。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if let note = arrowConflictNote {
+                    Text(note)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
             Section("冲突说明") {
                 if let conflict = store.hotKeyConflictMessage {
@@ -491,98 +542,5 @@ private struct WorkspaceSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-    }
-}
-
-// MARK: - ACP 代理
-
-private struct ACPSettingsTab: View {
-    @ObservedObject var store: StageStore
-
-    private var showACPEntry: Binding<Bool> {
-        Binding(get: { store.showACPEntry }, set: { store.setShowACPEntry($0) })
-    }
-
-    private var directoryPath: String {
-        let path = store.acpDefaultDirectory.isEmpty ? store.resolvedACPWorkingDirectory : store.acpDefaultDirectory
-        return path.hasPrefix(NSHomeDirectory()) ? "~" + path.dropFirst(NSHomeDirectory().count) : path
-    }
-
-    var body: some View {
-        Form {
-            Section("停靠栏入口") {
-                Toggle("在停靠栏显示 ACP AI 入口", isOn: showACPEntry)
-                Text("关闭后将从停靠栏隐藏 ACP 槽位，第 1 组快捷键会自动分配给列表里的第 1 个常用应用；需要时仍可从菜单栏右键菜单打开 ACP 工作台。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Section("已扫描到的 ACP CLI") {
-                if store.acpSessions.isEmpty {
-                    Text("未检测到本机 ACP Agent CLI（支持 claude-code-acp、opencode、gemini、codex-acp、goose、kimi）")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(store.acpSessions) { session in
-                    ACPAgentSettingsRow(session: session)
-                }
-                Button("重新扫描") {
-                    store.rescanACPAgents()
-                }
-            }
-            Section("默认项目目录") {
-                LabeledContent("路径") {
-                    Text(directoryPath)
-                        .font(.callout.monospaced())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                HStack {
-                    Button("选择…") {
-                        pickDirectory()
-                    }
-                    Button("恢复默认") {
-                        store.setACPDefaultDirectory("")
-                    }
-                    .disabled(store.acpDefaultDirectory.isEmpty)
-                }
-                Text("新建立的 ACP 会话以该目录作为工作目录；已连接的会话不受影响。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private func pickDirectory() {
-        let panel = NSOpenPanel()
-        panel.title = "选择 ACP 默认项目目录"
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: store.resolvedACPWorkingDirectory)
-        if panel.runModal() == .OK, let url = panel.url {
-            store.setACPDefaultDirectory(url.path)
-        }
-    }
-}
-
-private struct ACPAgentSettingsRow: View {
-    @ObservedObject var session: ACPSessionController
-
-    var body: some View {
-        LabeledContent {
-            HStack(spacing: 8) {
-                Text(session.agent.badgeText)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
-                Text(session.agent.commandPath)
-                    .font(.callout.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-        } label: {
-            Text(session.agent.displayName)
-        }
     }
 }
