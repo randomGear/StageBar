@@ -86,6 +86,17 @@ enum DockPosition: String, CaseIterable, Codable {
 struct HoverTooltipInfo: Equatable {
     let title: String
     let detail: String
+    /// 标题下面单独一行显示的 Agent 工作状态；没有信号时为 nil。
+    var agentSignal: AgentSignalSnapshot? = nil
+}
+
+/// 偏好设置窗口里的一个 Tab（通用 / 快捷键 / 工作区 / AI 协作）。
+/// 侧边栏右键的「开启工作状态灯…」等入口会直接定位到 `.aiCollaboration`。
+enum SettingsTab: Hashable {
+    case general
+    case hotKeys
+    case workspace
+    case aiCollaboration
 }
 
 struct AppMetrics: Equatable {
@@ -353,6 +364,64 @@ enum HotKeyModifierScheme: String, CaseIterable, Codable {
     }
 }
 
+/// 方向键快速切换（松开即切）用的修饰键。与槽位快捷键的修饰键相互独立：
+/// `⇧⌥ + 方向键` 在编辑器里是按词移动 / 选中，习惯这么用的用户可以换成 `⌃⌥` 或关闭。
+enum ArrowQuickSwitchScheme: String, CaseIterable, Codable, Identifiable {
+    case off
+    case shiftOption
+    case controlOption
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: return "关闭"
+        case .shiftOption: return "Shift + Option（默认）"
+        case .controlOption: return "Control + Option"
+        }
+    }
+
+    /// 修饰键符号，如 `⇧⌥`；关闭时为空串。
+    var symbol: String {
+        switch self {
+        case .off: return ""
+        case .shiftOption: return "⇧⌥"
+        case .controlOption: return "⌃⌥"
+        }
+    }
+
+    /// 预览期间必须一直按住的修饰键；任一松开即切换。
+    var requiredModifierFlags: NSEvent.ModifierFlags {
+        switch self {
+        case .off: return []
+        case .shiftOption: return [.shift, .option]
+        case .controlOption: return [.control, .option]
+        }
+    }
+}
+
+/// 方向键快速切换里按下的方向键。两种停靠方向下语义相同：`→` / `↓` 下一个，`←` / `↑` 上一个。
+enum ArrowKey: Int, CaseIterable {
+    case left
+    case right
+    case up
+    case down
+
+    var symbol: String {
+        switch self {
+        case .left: return "←"
+        case .right: return "→"
+        case .up: return "↑"
+        case .down: return "↓"
+        }
+    }
+
+    /// 「下一个 / 上一个」的步进：+1 或 -1。
+    var step: Int {
+        self == .right || self == .down ? 1 : -1
+    }
+}
+
 /// 开机自启（`SMAppService.mainApp`）的状态。
 enum LoginItemStatus: Equatable {
     case enabled
@@ -416,6 +485,10 @@ struct DailyUsageRecord: Codable {
 }
 
 enum AppStorage {
+    /// 偏好设置的读写都经过这里。正式运行用的是 `UserDefaults.standard`；离线自测会换成只存在内存里的实例——
+    /// 不带 bundle 的测试二进制照样会把偏好设置写进用户真实的 `~/Library/Preferences`，改 `HOME` 也拦不住。
+    nonisolated(unsafe) static var defaults: UserDefaults = .standard
+
     private static let appsKey = "StageBar.managedApps.v1"
     private static let focusModeKey = "StageBar.focusMode.v2"
     private static let sameSpaceModeKey = "StageBar.sameSpaceMode.v1"
@@ -425,6 +498,8 @@ enum AppStorage {
     private static let menuBarDisplayModeKey = "StageBar.menuBarDisplayMode.v1"
     private static let hotKeySchemeKey = "StageBar.hotKeyScheme.v1"
     private static let toggleHotKeyEnabledKey = "StageBar.toggleHotKeyEnabled.v1"
+    private static let arrowQuickSwitchSchemeKey = "StageBar.arrowQuickSwitchScheme.v1"
+    private static let showSlotNumberBadgeKey = "StageBar.showSlotNumberBadge.v1"
     private static let acpDefaultDirectoryKey = "StageBar.acpDefaultDirectory.v1"
     private static let showACPEntryKey = "StageBar.showACPEntry.v1"
     private static let ignoredRunningAppsKey = "StageBar.ignoredRunningApps.v1"
@@ -441,6 +516,15 @@ enum AppStorage {
     private static let activeStageIDKey = "StageBar.activeStageID.v1"
     private static let memoryAlertEnabledKey = "StageBar.memoryAlertEnabled.v1"
     private static let memoryAlertThresholdGBKey = "StageBar.memoryAlertThresholdGB.v1"
+    private static let geminiAXObservingEnabledKey = "StageBar.geminiAXObservingEnabled.v1"
+    private static let agentMCPEnabledKey = "StageBar.agentMCPEnabled.v1"
+    private static let agentMCPPortKey = "StageBar.agentMCPPort.v1"
+    private static let agentMailViewModeKey = "StageBar.agentMailViewMode.v1"
+    private static let disabledACPMailAgentsKey = "StageBar.disabledACPMailAgents.v1"
+    private static let agentMailAutoSubmitKey = "StageBar.agentMailAutoSubmit.v1"
+    private static let agentMailSubmitKeyOverridesKey = "StageBar.agentMailSubmitKeyOverrides.v1"
+    private static let agentMailSingleWindowDirectFillKey = "StageBar.agentMailSingleWindowDirectFill.v1"
+    private static let desktopMCPEnabledKey = "StageBar.desktopMCPEnabled.v1"
 
     static func todayKey() -> String {
         let formatter = DateFormatter()
@@ -449,7 +533,7 @@ enum AppStorage {
     }
 
     static func loadManagedApps() -> [ManagedApp] {
-        if let data = UserDefaults.standard.data(forKey: appsKey),
+        if let data = defaults.data(forKey: appsKey),
            let decoded = try? JSONDecoder().decode([ManagedApp].self, from: data) {
             return decoded
         }
@@ -458,34 +542,34 @@ enum AppStorage {
 
     static func saveManagedApps(_ apps: [ManagedApp]) {
         if let data = try? JSONEncoder().encode(apps) {
-            UserDefaults.standard.set(data, forKey: appsKey)
+            defaults.set(data, forKey: appsKey)
         }
     }
 
     static func loadFocusMode() -> Bool {
-        if UserDefaults.standard.object(forKey: focusModeKey) == nil {
+        if defaults.object(forKey: focusModeKey) == nil {
             return false
         }
-        return UserDefaults.standard.bool(forKey: focusModeKey)
+        return defaults.bool(forKey: focusModeKey)
     }
 
     static func saveFocusMode(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: focusModeKey)
+        defaults.set(enabled, forKey: focusModeKey)
     }
 
     static func loadSameSpaceMode() -> Bool {
-        if UserDefaults.standard.object(forKey: sameSpaceModeKey) == nil {
+        if defaults.object(forKey: sameSpaceModeKey) == nil {
             return true
         }
-        return UserDefaults.standard.bool(forKey: sameSpaceModeKey)
+        return defaults.bool(forKey: sameSpaceModeKey)
     }
 
     static func saveSameSpaceMode(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: sameSpaceModeKey)
+        defaults.set(enabled, forKey: sameSpaceModeKey)
     }
 
     static func loadSortMode() -> AppSortMode {
-        if let raw = UserDefaults.standard.string(forKey: sortModeKey),
+        if let raw = defaults.string(forKey: sortModeKey),
            let mode = AppSortMode(rawValue: raw) {
             return mode
         }
@@ -493,28 +577,28 @@ enum AppStorage {
     }
 
     static func saveSortMode(_ mode: AppSortMode) {
-        UserDefaults.standard.set(mode.rawValue, forKey: sortModeKey)
+        defaults.set(mode.rawValue, forKey: sortModeKey)
     }
 
     /// 菜单栏显示档位；首次读取时从旧的 `showMenuBarStats` 布尔键平滑迁移。
     static func loadMenuBarDisplayMode() -> MenuBarDisplayMode {
-        if let raw = UserDefaults.standard.string(forKey: menuBarDisplayModeKey),
+        if let raw = defaults.string(forKey: menuBarDisplayModeKey),
            let mode = MenuBarDisplayMode(rawValue: raw) {
             return mode
         }
-        let legacyHidesStats = UserDefaults.standard.object(forKey: showMenuBarStatsKey) != nil
-            && !UserDefaults.standard.bool(forKey: showMenuBarStatsKey)
+        let legacyHidesStats = defaults.object(forKey: showMenuBarStatsKey) != nil
+            && !defaults.bool(forKey: showMenuBarStatsKey)
         let migrated: MenuBarDisplayMode = legacyHidesStats ? .iconOnly : .iconAndFullStats
         saveMenuBarDisplayMode(migrated)
         return migrated
     }
 
     static func saveMenuBarDisplayMode(_ mode: MenuBarDisplayMode) {
-        UserDefaults.standard.set(mode.rawValue, forKey: menuBarDisplayModeKey)
+        defaults.set(mode.rawValue, forKey: menuBarDisplayModeKey)
     }
 
     static func loadHotKeyScheme() -> HotKeyModifierScheme {
-        if let raw = UserDefaults.standard.string(forKey: hotKeySchemeKey),
+        if let raw = defaults.string(forKey: hotKeySchemeKey),
            let scheme = HotKeyModifierScheme(rawValue: raw) {
             return scheme
         }
@@ -522,64 +606,89 @@ enum AppStorage {
     }
 
     static func saveHotKeyScheme(_ scheme: HotKeyModifierScheme) {
-        UserDefaults.standard.set(scheme.rawValue, forKey: hotKeySchemeKey)
+        defaults.set(scheme.rawValue, forKey: hotKeySchemeKey)
     }
 
     static func loadToggleHotKeyEnabled() -> Bool {
-        if UserDefaults.standard.object(forKey: toggleHotKeyEnabledKey) == nil {
+        if defaults.object(forKey: toggleHotKeyEnabledKey) == nil {
             return true
         }
-        return UserDefaults.standard.bool(forKey: toggleHotKeyEnabledKey)
+        return defaults.bool(forKey: toggleHotKeyEnabledKey)
     }
 
     static func saveToggleHotKeyEnabled(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: toggleHotKeyEnabledKey)
+        defaults.set(enabled, forKey: toggleHotKeyEnabledKey)
+    }
+
+    /// 方向键快速切换的修饰键方案（默认 `Shift + Option`）；存了无法识别的值时回到默认。
+    static func loadArrowQuickSwitchScheme() -> ArrowQuickSwitchScheme {
+        if let raw = defaults.string(forKey: arrowQuickSwitchSchemeKey),
+           let scheme = ArrowQuickSwitchScheme(rawValue: raw) {
+            return scheme
+        }
+        return .shiftOption
+    }
+
+    static func saveArrowQuickSwitchScheme(_ scheme: ArrowQuickSwitchScheme) {
+        defaults.set(scheme.rawValue, forKey: arrowQuickSwitchSchemeKey)
+    }
+
+    /// 应用图标左下角的槽位序号（快捷键槽位号，默认开启）。
+    static func loadShowSlotNumberBadge() -> Bool {
+        if defaults.object(forKey: showSlotNumberBadgeKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: showSlotNumberBadgeKey)
+    }
+
+    static func saveShowSlotNumberBadge(_ enabled: Bool) {
+        defaults.set(enabled, forKey: showSlotNumberBadgeKey)
     }
 
     /// 默认 ACP 项目目录；空字符串表示自动选择（`~/application/workspace`，不存在则用主目录）。
     static func loadACPDefaultDirectory() -> String {
-        UserDefaults.standard.string(forKey: acpDefaultDirectoryKey) ?? ""
+        defaults.string(forKey: acpDefaultDirectoryKey) ?? ""
     }
 
     static func saveACPDefaultDirectory(_ path: String) {
-        UserDefaults.standard.set(path, forKey: acpDefaultDirectoryKey)
+        defaults.set(path, forKey: acpDefaultDirectoryKey)
     }
 
     /// 停靠栏上是否显示 ACP AI 入口，默认开启；关闭后 `⌥1` 自动还给第一个 GUI 应用。
     static func loadShowACPEntry() -> Bool {
-        if UserDefaults.standard.object(forKey: showACPEntryKey) == nil {
+        if defaults.object(forKey: showACPEntryKey) == nil {
             return true
         }
-        return UserDefaults.standard.bool(forKey: showACPEntryKey)
+        return defaults.bool(forKey: showACPEntryKey)
     }
 
     static func saveShowACPEntry(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: showACPEntryKey)
+        defaults.set(enabled, forKey: showACPEntryKey)
     }
 
     /// 「全桌面运行中」抽屉里被忽略的应用 bundleID。持久化为排序后的数组。
     static func loadIgnoredRunningApps() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: ignoredRunningAppsKey) ?? [])
+        Set(defaults.stringArray(forKey: ignoredRunningAppsKey) ?? [])
     }
 
     static func saveIgnoredRunningApps(_ bundleIDs: Set<String>) {
-        UserDefaults.standard.set(bundleIDs.sorted(), forKey: ignoredRunningAppsKey)
+        defaults.set(bundleIDs.sorted(), forKey: ignoredRunningAppsKey)
     }
 
     /// 停靠栏上是否显示「全桌面运行中」的折叠入口，默认开启。
     static func loadShowRunningDrawerEntry() -> Bool {
-        if UserDefaults.standard.object(forKey: showRunningDrawerEntryKey) == nil {
+        if defaults.object(forKey: showRunningDrawerEntryKey) == nil {
             return true
         }
-        return UserDefaults.standard.bool(forKey: showRunningDrawerEntryKey)
+        return defaults.bool(forKey: showRunningDrawerEntryKey)
     }
 
     static func saveShowRunningDrawerEntry(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: showRunningDrawerEntryKey)
+        defaults.set(enabled, forKey: showRunningDrawerEntryKey)
     }
 
     static func loadDockPosition() -> DockPosition {
-        if let raw = UserDefaults.standard.string(forKey: dockPositionKey),
+        if let raw = defaults.string(forKey: dockPositionKey),
            let pos = DockPosition(rawValue: raw) {
             return pos
         }
@@ -587,30 +696,30 @@ enum AppStorage {
     }
 
     static func saveDockPosition(_ position: DockPosition) {
-        UserDefaults.standard.set(position.rawValue, forKey: dockPositionKey)
+        defaults.set(position.rawValue, forKey: dockPositionKey)
     }
 
     static func loadCompactEdge() -> Bool {
-        if UserDefaults.standard.object(forKey: compactEdgeKey) == nil {
+        if defaults.object(forKey: compactEdgeKey) == nil {
             return true
         }
-        return UserDefaults.standard.bool(forKey: compactEdgeKey)
+        return defaults.bool(forKey: compactEdgeKey)
     }
 
     static func saveCompactEdge(_ compact: Bool) {
-        UserDefaults.standard.set(compact, forKey: compactEdgeKey)
+        defaults.set(compact, forKey: compactEdgeKey)
     }
 
     static func loadACPExpanded() -> Bool {
-        UserDefaults.standard.bool(forKey: acpExpandedKey)
+        defaults.bool(forKey: acpExpandedKey)
     }
 
     static func saveACPExpanded(_ expanded: Bool) {
-        UserDefaults.standard.set(expanded, forKey: acpExpandedKey)
+        defaults.set(expanded, forKey: acpExpandedKey)
     }
 
     static func loadAppearanceMode() -> AppAppearanceMode {
-        if let raw = UserDefaults.standard.string(forKey: appearanceModeKey),
+        if let raw = defaults.string(forKey: appearanceModeKey),
            let mode = AppAppearanceMode(rawValue: raw) {
             return mode
         }
@@ -618,12 +727,12 @@ enum AppStorage {
     }
 
     static func saveAppearanceMode(_ mode: AppAppearanceMode) {
-        UserDefaults.standard.set(mode.rawValue, forKey: appearanceModeKey)
+        defaults.set(mode.rawValue, forKey: appearanceModeKey)
     }
 
     /// 切换应用的过场动画，默认窗口聚焦微光（免权限、零延迟）；平滑迁移旧版键值。
     static func loadSwitchTransitionStyle() -> SwitchTransitionStyle {
-        guard let raw = UserDefaults.standard.string(forKey: switchTransitionStyleKey) else {
+        guard let raw = defaults.string(forKey: switchTransitionStyleKey) else {
             return .focusGlow
         }
         if let style = SwitchTransitionStyle(rawValue: raw) {
@@ -642,26 +751,26 @@ enum AppStorage {
     }
 
     static func saveSwitchTransitionStyle(_ style: SwitchTransitionStyle) {
-        UserDefaults.standard.set(style.rawValue, forKey: switchTransitionStyleKey)
+        defaults.set(style.rawValue, forKey: switchTransitionStyleKey)
     }
 
     /// 小人拖入过场的播放倍率（`0.5` 最慢 ~ `2.0` 最快，默认 `1.0`）。
     static func loadTransitionSpeed() -> Double {
-        guard UserDefaults.standard.object(forKey: transitionSpeedKey) != nil else {
+        guard defaults.object(forKey: transitionSpeedKey) != nil else {
             return 1.0
         }
-        let raw = UserDefaults.standard.double(forKey: transitionSpeedKey)
+        let raw = defaults.double(forKey: transitionSpeedKey)
         return min(2.0, max(0.5, raw))
     }
 
     static func saveTransitionSpeed(_ speed: Double) {
         let clamped = min(2.0, max(0.5, (speed * 10).rounded() / 10))
-        UserDefaults.standard.set(clamped, forKey: transitionSpeedKey)
+        defaults.set(clamped, forKey: transitionSpeedKey)
     }
 
     /// 默认分屏左右比例（`⇧ + 点击` 时生效，默认 `50 / 50`）。
     static func loadSplitRatio() -> SplitRatio {
-        if let raw = UserDefaults.standard.string(forKey: splitRatioKey),
+        if let raw = defaults.string(forKey: splitRatioKey),
            let ratio = SplitRatio(rawValue: raw) {
             return ratio
         }
@@ -669,12 +778,12 @@ enum AppStorage {
     }
 
     static func saveSplitRatio(_ ratio: SplitRatio) {
-        UserDefaults.standard.set(ratio.rawValue, forKey: splitRatioKey)
+        defaults.set(ratio.rawValue, forKey: splitRatioKey)
     }
 
     /// 多舞台场景分组；首次升级时自动把既有的 `managedApps` 迁移为「默认」舞台，老用户列表零丢失。
     static func loadStagePresets() -> [StagePreset] {
-        if let data = UserDefaults.standard.data(forKey: stagePresetsKey),
+        if let data = defaults.data(forKey: stagePresetsKey),
            let decoded = try? JSONDecoder().decode([StagePreset].self, from: data),
            !decoded.isEmpty {
             return decoded
@@ -695,46 +804,156 @@ enum AppStorage {
     static func saveStagePresets(_ presets: [StagePreset]) {
         guard !presets.isEmpty else { return }
         if let data = try? JSONEncoder().encode(presets) {
-            UserDefaults.standard.set(data, forKey: stagePresetsKey)
+            defaults.set(data, forKey: stagePresetsKey)
         }
     }
 
     static func loadActiveStageID() -> String {
-        UserDefaults.standard.string(forKey: activeStageIDKey) ?? StagePreset.defaultID
+        defaults.string(forKey: activeStageIDKey) ?? StagePreset.defaultID
     }
 
     static func saveActiveStageID(_ id: String) {
-        UserDefaults.standard.set(id, forKey: activeStageIDKey)
+        defaults.set(id, forKey: activeStageIDKey)
     }
 
     /// 高内存小人提醒开关（默认开启）。
     static func loadMemoryAlertEnabled() -> Bool {
-        if UserDefaults.standard.object(forKey: memoryAlertEnabledKey) == nil {
+        if defaults.object(forKey: memoryAlertEnabledKey) == nil {
             return true
         }
-        return UserDefaults.standard.bool(forKey: memoryAlertEnabledKey)
+        return defaults.bool(forKey: memoryAlertEnabledKey)
     }
 
     static func saveMemoryAlertEnabled(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: memoryAlertEnabledKey)
+        defaults.set(enabled, forKey: memoryAlertEnabledKey)
+    }
+
+    /// Gemini 的只读窗口探测开关（默认关闭，需要用户明确打开）。
+    static func loadGeminiAXObservingEnabled() -> Bool {
+        defaults.bool(forKey: geminiAXObservingEnabledKey)
+    }
+
+    static func saveGeminiAXObservingEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: geminiAXObservingEnabledKey)
     }
 
     /// 高内存警戒阈值（单位 GB，默认 4.0 GB，范围 1.0 ~ 16.0 GB）。
     static func loadMemoryAlertThresholdGB() -> Double {
-        guard UserDefaults.standard.object(forKey: memoryAlertThresholdGBKey) != nil else {
+        guard defaults.object(forKey: memoryAlertThresholdGBKey) != nil else {
             return 4.0
         }
-        let raw = UserDefaults.standard.double(forKey: memoryAlertThresholdGBKey)
+        let raw = defaults.double(forKey: memoryAlertThresholdGBKey)
         return min(16.0, max(1.0, (raw * 2).rounded() / 2))
     }
 
     static func saveMemoryAlertThresholdGB(_ gb: Double) {
         let clamped = min(16.0, max(1.0, (gb * 2).rounded() / 2))
-        UserDefaults.standard.set(clamped, forKey: memoryAlertThresholdGBKey)
+        defaults.set(clamped, forKey: memoryAlertThresholdGBKey)
+    }
+
+    /// 本地 Agent 邮局 MCP Server 开关（默认开启）。
+    static func loadAgentMCPEnabled() -> Bool {
+        if defaults.object(forKey: agentMCPEnabledKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: agentMCPEnabledKey)
+    }
+
+    static func saveAgentMCPEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: agentMCPEnabledKey)
+    }
+
+    /// 本地 Agent 邮局 MCP Server 端口（默认 18421，范围 1024 ~ 65535）。
+    static func loadAgentMCPPort() -> Int {
+        guard defaults.object(forKey: agentMCPPortKey) != nil else {
+            return AgentMCPServer.defaultPort
+        }
+        let raw = defaults.integer(forKey: agentMCPPortKey)
+        if raw >= 1024 && raw <= 65535 {
+            return raw
+        }
+        return AgentMCPServer.defaultPort
+    }
+
+    static func saveAgentMCPPort(_ port: Int) {
+        let clamped = (port >= 1024 && port <= 65535) ? port : AgentMCPServer.defaultPort
+        defaults.set(clamped, forKey: agentMCPPortKey)
+    }
+
+    /// 协作台中栏的列表形态（动态 / 协作单）。没存过、或存的是认不出的值时用「动态」。
+    static func loadAgentMailViewMode() -> MailListViewMode {
+        guard let raw = defaults.string(forKey: agentMailViewModeKey),
+              let mode = MailListViewMode(rawValue: raw) else {
+            return .messages
+        }
+        return mode
+    }
+
+    static func saveAgentMailViewMode(_ mode: MailListViewMode) {
+        defaults.set(mode.rawValue, forKey: agentMailViewModeKey)
+    }
+
+    /// 「去处理」把指令填进目标 App 的输入框之后，要不要自动按回车发送。没存过 = 开。
+    static func loadAgentMailAutoSubmit() -> Bool {
+        if defaults.object(forKey: agentMailAutoSubmitKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: agentMailAutoSubmitKey)
+    }
+
+    static func saveAgentMailAutoSubmit(_ enabled: Bool) {
+        defaults.set(enabled, forKey: agentMailAutoSubmitKey)
+    }
+
+    /// 「去处理」用哪个键提交，按 App 覆盖：键是 Bundle ID，值是 `AgentSubmitKey` 的 rawValue。
+    static func loadAgentMailSubmitKeyOverrides() -> [String: String] {
+        defaults.dictionary(forKey: agentMailSubmitKeyOverridesKey) as? [String: String] ?? [:]
+    }
+
+    static func saveAgentMailSubmitKeyOverrides(_ overrides: [String: String]) {
+        if overrides.isEmpty {
+            defaults.removeObject(forKey: agentMailSubmitKeyOverridesKey)
+        } else {
+            defaults.set(overrides, forKey: agentMailSubmitKeyOverridesKey)
+        }
+    }
+
+    /// 单窗口多会话的 App 里，当前对话看不出属于哪个项目时，「去处理」要不要照样直接填入。没存过 = 关（只切过去 + 复制指令）。
+    static func loadAgentMailSingleWindowDirectFill() -> Bool {
+        if defaults.object(forKey: agentMailSingleWindowDirectFillKey) == nil {
+            return false
+        }
+        return defaults.bool(forKey: agentMailSingleWindowDirectFillKey)
+    }
+
+    static func saveAgentMailSingleWindowDirectFill(_ enabled: Bool) {
+        defaults.set(enabled, forKey: agentMailSingleWindowDirectFillKey)
+    }
+
+    /// `/desktop-mcp`（桌面感知，只读）的总开关。没存过 = 关。P0-A 没有设置页，
+    /// 只能用 `defaults write com.stagebar.app StageBar.desktopMCPEnabled.v1 -bool true` 打开后重启。
+    static func loadDesktopMCPEnabled() -> Bool {
+        if defaults.object(forKey: desktopMCPEnabledKey) == nil {
+            return false
+        }
+        return defaults.bool(forKey: desktopMCPEnabledKey)
+    }
+
+    static func saveDesktopMCPEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: desktopMCPEnabledKey)
+    }
+
+    /// 显式关闭了「新建 ACP 会话自动携带本地邮局 MCP」的 ACP 代理 ID 集合；默认空集（全部开启）。
+    static func loadDisabledACPMailAgents() -> Set<String> {
+        Set(defaults.stringArray(forKey: disabledACPMailAgentsKey) ?? [])
+    }
+
+    static func saveDisabledACPMailAgents(_ ids: Set<String>) {
+        defaults.set(ids.sorted(), forKey: disabledACPMailAgentsKey)
     }
 
     static func loadTodayUsage() -> [String: TimeInterval] {
-        guard let data = UserDefaults.standard.data(forKey: usageKey),
+        guard let data = defaults.data(forKey: usageKey),
               let record = try? JSONDecoder().decode(DailyUsageRecord.self, from: data),
               record.dateKey == todayKey() else {
             return [:]
@@ -745,7 +964,7 @@ enum AppStorage {
     static func saveTodayUsage(_ map: [String: TimeInterval]) {
         let record = DailyUsageRecord(dateKey: todayKey(), secondsByBundleID: map)
         if let data = try? JSONEncoder().encode(record) {
-            UserDefaults.standard.set(data, forKey: usageKey)
+            defaults.set(data, forKey: usageKey)
         }
     }
 

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 enum NativeAppAICategory: Equatable {
@@ -57,6 +58,14 @@ enum ACPDiscovery {
     }
 
     static let knownSpecs: [AgentSpec] = [
+        AgentSpec(
+            id: "antigravity-acp",
+            displayName: "Antigravity CLI",
+            binaryNames: ["agy"],
+            arguments: ["acp"],
+            symbolName: "atom",
+            accentHex: "4285F4"
+        ),
         AgentSpec(
             id: "claude-code-acp",
             displayName: "Claude Code",
@@ -255,7 +264,7 @@ enum ACPDiscovery {
                 "protocolVersion": 1,
                 "clientInfo": [
                     "name": "StageBar",
-                    "version": "0.7.0"
+                    "version": (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.9.0"
                 ],
                 "clientCapabilities": [
                     "fs": [
@@ -299,9 +308,7 @@ enum ACPDiscovery {
 
         let waitResult = semaphore.wait(timeout: .now() + 4.0)
         stdoutPipe.fileHandleForReading.readabilityHandler = nil
-        if process.isRunning {
-            process.terminate()
-        }
+        terminateProcessWithEscalation(process)
 
         if waitResult == .success, let jsonLine = capturedLine,
            let data = jsonLine.data(using: .utf8),
@@ -317,5 +324,18 @@ enum ACPDiscovery {
         }
 
         return .detectedUnverified(note: "已检测到本地 CLI，点击后将建立 ACP 会话")
+    }
+
+    /// 先发 SIGTERM 礼貌终止子进程；若超过宽限期仍存活，则在后台升级为 SIGKILL，避免无响应子进程常驻。
+    nonisolated static func terminateProcessWithEscalation(_ process: Process, graceSeconds: Double = 2.5) {
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        process.terminate()
+        guard pid > 0 else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + graceSeconds) {
+            if process.isRunning {
+                kill(pid, SIGKILL)
+            }
+        }
     }
 }

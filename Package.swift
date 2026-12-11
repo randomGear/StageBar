@@ -19,7 +19,11 @@ let package = Package(
                 .linkedFramework("Carbon"),
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("ServiceManagement"),
-                .linkedFramework("ScreenCaptureKit")
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("Network"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("Security"),
+                .linkedLibrary("sqlite3")
             ]
         )
     ],

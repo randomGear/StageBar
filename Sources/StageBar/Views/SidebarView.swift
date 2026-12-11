@@ -60,6 +60,15 @@ struct FloatingTooltipBubbleView: View {
             Text(info.title)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.primary)
+            if let signal = info.agentSignal {
+                // Agent 工作状态单独占一行：小尺寸状态标记 + 「工作中 · PreToolUse: bash」
+                HStack(spacing: 4) {
+                    AgentWorkStateMark(state: signal.state)
+                    Text(signal.tooltipLine)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.agentSignalColor(signal.state))
+                }
+            }
             if !info.detail.isEmpty {
                 Text(info.detail)
                     .font(.system(size: 11))
@@ -102,6 +111,8 @@ struct MonitorPanelView: View {
     @ObservedObject var store: StageStore
     let onOpenAddApp: () -> Void
     let onHidePanel: () -> Void
+    /// 邮局按钮左键：打开「AI 协作」轻量速览浮层（完整邮局从浮层顶部或按钮右键进入）。
+    let onOpenAgentOverview: () -> Void
     let onOpenSettings: () -> Void
     let onQuitStageBar: () -> Void
 
@@ -145,6 +156,61 @@ struct MonitorPanelView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
         )
+        .environment(\.agentSignalContext, agentSignalContext)
+        .environment(\.slotNumberBadge, slotNumberBadgeContext)
+        .environment(\.quickSwitchTargetID, store.quickSwitchPreviewApp?.bundleIdentifier)
+    }
+
+    /// 三种行视图都通过环境读取 Agent 信号，不用给它们各自的构造函数再加一组参数。
+    private var agentSignalContext: AgentSignalContext {
+        let enabledBundleIDs = SupportedAgentKind.allCases
+            .filter { store.agentHookStates[$0]?.isInstalled == true }
+            .flatMap(\.bundleIDs)
+        return AgentSignalContext(
+            signals: store.agentSignals,
+            hookEnabledBundleIDs: Set(enabledBundleIDs),
+            geminiAXEnabled: store.isGeminiAXObservingEnabled,
+            openSettings: { store.openAgentSignalSettings() }
+        )
+    }
+
+    /// 左下角的槽位序号是快捷键槽位号（`⌥N` 的 N）：换舞台、拖拽排序、显示 / 隐藏 ACP 入口都会改变它。
+    /// 跟随设置里的开关，并且只在全局快捷键开启时显示——快捷键关着时这个数字没有意义。
+    private var slotNumberBadgeContext: SlotNumberBadgeContext {
+        return SlotNumberBadgeContext(
+            isEnabled: store.showSlotNumberBadge && store.areSlotHotKeysActive,
+            numbers: Dictionary(
+                store.managedApps.compactMap { app in
+                    guard let slot = store.slotIndex(for: app) else { return nil }
+                    return (app.bundleIdentifier, slot)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+        )
+    }
+
+    /// 预览态提示的详略，由停靠栏的宽度决定（越窄给的文字越短）。
+    private var quickSwitchHintStyle: ArrowQuickSwitchLogic.HintStyle {
+        if store.dockPosition.isVerticalEdge {
+            return store.isCompactEdge ? .minimal : .full(nameLimit: 9)
+        }
+        return .short
+    }
+
+    private func quickSwitchHint(for target: ManagedApp) -> String {
+        ArrowQuickSwitchLogic.hintText(
+            style: quickSwitchHintStyle,
+            appName: target.name,
+            modifierSymbol: store.arrowQuickSwitchScheme.symbol
+        )
+    }
+
+    /// 预览期间把高亮的应用滚进视野（列表可能比停靠栏长）。
+    private func scrollToQuickSwitchTarget(_ proxy: ScrollViewProxy) {
+        guard let target = store.quickSwitchPreviewApp else { return }
+        withAnimation(.easeOut(duration: 0.12)) {
+            proxy.scrollTo(target.id, anchor: .center)
+        }
     }
 
     // MARK: - 1. Horizontal Strip Layout (Top / Bottom)
@@ -256,68 +322,76 @@ struct MonitorPanelView: View {
                 .opacity(0.25)
 
             // Center horizontal app list (Collapsible ACP hub [slot 1] + native apps [slot 2...])
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: compact ? 5 : 6) {
-                    if store.hasACPSlot {
-                        ACPHorizontalHubChip(
-                            store: store,
-                            isCompact: compact,
-                            onOpenWorkspace: { store.openDefaultACPWorkspace() },
-                            onToggleExpand: { store.toggleACPExpanded() },
-                            onTooltip: { store.showTooltip($0) }
-                        )
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: compact ? 5 : 6) {
+                        if store.hasACPSlot {
+                            ACPHorizontalHubChip(
+                                store: store,
+                                isCompact: compact,
+                                onOpenWorkspace: { store.openDefaultACPWorkspace() },
+                                onToggleExpand: { store.toggleACPExpanded() },
+                                onTooltip: { store.showTooltip($0) }
+                            )
 
-                        if store.isACPExpanded {
-                            ForEach(store.acpSessions) { session in
-                                ACPHorizontalChip(
-                                    session: session,
-                                    isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
-                                    isCompact: compact,
-                                    onSelect: { store.selectACPSession(session.id) },
-                                    onTooltip: { store.showTooltip($0) }
-                                )
+                            if store.isACPExpanded {
+                                ForEach(store.acpSessions) { session in
+                                    ACPHorizontalChip(
+                                        session: session,
+                                        isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                                        isCompact: compact,
+                                        onSelect: { store.selectACPSession(session.id) },
+                                        onTooltip: { store.showTooltip($0) }
+                                    )
+                                }
                             }
+
+                            Divider()
+                                .frame(height: compact ? 20 : 24)
+                                .opacity(0.28)
+                                .padding(.horizontal, 2)
                         }
 
-                        Divider()
-                            .frame(height: compact ? 20 : 24)
-                            .opacity(0.28)
-                            .padding(.horizontal, 2)
+                        ForEach(store.displayedApps) { app in
+                            let appMetrics = store.metrics(for: app)
+                            HorizontalAppChip(
+                                app: app,
+                                metrics: appMetrics,
+                                slotBadge: store.slotBadge(for: app),
+                                unreadMailCount: store.unreadMailCountByBundleID[app.bundleIdentifier] ?? 0,
+                                onShowUnreadMail: { store.openAgentMailWindow(forUnreadMailOf: app.bundleIdentifier) },
+                                isCompact: compact,
+                                isInSplitPair: store.activeSplitPair?.contains(app.bundleIdentifier) == true,
+                                isOverMemoryThreshold: store.isOverMemoryThreshold(appMetrics),
+                                otherStages: store.stagePresets.filter { $0.id != store.activeStageID },
+                                activeNamespace: activeAppNamespace,
+                                canMoveUp: store.managedApps.first != app,
+                                canMoveDown: store.managedApps.last != app,
+                                onSelect: { store.handleAppClick(app) },
+                                onSplit: { store.splitWithApp(app, ratio: $0) },
+                                onExitSplit: { store.exitSplitMode() },
+                                onCopyToStage: { store.addApp(app, toStageID: $0) },
+                                onGather: { store.gatherAppToCurrentSpace(app) },
+                                onRestart: { store.restartApp(app) },
+                                onQuit: { store.quitApp(app, force: false) },
+                                onForceQuit: { store.quitApp(app, force: true) },
+                                onMoveUp: { store.moveUp(app) },
+                                onMoveDown: { store.moveDown(app) },
+                                onMoveToFront: { store.moveAppToFront(app) },
+                                onMoveToLast: { store.moveAppToLast(app) },
+                                reorder: appReorderLink,
+                                onRemove: { store.removeApp(app) },
+                                onTooltip: { store.showTooltip($0) }
+                            )
+                            .id(app.id)
+                        }
                     }
-
-                    ForEach(store.displayedApps) { app in
-                        let appMetrics = store.metrics(for: app)
-                        HorizontalAppChip(
-                            app: app,
-                            metrics: appMetrics,
-                            slotBadge: store.slotBadge(for: app),
-                            isCompact: compact,
-                            isInSplitPair: store.activeSplitPair?.contains(app.bundleIdentifier) == true,
-                            isOverMemoryThreshold: store.isOverMemoryThreshold(appMetrics),
-                            otherStages: store.stagePresets.filter { $0.id != store.activeStageID },
-                            activeNamespace: activeAppNamespace,
-                            canMoveUp: store.managedApps.first != app,
-                            canMoveDown: store.managedApps.last != app,
-                            onSelect: { store.handleAppClick(app) },
-                            onSplit: { store.splitWithApp(app, ratio: $0) },
-                            onExitSplit: { store.exitSplitMode() },
-                            onCopyToStage: { store.addApp(app, toStageID: $0) },
-                            onGather: { store.gatherAppToCurrentSpace(app) },
-                            onRestart: { store.restartApp(app) },
-                            onQuit: { store.quitApp(app, force: false) },
-                            onForceQuit: { store.quitApp(app, force: true) },
-                            onMoveUp: { store.moveUp(app) },
-                            onMoveDown: { store.moveDown(app) },
-                            onMoveToFront: { store.moveAppToFront(app) },
-                            onMoveToLast: { store.moveAppToLast(app) },
-                            reorder: appReorderLink,
-                            onRemove: { store.removeApp(app) },
-                            onTooltip: { store.showTooltip($0) }
-                        )
-                    }
+                    .animation(activeSlideAnimation, value: store.frontmostBundleID)
+                    .padding(.vertical, compact ? 4 : 6)
                 }
-                .animation(activeSlideAnimation, value: store.frontmostBundleID)
-                .padding(.vertical, compact ? 4 : 6)
+                .onChange(of: store.quickSwitchPreviewApp?.bundleIdentifier) { _, _ in
+                    scrollToQuickSwitchTarget(proxy)
+                }
             }
 
             Divider()
@@ -342,11 +416,23 @@ struct MonitorPanelView: View {
                 dockPositionMenuButton
                 sameSpaceButton
                 focusModeButton
+                agentMailButton
                 settingsButton
                 addButton
                 // 横向条末端的「全桌面运行中」折叠入口（1 格）
                 if store.showRunningDrawerEntry {
                     RunningDrawerStripEntry(store: store)
+                }
+            }
+            // 方向键快速切换预览态：提示盖在设置按钮组上。盖在上面而不是插进布局里，
+            // 预览开始 / 结束时应用列表不会因为多出一条提示而被挤动。
+            // GeometryReader 量的是按钮组的实际宽度：提示条正好占满它，放不下的应用名会省略
+            .overlay(alignment: .trailing) {
+                if let target = store.quickSwitchPreviewApp {
+                    GeometryReader { _ in
+                        QuickSwitchHintPill(text: quickSwitchHint(for: target), compact: compact, expands: true)
+                    }
+                    .allowsHitTesting(false)
                 }
             }
             .padding(.trailing, 10)
@@ -376,6 +462,7 @@ struct MonitorPanelView: View {
                     dockPositionMenuButton
                     sameSpaceButton
                     focusModeButton
+                    agentMailButton
                     settingsButton
                 }
                 .padding(.top, 8)
@@ -572,125 +659,145 @@ struct MonitorPanelView: View {
             Divider()
                 .opacity(0.22)
 
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: 6) {
-                    if store.hasACPSlot {
-                        if compact {
-                            ACPCompactHubTile(
-                                store: store,
-                                onOpenWorkspace: { store.openDefaultACPWorkspace() },
-                                onToggleExpand: { store.toggleACPExpanded() },
-                                onTooltip: { store.showTooltip($0) }
-                            )
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(spacing: 6) {
+                        if store.hasACPSlot {
+                            if compact {
+                                ACPCompactHubTile(
+                                    store: store,
+                                    onOpenWorkspace: { store.openDefaultACPWorkspace() },
+                                    onToggleExpand: { store.toggleACPExpanded() },
+                                    onTooltip: { store.showTooltip($0) }
+                                )
 
-                            if store.isACPExpanded {
-                                ForEach(store.acpSessions) { session in
-                                    ACPCompactEdgeTile(
-                                        session: session,
-                                        isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
-                                        onSelect: { store.selectACPSession(session.id) },
-                                        onTooltip: { store.showTooltip($0) }
-                                    )
+                                if store.isACPExpanded {
+                                    ForEach(store.acpSessions) { session in
+                                        ACPCompactEdgeTile(
+                                            session: session,
+                                            isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                                            onSelect: { store.selectACPSession(session.id) },
+                                            onTooltip: { store.showTooltip($0) }
+                                        )
+                                    }
+                                }
+                            } else {
+                                ACPExpandedHubCard(
+                                    store: store,
+                                    isNarrow: true,
+                                    onOpenWorkspace: { store.openDefaultACPWorkspace() },
+                                    onToggleExpand: { store.toggleACPExpanded() },
+                                    onTooltip: { store.showTooltip($0) }
+                                )
+
+                                if store.isACPExpanded {
+                                    ForEach(store.acpSessions) { session in
+                                        ACPExpandedEdgeRow(
+                                            session: session,
+                                            isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                                            onSelect: { store.selectACPSession(session.id) },
+                                            onTooltip: { store.showTooltip($0) }
+                                        )
+                                        .padding(.leading, 8)
+                                    }
                                 }
                             }
-                        } else {
-                            ACPExpandedHubCard(
-                                store: store,
-                                isNarrow: true,
-                                onOpenWorkspace: { store.openDefaultACPWorkspace() },
-                                onToggleExpand: { store.toggleACPExpanded() },
-                                onTooltip: { store.showTooltip($0) }
-                            )
 
-                            if store.isACPExpanded {
-                                ForEach(store.acpSessions) { session in
-                                    ACPExpandedEdgeRow(
-                                        session: session,
-                                        isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
-                                        onSelect: { store.selectACPSession(session.id) },
-                                        onTooltip: { store.showTooltip($0) }
-                                    )
-                                    .padding(.leading, 8)
-                                }
-                            }
+                            Divider()
+                                .opacity(0.22)
+                                .padding(.vertical, 2)
                         }
 
-                        Divider()
-                            .opacity(0.22)
-                            .padding(.vertical, 2)
+                        ForEach(Array(store.displayedApps.enumerated()), id: \.element.id) { _, app in
+                            let appMetrics = store.metrics(for: app)
+                            let inSplit = store.activeSplitPair?.contains(app.bundleIdentifier) == true
+                            let overRAM = store.isOverMemoryThreshold(appMetrics)
+                            let others = store.stagePresets.filter { $0.id != store.activeStageID }
+                            if compact {
+                                CompactEdgeAppTile(
+                                    app: app,
+                                    metrics: appMetrics,
+                                    slotBadge: store.slotBadge(for: app),
+                                    unreadMailCount: store.unreadMailCountByBundleID[app.bundleIdentifier] ?? 0,
+                                    onShowUnreadMail: { store.openAgentMailWindow(forUnreadMailOf: app.bundleIdentifier) },
+                                    dockPosition: store.dockPosition,
+                                    isInSplitPair: inSplit,
+                                    isOverMemoryThreshold: overRAM,
+                                    otherStages: others,
+                                    activeNamespace: activeAppNamespace,
+                                    canMoveUp: store.managedApps.first != app,
+                                    canMoveDown: store.managedApps.last != app,
+                                    onSelect: { store.handleAppClick(app) },
+                                    onSplit: { store.splitWithApp(app, ratio: $0) },
+                                    onExitSplit: { store.exitSplitMode() },
+                                    onCopyToStage: { store.addApp(app, toStageID: $0) },
+                                    onGather: { store.gatherAppToCurrentSpace(app) },
+                                    onRestart: { store.restartApp(app) },
+                                    onQuit: { store.quitApp(app, force: false) },
+                                    onForceQuit: { store.quitApp(app, force: true) },
+                                    onMoveUp: { store.moveUp(app) },
+                                    onMoveDown: { store.moveDown(app) },
+                                    onMoveToFront: { store.moveAppToFront(app) },
+                                    onMoveToLast: { store.moveAppToLast(app) },
+                                    reorder: appReorderLink,
+                                    onRemove: { store.removeApp(app) },
+                                    onTooltip: { store.showTooltip($0) }
+                                )
+                                .id(app.id)
+                            } else {
+                                MonitorAppCard(
+                                    app: app,
+                                    metrics: appMetrics,
+                                    slotBadge: store.slotBadge(for: app),
+                                    unreadMailCount: store.unreadMailCountByBundleID[app.bundleIdentifier] ?? 0,
+                                    onShowUnreadMail: { store.openAgentMailWindow(forUnreadMailOf: app.bundleIdentifier) },
+                                    isKeyboardSelected: false,
+                                    isNarrow: true,
+                                    isInSplitPair: inSplit,
+                                    isOverMemoryThreshold: overRAM,
+                                    otherStages: others,
+                                    activeNamespace: activeAppNamespace,
+                                    canReorder: store.sortMode == .manual,
+                                    canMoveUp: store.managedApps.first != app,
+                                    canMoveDown: store.managedApps.last != app,
+                                    onSelect: { store.handleAppClick(app) },
+                                    onSplit: { store.splitWithApp(app, ratio: $0) },
+                                    onExitSplit: { store.exitSplitMode() },
+                                    onCopyToStage: { store.addApp(app, toStageID: $0) },
+                                    onGather: { store.gatherAppToCurrentSpace(app) },
+                                    onRestart: { store.restartApp(app) },
+                                    onQuit: { store.quitApp(app, force: false) },
+                                    onForceQuit: { store.quitApp(app, force: true) },
+                                    onMoveUp: { store.moveUp(app) },
+                                    onMoveDown: { store.moveDown(app) },
+                                    onMoveToFront: { store.moveAppToFront(app) },
+                                    onMoveToLast: { store.moveAppToLast(app) },
+                                    reorder: appReorderLink,
+                                    onRemove: { store.removeApp(app) },
+                                    onTooltip: { store.showTooltip($0) }
+                                )
+                                // 标识跟随应用而不是位置：拖拽排序时卡片才会滑动让位，而不是原地换内容
+                                .id(app.id)
+                            }
+                        }
                     }
-
-                    ForEach(Array(store.displayedApps.enumerated()), id: \.element.id) { _, app in
-                        let appMetrics = store.metrics(for: app)
-                        let inSplit = store.activeSplitPair?.contains(app.bundleIdentifier) == true
-                        let overRAM = store.isOverMemoryThreshold(appMetrics)
-                        let others = store.stagePresets.filter { $0.id != store.activeStageID }
-                        if compact {
-                            CompactEdgeAppTile(
-                                app: app,
-                                metrics: appMetrics,
-                                slotBadge: store.slotBadge(for: app),
-                                dockPosition: store.dockPosition,
-                                isInSplitPair: inSplit,
-                                isOverMemoryThreshold: overRAM,
-                                otherStages: others,
-                                activeNamespace: activeAppNamespace,
-                                canMoveUp: store.managedApps.first != app,
-                                canMoveDown: store.managedApps.last != app,
-                                onSelect: { store.handleAppClick(app) },
-                                onSplit: { store.splitWithApp(app, ratio: $0) },
-                                onExitSplit: { store.exitSplitMode() },
-                                onCopyToStage: { store.addApp(app, toStageID: $0) },
-                                onGather: { store.gatherAppToCurrentSpace(app) },
-                                onRestart: { store.restartApp(app) },
-                                onQuit: { store.quitApp(app, force: false) },
-                                onForceQuit: { store.quitApp(app, force: true) },
-                                onMoveUp: { store.moveUp(app) },
-                                onMoveDown: { store.moveDown(app) },
-                                onMoveToFront: { store.moveAppToFront(app) },
-                                onMoveToLast: { store.moveAppToLast(app) },
-                                reorder: appReorderLink,
-                                onRemove: { store.removeApp(app) },
-                                onTooltip: { store.showTooltip($0) }
-                            )
-                        } else {
-                            MonitorAppCard(
-                                app: app,
-                                metrics: appMetrics,
-                                slotBadge: store.slotBadge(for: app),
-                                isKeyboardSelected: false,
-                                isNarrow: true,
-                                isInSplitPair: inSplit,
-                                isOverMemoryThreshold: overRAM,
-                                otherStages: others,
-                                activeNamespace: activeAppNamespace,
-                                canReorder: store.sortMode == .manual,
-                                canMoveUp: store.managedApps.first != app,
-                                canMoveDown: store.managedApps.last != app,
-                                onSelect: { store.handleAppClick(app) },
-                                onSplit: { store.splitWithApp(app, ratio: $0) },
-                                onExitSplit: { store.exitSplitMode() },
-                                onCopyToStage: { store.addApp(app, toStageID: $0) },
-                                onGather: { store.gatherAppToCurrentSpace(app) },
-                                onRestart: { store.restartApp(app) },
-                                onQuit: { store.quitApp(app, force: false) },
-                                onForceQuit: { store.quitApp(app, force: true) },
-                                onMoveUp: { store.moveUp(app) },
-                                onMoveDown: { store.moveDown(app) },
-                                onMoveToFront: { store.moveAppToFront(app) },
-                                onMoveToLast: { store.moveAppToLast(app) },
-                                reorder: appReorderLink,
-                                onRemove: { store.removeApp(app) },
-                                onTooltip: { store.showTooltip($0) }
-                            )
-                            // 标识跟随应用而不是位置：拖拽排序时卡片才会滑动让位，而不是原地换内容
-                            .id(app.id)
-                        }
+                    .animation(activeSlideAnimation, value: store.frontmostBundleID)
+                    .padding(.horizontal, compact ? 6 : 10)
+                    .padding(.vertical, 8)
+                }
+                .onChange(of: store.quickSwitchPreviewApp?.bundleIdentifier) { _, _ in
+                    scrollToQuickSwitchTarget(proxy)
+                }
+                // 方向键快速切换预览态：提示贴在列表底部（盖在内容上，不参与布局）。
+                // 高亮的应用总是被滚到列表中间，不会被它盖住
+                .overlay(alignment: .bottom) {
+                    if let target = store.quickSwitchPreviewApp {
+                        QuickSwitchHintPill(text: quickSwitchHint(for: target), compact: compact)
+                            .padding(.horizontal, compact ? 6 : 10)
+                            .padding(.bottom, 6)
+                            .allowsHitTesting(false)
                     }
                 }
-                .animation(activeSlideAnimation, value: store.frontmostBundleID)
-                .padding(.horizontal, compact ? 6 : 10)
-                .padding(.vertical, 8)
             }
 
             Divider()
@@ -716,6 +823,7 @@ struct MonitorPanelView: View {
                             .font(.system(size: 10.5, weight: .medium, design: .rounded))
                             .foregroundStyle(.secondary)
                         Spacer()
+                        agentMailButton
                         settingsButton
                         HUDIconButton(
                             systemName: "eye.slash",
@@ -788,6 +896,7 @@ struct MonitorPanelView: View {
                     dockPositionMenuButton
                     sameSpaceButton
                     focusModeButton
+                    agentMailButton
                     menuBarStatsButton
                     pinButton
                     addButton
@@ -838,7 +947,10 @@ struct MonitorPanelView: View {
                                     app: app,
                                     metrics: appMetrics,
                                     slotBadge: store.slotBadge(for: app),
-                                    isKeyboardSelected: index == store.selectedIndex,
+                                    unreadMailCount: store.unreadMailCountByBundleID[app.bundleIdentifier] ?? 0,
+                                    onShowUnreadMail: { store.openAgentMailWindow(forUnreadMailOf: app.bundleIdentifier) },
+                                    // 预览态里只保留「松开即切」的那一个高亮，免得两行同时亮着分不清会切到谁
+                                    isKeyboardSelected: index == store.selectedIndex && store.quickSwitchPreviewApp == nil,
                                     isNarrow: false,
                                     isInSplitPair: store.activeSplitPair?.contains(app.bundleIdentifier) == true,
                                     isOverMemoryThreshold: store.isOverMemoryThreshold(appMetrics),
@@ -878,6 +990,9 @@ struct MonitorPanelView: View {
                             }
                         }
                     }
+                    .onChange(of: store.quickSwitchPreviewApp?.bundleIdentifier) { _, _ in
+                        scrollToQuickSwitchTarget(proxy)
+                    }
                 }
             }
 
@@ -909,7 +1024,15 @@ struct MonitorPanelView: View {
     }
 
     /// 底部快捷键提示，随快捷键方案变化（关闭对应快捷键的片段自动省略）。
+    /// 方向键快速切换预览态期间换成「松开即切」的提示。
     private var popoverHint: String {
+        if let target = store.quickSwitchPreviewApp {
+            return ArrowQuickSwitchLogic.hintText(
+                style: .full(nameLimit: 16),
+                appName: target.name,
+                modifierSymbol: store.arrowQuickSwitchScheme.symbol
+            )
+        }
         var parts: [String] = []
         if store.toggleHotKeyEnabled, let toggle = store.hotKeyScheme.toggleBadge {
             parts.append("\(toggle) 呼出/收起")
@@ -1003,11 +1126,40 @@ struct MonitorPanelView: View {
             isActive: false,
             tooltip: HoverTooltipInfo(
                 title: "偏好设置… (⌘,)",
-                detail: "开机自启、外观、快捷键、停靠位置与 ACP 代理等设置。"
+                detail: "开机自启、外观、快捷键、工作区与 AI 协作等设置。"
             ),
             onHoverChanged: { store.showTooltip($0) },
             action: onOpenSettings
         )
+    }
+
+    private var agentMailButton: some View {
+        let unread = store.totalUnreadMailCount
+        return ZStack(alignment: .topTrailing) {
+            HUDIconButton(
+                systemName: unread > 0 ? "tray.full.fill" : "tray.full",
+                isActive: unread > 0,
+                tooltip: HoverTooltipInfo(
+                    title: unread > 0 ? "AI 协作速览（\(unread) 条待处理）" : "AI 协作速览",
+                    detail: "点击查看当前项目的 AI 协作角色与待处理协作；右键直接打开协作台 · \(store.agentMCPStatus.shortLabel)"
+                ),
+                onHoverChanged: { store.showTooltip($0) },
+                action: onOpenAgentOverview
+            )
+            // 左键是轻量速览浮层；右键直达完整邮局
+            .contextMenu {
+                Button("打开协作台") {
+                    store.openAgentMailWindow()
+                }
+            }
+
+            // 未读数与应用图标右上角、速览浮层的角色行用同一种红底角标：红 = 未读邮件，不跟系统强调色走
+            if unread > 0 {
+                UnreadMailBadge(count: unread)
+                    .offset(x: 4, y: -3)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private var hidePanelTooltip: HoverTooltipInfo {
@@ -1193,9 +1345,16 @@ struct MonitorPanelView: View {
 // MARK: - Horizontal App Chip (Top / Bottom Dock Strip)
 
 private struct HorizontalAppChip: View {
+    @Environment(\.agentSignalContext) private var agentSignals
+    @Environment(\.slotNumberBadge) private var slotNumberBadge
+    @Environment(\.quickSwitchTargetID) private var quickSwitchTargetID
+
     let app: ManagedApp
     let metrics: AppMetrics
     let slotBadge: String?
+    let unreadMailCount: Int
+    /// 右键「查看该应用的待处理协作」：打开邮局并定位到这个应用绑定的角色。
+    let onShowUnreadMail: () -> Void
     let isCompact: Bool
     let isInSplitPair: Bool
     let isOverMemoryThreshold: Bool
@@ -1232,21 +1391,23 @@ private struct HorizontalAppChip: View {
         return .secondary
     }
 
+    /// 方向键快速切换预览态里正在高亮的应用。
+    private var isQuickSwitchTarget: Bool {
+        quickSwitchTargetID == app.bundleIdentifier
+    }
+
     private var baseChipBackground: Color {
+        if isQuickSwitchTarget { return Color.accentColor.opacity(0.24) }
         if isInSplitPair && !metrics.isFrontmost { return Color.accentColor.opacity(0.09) }
         return isHovered ? Color.primary.opacity(0.11) : Color.primary.opacity(0.05)
     }
 
     private var baseChipBorderColor: Color {
+        if isQuickSwitchTarget { return Color.accentColor }
         if isInSplitPair { return Color.accentColor.opacity(0.55) }
         if isOverMemoryThreshold { return Color.statusRed.opacity(0.55) }
         if isOffSpace { return Color.statusOrange.opacity(0.45) }
         return Color.primary.opacity(isHovered ? 0.18 : 0.07)
-    }
-
-    private var dotColor: Color {
-        guard metrics.isRunning else { return Color.gray.opacity(0.45) }
-        return isOffSpace ? Color.statusOrange : Color.statusGreen
     }
 
     private func buildTooltip() -> HoverTooltipInfo {
@@ -1265,9 +1426,14 @@ private struct HorizontalAppChip: View {
             detailParts.append("当前在系统全屏")
         }
         let shortcutStr = slotBadge.map { " (\($0))" } ?? ""
+        var detail = detailParts.joined(separator: " · ") + "（⇧+点击并排分屏，右键可重启/退出）"
+        if unreadMailCount > 0 {
+            detail += "\n有 \(unreadMailCount) 条待处理的协作动态（右键可直达）"
+        }
         return HoverTooltipInfo(
             title: "\(app.name)\(shortcutStr)",
-            detail: detailParts.joined(separator: " · ") + "（⇧+点击并排分屏，右键可重启/退出）"
+            detail: detail,
+            agentSignal: agentSignals.signal(for: app.bundleIdentifier)
         )
     }
 
@@ -1277,7 +1443,10 @@ private struct HorizontalAppChip: View {
             chipGatherButton
         }
         .padding(.horizontal, isCompact ? 6 : 9)
-        .padding(.vertical, isCompact ? 4 : 5)
+        // 精简条上下各留 6pt：未读角标的中心落在图标右上角，要有一半探在图标外面
+        .padding(.vertical, isCompact ? 6 : 5)
+        // 精简条的图标旁没有快捷键标识，槽位序号放左下角；展开条的名称旁有 `⌥N`，不重复
+        .stageSlotNumber(isCompact ? slotNumberBadge.number(for: app.bundleIdentifier) : nil)
         .background {
             ZStack {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -1297,38 +1466,56 @@ private struct HorizontalAppChip: View {
                         }
                         .matchedGeometryEffect(id: "activeAppHighlight", in: activeNamespace)
                 }
+                // Agent 状态的容器装饰画在内容之下；前台时底边被强调色胶囊占着，流光 / 状态线让到顶边。
+                // 精简芯片的左下角有槽位序号：呼吸竖条贴着图标顶端对齐，够不到序号
+                AgentWorkStateDecoration(
+                    state: agentSignals.signal(for: app.bundleIdentifier)?.state,
+                    isFrontmost: metrics.isFrontmost,
+                    cornerRadius: 9,
+                    pulseEdge: .leading,
+                    pulseTopInset: isCompact ? 6 : nil,
+                    lineEdge: metrics.isFrontmost ? .top : .bottom
+                )
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        // 底色本身就是圆角矩形，不再对内容整体 clipShape：探到图标外面的未读角标不能被切掉一角
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(metrics.isFrontmost ? .clear : baseChipBorderColor, lineWidth: 0.8)
+                .strokeBorder(
+                    metrics.isFrontmost && !isQuickSwitchTarget ? .clear : baseChipBorderColor,
+                    lineWidth: isQuickSwitchTarget ? 1.8 : 0.8
+                )
         )
         .onHover { hovering in
             isHovered = hovering
             onTooltip(hovering ? buildTooltip() : nil)
         }
+        // 指针停着不动时 Agent 状态变了（开始工作 / 等待确认），气泡里那一行也要跟着变
+        .onChange(of: agentSignals.signal(for: app.bundleIdentifier)) { _, _ in
+            if isHovered { onTooltip(buildTooltip()) }
+        }
         .contextMenu {
             chipContextMenu
+                .environment(\.agentSignalContext, agentSignals)
         }
+        // 预览高亮在条目之间淡入淡出地移动（预览结束时状态清空，同一个修饰符让描边随即消失，不拖尾）
+        .animation(.easeOut(duration: 0.12), value: isQuickSwitchTarget)
         .appReorderable(app, link: reorder)
     }
 
     private var chipMainButton: some View {
         Button(action: onSelect) {
             HStack(spacing: 7) {
-                ZStack(alignment: .bottomTrailing) {
-                    Image(nsImage: app.icon)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: isCompact ? 28 : 26, height: isCompact ? 28 : 26)
-                        .opacity(metrics.isRunning ? 1.0 : 0.55)
-
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 7, height: 7)
-                        .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
-                }
+                StageAppIconBadgeView(
+                    bundleID: app.bundleIdentifier,
+                    icon: app.icon,
+                    size: isCompact ? 28 : 26,
+                    isRunning: metrics.isRunning,
+                    unreadMailCount: unreadMailCount,
+                    statusDotDiameter: 7,
+                    // 展开形态图标右边 7pt 处就是标题：未读角标横向只探出一点
+                    unreadBadgeProtrusion: CGSize(width: isCompact ? 0.5 : 0.15, height: 0.5)
+                )
 
                 if !isCompact {
                     VStack(alignment: .leading, spacing: 1.5) {
@@ -1380,6 +1567,9 @@ private struct HorizontalAppChip: View {
     @ViewBuilder
     private var chipContextMenu: some View {
         Button("切换到前台并铺满剩余区域", action: onSelect)
+        if unreadMailCount > 0 {
+            Button("查看该应用的待处理协作", action: onShowUnreadMail)
+        }
         Menu("与当前应用并排分屏") {
             ForEach(SplitRatio.allCases, id: \.self) { ratio in
                 Button("并排分屏（\(ratio.label)）") {
@@ -1400,6 +1590,9 @@ private struct HorizontalAppChip: View {
                     }
                 }
             }
+        }
+        if let enableSignals = agentSignals.enableAction(for: app.bundleIdentifier) {
+            Button("开启工作状态灯…", action: enableSignals)
         }
         if metrics.isRunning {
             Divider()
@@ -1427,9 +1620,16 @@ private struct HorizontalAppChip: View {
 // MARK: - Compact Vertical Edge Tile (68px Left/Right Mode)
 
 private struct CompactEdgeAppTile: View {
+    @Environment(\.agentSignalContext) private var agentSignals
+    @Environment(\.slotNumberBadge) private var slotNumberBadge
+    @Environment(\.quickSwitchTargetID) private var quickSwitchTargetID
+
     let app: ManagedApp
     let metrics: AppMetrics
     let slotBadge: String?
+    let unreadMailCount: Int
+    /// 右键「查看该应用的待处理协作」：打开邮局并定位到这个应用绑定的角色。
+    let onShowUnreadMail: () -> Void
     let dockPosition: DockPosition
     let isInSplitPair: Bool
     let isOverMemoryThreshold: Bool
@@ -1466,21 +1666,42 @@ private struct CompactEdgeAppTile: View {
         return .secondary
     }
 
+    /// 方向键快速切换预览态里正在高亮的应用。
+    private var isQuickSwitchTarget: Bool {
+        quickSwitchTargetID == app.bundleIdentifier
+    }
+
+    /// 等待确认的呼吸竖条放哪一侧：平时与前台标识同侧（贴屏幕边缘的那一侧），在前台时让到另一侧。
+    private var waitingPulseEdge: HorizontalEdge {
+        let markerEdge: HorizontalEdge = dockPosition == .right ? .trailing : .leading
+        if metrics.isFrontmost {
+            return markerEdge == .leading ? .trailing : .leading
+        }
+        return markerEdge
+    }
+
+    /// 呼吸竖条顶端离格子顶边的距离。平时贴着图标顶端（7pt）；在前台时竖条让到右侧，
+    /// 那一角上面有探出图标外缘的未读角标、下面有状态徽章，竖条改从 14pt 起只留 14pt 长，从两者之间穿过。
+    private var waitingPulseTopInset: CGFloat {
+        metrics.isFrontmost ? 14 : 7
+    }
+
+    private var waitingPulseHeight: CGFloat {
+        metrics.isFrontmost ? 14 : 18
+    }
+
     private var baseTileBackground: Color {
+        if isQuickSwitchTarget { return Color.accentColor.opacity(0.24) }
         if isInSplitPair && !metrics.isFrontmost { return Color.accentColor.opacity(0.09) }
         return isHovered ? Color.primary.opacity(0.10) : Color.primary.opacity(0.04)
     }
 
     private var baseTileBorderColor: Color {
+        if isQuickSwitchTarget { return Color.accentColor }
         if isInSplitPair { return Color.accentColor.opacity(0.55) }
         if isOverMemoryThreshold { return Color.statusRed.opacity(0.55) }
         if isOffSpace { return Color.statusOrange.opacity(0.45) }
         return Color.primary.opacity(isHovered ? 0.16 : 0.05)
-    }
-
-    private var dotColor: Color {
-        guard metrics.isRunning else { return Color.gray.opacity(0.45) }
-        return isOffSpace ? Color.statusOrange : Color.statusGreen
     }
 
     private func buildTooltip() -> HoverTooltipInfo {
@@ -1508,7 +1729,15 @@ private struct CompactEdgeAppTile: View {
             break
         }
         parts.append("⇧+点击并排分屏")
-        return HoverTooltipInfo(title: "\(app.name)\(shortcutStr)", detail: parts.joined(separator: " · "))
+        var detail = parts.joined(separator: " · ")
+        if unreadMailCount > 0 {
+            detail += "\n有 \(unreadMailCount) 条待处理的协作动态（右键可直达）"
+        }
+        return HoverTooltipInfo(
+            title: "\(app.name)\(shortcutStr)",
+            detail: detail,
+            agentSignal: agentSignals.signal(for: app.bundleIdentifier)
+        )
     }
 
     var body: some View {
@@ -1520,26 +1749,29 @@ private struct CompactEdgeAppTile: View {
             isHovered = hovering
             onTooltip(hovering ? buildTooltip() : nil)
         }
+        // 指针停着不动时 Agent 状态变了（开始工作 / 等待确认），气泡里那一行也要跟着变
+        .onChange(of: agentSignals.signal(for: app.bundleIdentifier)) { _, _ in
+            if isHovered { onTooltip(buildTooltip()) }
+        }
         .contextMenu {
             tileContextMenu
+                .environment(\.agentSignalContext, agentSignals)
         }
+        // 预览高亮在条目之间淡入淡出地移动（预览结束时状态清空，同一个修饰符让描边随即消失，不拖尾）
+        .animation(.easeOut(duration: 0.12), value: isQuickSwitchTarget)
         .appReorderable(app, link: reorder)
     }
 
     private var tileContent: some View {
         VStack(spacing: 3) {
-            ZStack(alignment: .bottomTrailing) {
-                Image(nsImage: app.icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 28, height: 28)
-                    .opacity(metrics.isRunning ? 1.0 : 0.55)
-
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7.5, height: 7.5)
-                    .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
-            }
+            StageAppIconBadgeView(
+                bundleID: app.bundleIdentifier,
+                icon: app.icon,
+                size: 28,
+                isRunning: metrics.isRunning,
+                unreadMailCount: unreadMailCount,
+                statusDotDiameter: 7.5
+            )
 
             if metrics.isRunning {
                 Text(isOffSpace ? "异屏" : metrics.compactMemory)
@@ -1549,7 +1781,10 @@ private struct CompactEdgeAppTile: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
+        // 图标上方比下方多留 1pt：未读角标的中心落在图标右上角，要有一半探在图标外面
+        .padding(.top, 7)
+        .padding(.bottom, 6)
+        .stageSlotNumber(slotNumberBadge.number(for: app.bundleIdentifier))
         .background {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1569,18 +1804,35 @@ private struct CompactEdgeAppTile: View {
                         }
                         .matchedGeometryEffect(id: "activeAppHighlight", in: activeNamespace)
                 }
+                // Agent 状态的容器装饰画在内容之下；前台标识是贴边一侧的竖胶囊，呼吸条让到另一侧。
+                // 左下角有槽位序号：呼吸竖条贴着图标顶端对齐，够不到序号
+                AgentWorkStateDecoration(
+                    state: agentSignals.signal(for: app.bundleIdentifier)?.state,
+                    isFrontmost: metrics.isFrontmost,
+                    cornerRadius: 10,
+                    pulseEdge: waitingPulseEdge,
+                    pulseTopInset: waitingPulseTopInset,
+                    pulseHeight: waitingPulseHeight,
+                    lineEdge: .bottom
+                )
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        // 底色本身就是圆角矩形，不再对内容整体 clipShape：探到图标外面的未读角标不能被切掉一角
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(metrics.isFrontmost ? .clear : baseTileBorderColor, lineWidth: 0.8)
+                .strokeBorder(
+                    metrics.isFrontmost && !isQuickSwitchTarget ? .clear : baseTileBorderColor,
+                    lineWidth: isQuickSwitchTarget ? 1.8 : 0.8
+                )
         )
     }
 
     @ViewBuilder
     private var tileContextMenu: some View {
         Button("切换到前台并铺满剩余区域", action: onSelect)
+        if unreadMailCount > 0 {
+            Button("查看该应用的待处理协作", action: onShowUnreadMail)
+        }
         Menu("与当前应用并排分屏") {
             ForEach(SplitRatio.allCases, id: \.self) { ratio in
                 Button("并排分屏（\(ratio.label)）") {
@@ -1601,6 +1853,9 @@ private struct CompactEdgeAppTile: View {
                     }
                 }
             }
+        }
+        if let enableSignals = agentSignals.enableAction(for: app.bundleIdentifier) {
+            Button("开启工作状态灯…", action: enableSignals)
         }
         if metrics.isRunning {
             Divider()
@@ -1628,9 +1883,15 @@ private struct CompactEdgeAppTile: View {
 // MARK: - Full Vertical App Card (Expanded Left/Right & Popover)
 
 private struct MonitorAppCard: View {
+    @Environment(\.agentSignalContext) private var agentSignals
+    @Environment(\.quickSwitchTargetID) private var quickSwitchTargetID
+
     let app: ManagedApp
     let metrics: AppMetrics
     let slotBadge: String?
+    let unreadMailCount: Int
+    /// 右键「查看该应用的待处理协作」：打开邮局并定位到这个应用绑定的角色。
+    let onShowUnreadMail: () -> Void
     let isKeyboardSelected: Bool
     let isNarrow: Bool
     let isInSplitPair: Bool
@@ -1673,6 +1934,11 @@ private struct MonitorAppCard: View {
         metrics.spaceStatus == .onOtherSpace || metrics.spaceStatus == .inNativeFullScreen
     }
 
+    /// 方向键快速切换预览态里正在高亮的应用。
+    private var isQuickSwitchTarget: Bool {
+        quickSwitchTargetID == app.bundleIdentifier
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             mainButtonContent
@@ -1693,12 +1959,23 @@ private struct MonitorAppCard: View {
                         )
                         .matchedGeometryEffect(id: "activeAppHighlight", in: activeNamespace)
                 }
+                // Agent 状态的容器装饰画在内容之下；前台时左侧被前台蓝条占着，呼吸条让到右侧
+                AgentWorkStateDecoration(
+                    state: agentSignals.signal(for: app.bundleIdentifier)?.state,
+                    isFrontmost: metrics.isFrontmost,
+                    cornerRadius: 10,
+                    pulseEdge: metrics.isFrontmost ? .trailing : .leading,
+                    lineEdge: .bottom
+                )
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(metrics.isFrontmost ? .clear : borderColor, lineWidth: isKeyboardSelected ? 1.2 : 0.8)
+                .strokeBorder(
+                    metrics.isFrontmost && !isQuickSwitchTarget ? .clear : borderColor,
+                    lineWidth: isQuickSwitchTarget ? 1.8 : (isKeyboardSelected ? 1.2 : 0.8)
+                )
         )
         .overlay(alignment: .leading) {
             if metrics.isFrontmost {
@@ -1713,19 +1990,31 @@ private struct MonitorAppCard: View {
             withAnimation(.easeInOut(duration: 0.12)) {
                 isHovered = hovering
             }
-            if !hovering {
+            if hovering && unreadMailCount > 0 {
+                onTooltip(HoverTooltipInfo(
+                    title: app.name,
+                    detail: "有 \(unreadMailCount) 条待处理的协作动态",
+                    agentSignal: agentSignals.signal(for: app.bundleIdentifier)
+                ))
+            } else if !hovering {
                 onTooltip(nil)
             }
         }
         .contextMenu {
             contextMenuContent
+                .environment(\.agentSignalContext, agentSignals)
         }
+        // 预览高亮在条目之间淡入淡出地移动（预览结束时状态清空，同一个修饰符让描边随即消失，不拖尾）
+        .animation(.easeOut(duration: 0.12), value: isQuickSwitchTarget)
         .appReorderable(app, link: reorder)
     }
 
     @ViewBuilder
     private var contextMenuContent: some View {
         Button("切换到前台并铺满剩余区域", action: onSelect)
+        if unreadMailCount > 0 {
+            Button("查看该应用的待处理协作", action: onShowUnreadMail)
+        }
         Menu("与当前应用并排分屏") {
             ForEach(SplitRatio.allCases, id: \.self) { ratio in
                 Button("并排分屏（\(ratio.label)）") {
@@ -1746,6 +2035,9 @@ private struct MonitorAppCard: View {
                     }
                 }
             }
+        }
+        if let enableSignals = agentSignals.enableAction(for: app.bundleIdentifier) {
+            Button("开启工作状态灯…", action: enableSignals)
         }
         if metrics.isRunning {
             Divider()
@@ -1780,19 +2072,18 @@ private struct MonitorAppCard: View {
         .buttonStyle(StageBarTactileButtonStyle())
     }
 
+    /// 展开态卡片右侧已有快捷键标识，图标左下角不再重复槽位序号。
     private var appIconWithDot: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Image(nsImage: app.icon)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: isNarrow ? 28 : 32, height: isNarrow ? 28 : 32)
-                .opacity(metrics.isRunning ? 1.0 : 0.55)
-
-            Circle()
-                .fill(metrics.isRunning ? (isOffSpace ? Color.statusOrange : Color.statusGreen) : Color.gray.opacity(0.45))
-                .frame(width: 7.5, height: 7.5)
-                .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1.1))
-        }
+        StageAppIconBadgeView(
+            bundleID: app.bundleIdentifier,
+            icon: app.icon,
+            size: isNarrow ? 28 : 32,
+            isRunning: metrics.isRunning,
+            unreadMailCount: unreadMailCount,
+            statusDotDiameter: 7.5,
+            // 图标右边紧跟着标题：未读角标横向只探出一点，不压标题的第一个字
+            unreadBadgeProtrusion: CGSize(width: 0.15, height: 0.5)
+        )
     }
 
     private var appMetricsColumn: some View {
@@ -1812,6 +2103,10 @@ private struct MonitorAppCard: View {
 
             if !isNarrow {
                 statusBadge
+            }
+
+            if let signal = agentSignals.signal(for: app.bundleIdentifier) {
+                AgentStatePill(state: signal.state)
             }
 
             Spacer(minLength: 2)
@@ -1964,6 +2259,7 @@ private struct MonitorAppCard: View {
     }
 
     private var cardBackground: Color {
+        if isQuickSwitchTarget { return Color.accentColor.opacity(0.24) }
         if isKeyboardSelected { return Color.accentColor.opacity(0.20) }
         if isInSplitPair && !metrics.isFrontmost { return Color.accentColor.opacity(0.09) }
         if isHovered { return Color.primary.opacity(0.10) }
@@ -1971,6 +2267,7 @@ private struct MonitorAppCard: View {
     }
 
     private var borderColor: Color {
+        if isQuickSwitchTarget { return Color.accentColor }
         if isKeyboardSelected { return Color.accentColor.opacity(0.8) }
         if isInSplitPair { return Color.accentColor.opacity(0.55) }
         if isOverMemoryThreshold { return Color.statusRed.opacity(0.55) }

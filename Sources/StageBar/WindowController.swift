@@ -360,10 +360,10 @@ final class WindowController {
 
     // MARK: - Unmanaged App Space Details（后台队列执行）
 
-    /// AX 细节探测时每个元素的单独超时（秒）。只作用于本次创建的元素，不改变受管应用使用的全局默认值。
-    nonisolated private static let axProbeTimeout: Float = 1.0
+    /// AX 单次调用的超时（秒）：受管与未接管应用统一使用，避免某个卡死的应用拖住整个 StageBar 界面。
+    nonisolated private static let axProbeTimeout: Float = 0.5
 
-    /// 读取「是否处于原生全屏 / 标准窗口是否全部最小化」，用于把未接管应用的状态细化成
+    /// 读取「是否处于原生全屏 / 标准窗口是否全部最小化」，用于把窗口列表分类细化成
     /// `.inNativeFullScreen` 或 `.hiddenOrNoWindow`。**必须在后台队列调用**：卡死的应用会让 AX 调用阻塞到超时，
     /// 放进主线程的轮询会拖垮整个界面。未授权辅助功能时直接返回空结果。
     nonisolated static func axSpaceDetails(for targets: [(bundleID: String, pid: pid_t)]) -> [String: UnmanagedSpaceDetail] {
@@ -555,10 +555,12 @@ final class WindowController {
     private static func hasNativeFullScreenWindow(for instances: [NSRunningApplication]) -> Bool {
         for app in instances {
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appElement, axProbeTimeout)
             var windowsRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
                   let windows = windowsRef as? [AXUIElement] else { continue }
             for win in windows {
+                AXUIElementSetMessagingTimeout(win, axProbeTimeout)
                 var fsRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsRef) == .success,
                    let isFS = fsRef as? Bool, isFS {
@@ -573,10 +575,13 @@ final class WindowController {
         var foundStandard = false
         for app in instances {
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appElement, axProbeTimeout)
             var windowsRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
                   let windows = windowsRef as? [AXUIElement] else { continue }
-            for win in windows where isStandardWindow(win) {
+            for win in windows {
+                AXUIElementSetMessagingTimeout(win, axProbeTimeout)
+                guard isStandardWindow(win) else { continue }
                 foundStandard = true
                 if !isMinimized(win) {
                     return false
@@ -593,7 +598,9 @@ final class WindowController {
 
         for app in ordered {
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appElement, axProbeTimeout)
             guard let win = findTargetWindow(for: appElement) else { continue }
+            AXUIElementSetMessagingTimeout(win, axProbeTimeout)
 
             var fsRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsRef) == .success,
@@ -614,10 +621,12 @@ final class WindowController {
     private static func exitNativeFullScreen(for instances: [NSRunningApplication]) {
         for app in instances {
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appElement, axProbeTimeout)
             var windowsRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
                   let windows = windowsRef as? [AXUIElement] else { continue }
             for win in windows {
+                AXUIElementSetMessagingTimeout(win, axProbeTimeout)
                 var fsRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsRef) == .success,
                    let isFS = fsRef as? Bool, isFS {
@@ -629,6 +638,7 @@ final class WindowController {
     }
 
     private static func setWindowFrame(_ window: AXUIElement, to appKitRect: NSRect) {
+        AXUIElementSetMessagingTimeout(window, axProbeTimeout)
         if isMinimized(window) {
             AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
@@ -656,23 +666,29 @@ final class WindowController {
     private static func unminimizeIfPossible(for instances: [NSRunningApplication]) {
         for app in instances {
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appElement, axProbeTimeout)
             var windowsRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
                   let windows = windowsRef as? [AXUIElement] else { continue }
-            for win in windows where isMinimized(win) {
-                AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-                return
+            for win in windows {
+                AXUIElementSetMessagingTimeout(win, axProbeTimeout)
+                if isMinimized(win) {
+                    AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                    return
+                }
             }
         }
     }
 
     private static func findTargetWindow(for appElement: AXUIElement) -> AXUIElement? {
+        AXUIElementSetMessagingTimeout(appElement, axProbeTimeout)
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
            let focused = focusedRef,
            CFGetTypeID(focused) == AXUIElementGetTypeID() {
             let win = focused as! AXUIElement
+            AXUIElementSetMessagingTimeout(win, axProbeTimeout)
             if isStandardWindow(win) { return win }
         }
 
@@ -681,12 +697,16 @@ final class WindowController {
            let main = mainRef,
            CFGetTypeID(main) == AXUIElementGetTypeID() {
             let win = main as! AXUIElement
+            AXUIElementSetMessagingTimeout(win, axProbeTimeout)
             if isStandardWindow(win) { return win }
         }
 
         var windowsRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
            let windows = windowsRef as? [AXUIElement] {
+            for win in windows {
+                AXUIElementSetMessagingTimeout(win, axProbeTimeout)
+            }
             let standards = windows.filter { isStandardWindow($0) }
             if let visible = standards.first(where: { !isMinimized($0) }) { return visible }
             return standards.first ?? windows.first

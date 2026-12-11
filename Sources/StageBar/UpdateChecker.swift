@@ -13,8 +13,8 @@ struct UpdateInfo: Equatable {
     /// Release 正文（已去除首尾空白）。
     let releaseNotes: String?
 
-    /// Release 带有 ZIP 产物才能应用内更新。
-    var canAutoUpdate: Bool { zipDownloadURL != nil }
+    /// Release 同时带有 ZIP 产物与 SHA256SUMS.txt 才能应用内更新（fail-closed）。
+    var canAutoUpdate: Bool { zipDownloadURL != nil && checksumsURL != nil }
 
     /// 与 `package_release.sh` / `release.yml` 约定的产物文件名（tag 带前缀 v）。
     static func zipAssetName(forTagName tagName: String) -> String {
@@ -250,11 +250,13 @@ final class UpdateChecker: ObservableObject {
             }
             state = info.map { .available($0) } ?? .upToDate
         } catch {
-            // 自动检查失败保持静默（若之前已经发现新版本则继续保留提示）；手动检查才向用户展示原因
-            if manual {
+            // 无论手动还是自动检查，失败时若此前已发现新版本则还原 previousState，不盖掉「立即更新」提示
+            if isAvailable(previousState) {
+                state = previousState
+            } else if manual {
                 state = .failed("无法完成检查：\(error.localizedDescription)")
             } else {
-                state = isAvailable(previousState) ? previousState : .idle
+                state = .idle
             }
         }
     }

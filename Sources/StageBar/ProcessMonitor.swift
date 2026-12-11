@@ -17,6 +17,8 @@ final class ProcessMonitor: @unchecked Sendable {
     }
 
     private var previousCpuSamples: [pid_t: CpuSample] = [:]
+    /// 独立的 ACP 子进程 CPU 基线：避免与 `sample()` 共用同一份字典导致紧接着调用时 dt ≈ 0、CPU 恒为 0%。
+    private var previousSubprocessCpuSamples: [pid_t: CpuSample] = [:]
     private let timebaseNumer: UInt64
     private let timebaseDenom: UInt64
 
@@ -154,6 +156,7 @@ final class ProcessMonitor: @unchecked Sendable {
             }
         }
 
+        var nextSubprocessSamples: [pid_t: CpuSample] = [:]
         var output: [pid_t: (UInt64, Double)] = [:]
         for root in rootPIDs {
             var matched = Set<pid_t>([root])
@@ -173,7 +176,8 @@ final class ProcessMonitor: @unchecked Sendable {
             for pid in matched {
                 if let snap = procByPid[pid] {
                     totalMem &+= snap.memoryBytes
-                    if let prev = previousCpuSamples[pid] {
+                    nextSubprocessSamples[pid] = CpuSample(totalTimeNs: snap.totalCpuTimeNs, timestamp: now)
+                    if let prev = previousSubprocessCpuSamples[pid] {
                         let dt = now - prev.timestamp
                         if dt > 0.1 && snap.totalCpuTimeNs >= prev.totalTimeNs {
                             let deltaSec = Double(snap.totalCpuTimeNs - prev.totalTimeNs) / 1_000_000_000.0
@@ -184,6 +188,7 @@ final class ProcessMonitor: @unchecked Sendable {
             }
             output[root] = (totalMem, totalCpu)
         }
+        previousSubprocessCpuSamples = nextSubprocessSamples
 
         return output
     }
@@ -192,10 +197,19 @@ final class ProcessMonitor: @unchecked Sendable {
         let estimatedCount = proc_listallpids(nil, 0)
         guard estimatedCount > 0 else { return [] }
 
-        let capacity = Int(estimatedCount) + 64
-        var pids = [pid_t](repeating: 0, count: capacity)
-        let bufferSize = Int32(capacity * MemoryLayout<pid_t>.stride)
-        let actualCount = proc_listallpids(&pids, bufferSize)
+        var capacity = max(256, Int(estimatedCount) + 256)
+        var pids: [pid_t] = []
+        var actualCount: Int32 = 0
+        for attempt in 0..<3 {
+            pids = [pid_t](repeating: 0, count: capacity)
+            let bufferSize = Int32(capacity * MemoryLayout<pid_t>.stride)
+            actualCount = proc_listallpids(&pids, bufferSize)
+            if actualCount <= 0 { return [] }
+            if Int(actualCount) < capacity || attempt == 2 {
+                break
+            }
+            capacity *= 2
+        }
         guard actualCount > 0 else { return [] }
 
         let count = min(Int(actualCount), capacity)

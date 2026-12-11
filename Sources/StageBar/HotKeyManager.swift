@@ -35,6 +35,29 @@ extension HotKeyModifierScheme {
     }
 }
 
+extension ArrowQuickSwitchScheme {
+    /// Carbon 修饰键位掩码。
+    var carbonModifiers: UInt32 {
+        switch self {
+        case .off: return 0
+        case .shiftOption: return UInt32(shiftKey | optionKey)
+        case .controlOption: return UInt32(controlKey | optionKey)
+        }
+    }
+}
+
+extension ArrowKey {
+    /// macOS 虚拟键码。
+    var keyCode: UInt32 {
+        switch self {
+        case .left: return UInt32(kVK_LeftArrow)
+        case .right: return UInt32(kVK_RightArrow)
+        case .up: return UInt32(kVK_UpArrow)
+        case .down: return UInt32(kVK_DownArrow)
+        }
+    }
+}
+
 final class HotKeyManager {
     static let shared = HotKeyManager()
 
@@ -46,9 +69,18 @@ final class HotKeyManager {
     private var eventHandler: EventHandlerRef?
     private var onSelectSlot: ((Int) -> Void)?
     private var onToggleSidebar: (() -> Void)?
+    private var onArrowQuickSwitch: ((ArrowKey) -> Void)?
+    private var onArrowQuickSwitchCancel: (() -> Void)?
 
     private static let signature: OSType = 0x53544252 // 'STBR'
     private static let toggleSlotID: UInt32 = 99
+    /// 方向键快速切换的热键 ID 段，避开槽位 1 ~ 9 与呼出键 99；顺序与 `ArrowKey.allCases` 一致。
+    private static let arrowQuickSwitchBaseID: UInt32 = 200
+    private static let arrowQuickSwitchCancelID = arrowQuickSwitchBaseID + UInt32(ArrowKey.allCases.count)
+
+    private static var arrowQuickSwitchIDs: Range<UInt32> {
+        arrowQuickSwitchBaseID ..< arrowQuickSwitchCancelID
+    }
 
     // macOS virtual key codes for ANSI 1...9
     private static let numberKeyCodes: [UInt32] = [
@@ -69,22 +101,33 @@ final class HotKeyManager {
     func configure(
         scheme: HotKeyModifierScheme,
         toggleEnabled: Bool,
+        arrowQuickSwitch: ArrowQuickSwitchScheme,
         onSelectSlot: @escaping (Int) -> Void,
-        onToggleSidebar: @escaping () -> Void
+        onToggleSidebar: @escaping () -> Void,
+        onArrowQuickSwitch: @escaping (ArrowKey) -> Void,
+        onArrowQuickSwitchCancel: @escaping () -> Void
     ) {
         self.onSelectSlot = onSelectSlot
         self.onToggleSidebar = onToggleSidebar
-        apply(scheme: scheme, toggleEnabled: toggleEnabled)
+        self.onArrowQuickSwitch = onArrowQuickSwitch
+        self.onArrowQuickSwitchCancel = onArrowQuickSwitchCancel
+        apply(scheme: scheme, toggleEnabled: toggleEnabled, arrowQuickSwitch: arrowQuickSwitch)
     }
 
     /// 热更新快捷键方案：注销旧 HotKey，再按新方案重新注册（回调保持不变）。
-    func apply(scheme: HotKeyModifierScheme, toggleEnabled: Bool) {
+    /// 方向键快速切换与槽位 / 呼出快捷键的方案相互独立，任何一组开着都需要注册。
+    func apply(
+        scheme: HotKeyModifierScheme,
+        toggleEnabled: Bool,
+        arrowQuickSwitch: ArrowQuickSwitchScheme
+    ) {
         unregisterAll()
         failedHotKeys = []
 
         let wantsSlots = scheme != .disabled
         let wantsToggle = toggleEnabled && scheme != .disabled
-        guard wantsSlots || wantsToggle else { return }
+        let wantsArrows = arrowQuickSwitch != .off
+        guard wantsSlots || wantsToggle || wantsArrows else { return }
 
         installEventHandler()
 
@@ -108,6 +151,25 @@ final class HotKeyManager {
                 modifiers: scheme.carbonModifiers,
                 id: Self.toggleSlotID,
                 label: scheme.toggleBadge ?? "`"
+            )
+        }
+
+        // 修饰键 + 方向键 → 快速切换预览；修饰键 + Esc → 取消预览。
+        // 方向键本身被热键吃掉，不会再传给前台应用（所以 `⇧⌥ + ←/→` 在编辑器里会失效，设置里可以换方案）。
+        if wantsArrows {
+            for (offset, key) in ArrowKey.allCases.enumerated() {
+                register(
+                    keyCode: key.keyCode,
+                    modifiers: arrowQuickSwitch.carbonModifiers,
+                    id: Self.arrowQuickSwitchBaseID + UInt32(offset),
+                    label: "\(arrowQuickSwitch.symbol)\(key.symbol)"
+                )
+            }
+            register(
+                keyCode: UInt32(kVK_Escape),
+                modifiers: arrowQuickSwitch.carbonModifiers,
+                id: Self.arrowQuickSwitchCancelID,
+                label: "\(arrowQuickSwitch.symbol)Esc"
             )
         }
     }
@@ -140,6 +202,11 @@ final class HotKeyManager {
                     HotKeyManager.shared.onToggleSidebar?()
                 } else if id >= 1 && id <= 9 {
                     HotKeyManager.shared.onSelectSlot?(Int(id - 1))
+                } else if id == HotKeyManager.arrowQuickSwitchCancelID {
+                    HotKeyManager.shared.onArrowQuickSwitchCancel?()
+                } else if HotKeyManager.arrowQuickSwitchIDs.contains(id),
+                          let key = ArrowKey(rawValue: Int(id - HotKeyManager.arrowQuickSwitchBaseID)) {
+                    HotKeyManager.shared.onArrowQuickSwitch?(key)
                 }
             }
             return noErr
