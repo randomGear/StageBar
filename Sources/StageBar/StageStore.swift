@@ -6,6 +6,28 @@ import OSLog
 /// Agent 池同步失败的日志。全局常量：后台队列的闭包要用，挂在 `@MainActor` 类型上会报隔离警告。
 private let agentPoolLogger = Logger(subsystem: "com.stagebar.app", category: "AgentPool")
 
+/// 供 `HeadlessACPRunner` 的 `runnerQueue` 无锁竞争地读取 `@MainActor` 上的 `isACPWorkspaceVisible` 实时快照。
+private final class LockedBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ initial: Bool) {
+        self.value = initial
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ next: Bool) {
+        lock.lock()
+        value = next
+        lock.unlock()
+    }
+}
+
 @MainActor
 final class StageStore: ObservableObject {
     @Published var managedApps: [ManagedApp] = []
@@ -20,7 +42,12 @@ final class StageStore: ObservableObject {
     @Published var spaceStatusByBundleID: [String: AppSpaceStatus] = [:]
     @Published var acpSessions: [ACPSessionController] = []
     @Published var activeACPSessionID: String? = nil
-    @Published var isACPWorkspaceVisible: Bool = false
+    private let acpWorkspaceVisibleBox = LockedBoolBox(false)
+    private var isCollabWindowOpen: Bool = false
+    private var activeCollabWindowMode: MailWindowMode = .board
+    @Published var isACPWorkspaceVisible: Bool = false {
+        didSet { acpWorkspaceVisibleBox.set(isACPWorkspaceVisible) }
+    }
     @Published var isACPExpanded: Bool
     @Published var focusMode: Bool
     @Published var sameSpaceMode: Bool
@@ -36,6 +63,7 @@ final class StageStore: ObservableObject {
     @Published var launchAtLogin: LoginItemStatus = .disabled
     @Published var launchAtLoginMessage: String? = nil
     @Published var acpDefaultDirectory: String
+    @Published var defaultACPPermissionPolicy: HeadlessPermissionPolicy
     @Published var showACPEntry: Bool
     @Published var agentMCPEnabled: Bool
     @Published var agentMCPPort: Int
@@ -49,49 +77,34 @@ final class StageStore: ObservableObject {
     }
     /// 等待邮局窗口处理的定位请求。每次都是新值（带 nonce），同一个定位连点两次也会各触发一次。
     @Published private(set) var pendingMailFocus: MailFocusRequest?
+    /// 供统一协作台窗口响应外部切换视图请求（如 `⌥1` / `start_project_roles` 直达 `.acp`）。
+    @Published var pendingMailWindowMode: MailWindowMode? = nil
+    /// ACP 实例列表或待审批数量变更时的轻量脉冲（供协作台顶栏实时刷新徽章，避免观察整个 StageStore）。
+    @Published private(set) var acpOverviewTick: UInt64 = 0
     /// 邮局里每有一次写入就加一。任务看板靠它知道该重新读任务、事件和 Agent 池了——
     /// 快照（`mailProjects`）只在内容真变了的时候才发布，带不动的变化（同一个数的增减、只调依赖）靠它补上。
     @Published private(set) var agentCollaborationTick: UInt64 = 0
     /// 「AI 协作」速览浮层里选中的项目；nil 或项目已不存在时取默认项目（见 `agentOverviewProject`）。
     @Published var agentOverviewProjectID: String?
-    /// 「去处理」：切到收件角色关联的 App，把处理指令填进输入框。系统接口都在它身上，离线验证时换成假的。
-    let mailDispatch: AgentMailDispatchService
-    /// 「去处理」填入之后自动回车发送。
-    @Published var agentMailAutoSubmit: Bool {
+    /// Owner 新收件与 ACP 待审批系统提示音开关（默认开启）。
+    @Published var collaborationSoundEnabled: Bool {
         didSet {
-            AppStorage.saveAgentMailAutoSubmit(agentMailAutoSubmit)
-            mailDispatch.autoSubmitEnabled = agentMailAutoSubmit
+            AppStorage.saveCollaborationSoundEnabled(collaborationSoundEnabled)
         }
     }
-    /// 单窗口多对话的 App 里看不出当前对话属于哪个项目时，「去处理」照样直接填入（默认关）。
-    @Published var agentMailSingleWindowDirectFill: Bool {
-        didSet {
-            AppStorage.saveAgentMailSingleWindowDirectFill(agentMailSingleWindowDirectFill)
-            mailDispatch.singleWindowDirectFill = agentMailSingleWindowDirectFill
-        }
-    }
-    /// 「去处理」按哪个键提交，按 App 覆盖（键是 Bundle ID）。没覆盖的用画像里的默认键。
-    @Published var agentMailSubmitKeyOverrides: [String: AgentSubmitKey] = [:] {
-        didSet {
-            var raw: [String: String] = [:]
-            for (bundleID, key) in agentMailSubmitKeyOverrides { raw[bundleID] = key.rawValue }
-            AppStorage.saveAgentMailSubmitKeyOverrides(raw)
-            mailDispatch.submitKeyOverrides = agentMailSubmitKeyOverrides
-        }
-    }
-    /// 设置页「按 App 改提交键」里选中的 App；只是界面状态，不保存。
-    @Published var mailDispatchSubmitKeyApp: String?
     @Published private(set) var agentMCPConfigStates: [SupportedAgentKind: AgentMCPConfigInstaller.SetupState] = [:]
+    @Published private(set) var agentPoolRecords: [AgentRecord] = []
+    @Published private(set) var allAgentPoolRecords: [AgentRecord] = []
+    /// 第 1 层（本机 ACP CLI 环境只读扫描，不自动写库）
+    @Published private(set) var discoveredACPCatalog: [DiscoveredACPCatalogItem] = []
+    @Published private(set) var verifyingAgentIDs: Set<String> = []
+    @Published private(set) var agentVerificationReports: [String: AgentConnectivityReport] = [:]
+    /// 各 ACP Agent 实时探测到的可用模型与模式缓存（供设置页选默认模型与工作台展示）。
+    @Published private(set) var cachedModelsByAgentID: [String: ACPSessionModelCatalog] = [:]
+    @Published private(set) var fetchingModelsAgentIDs: Set<String> = []
     @Published var disabledACPMailAgentIDs: Set<String>
     @Published var isPinned: Bool = false
-    @Published var frontmostBundleID: String? {
-        didSet {
-            // 用户已经切到这个应用：它的「刚刚完成」不用再亮到超时
-            if frontmostBundleID != oldValue, let bundleID = frontmostBundleID {
-                agentSignalMonitor.clearJustFinished(bundleID: bundleID)
-            }
-        }
-    }
+    @Published var frontmostBundleID: String?
     @Published var searchText: String = ""
     @Published var selectedIndex: Int = 0
     @Published var recentSpaceSwitchWarning: String? = nil
@@ -120,6 +133,8 @@ final class StageStore: ObservableObject {
     private var agentMCPServer: AgentMCPServer?
     private let mailRefreshQueue = DispatchQueue(label: "com.stagebar.mail.refresh", qos: .userInitiated)
     private var mailSnapshotGeneration: UInt64 = 0
+    private var hasLoadedInitialMailSnapshot = false
+    private var lastCollaborationSoundAt: Date = .distantPast
 
     private let processMonitor = ProcessMonitor()
     private let monitorQueue = DispatchQueue(label: "com.stagebar.monitor", qos: .utility)
@@ -133,6 +148,10 @@ final class StageStore: ObservableObject {
     private var dismissedMemoryAlertPID: [String: pid_t] = [:]
 
     private var knownOnCurrentSpaceBundleIDs = Set<String>()
+    /// 记录已处于「铺满剩余工作区」托管态的应用 Bundle ID（含右键「切换到前台并铺满剩余区域」或自动铺满进入的窗口）：
+    /// 即使之后用户临时关掉了全局自动铺满开关，已贴合工作区的窗口在切换精简/列表模式时仍会跟随侧边栏自动伸缩。
+    private var workspaceFittedBundleIDs = Set<String>()
+    private var dockResizeRefitGeneration: UInt64 = 0
     private var lastStageBarSwitch: (appName: String, timestamp: Date)? = nil
     private var warningClearWorkItem: DispatchWorkItem? = nil
 
@@ -173,18 +192,12 @@ final class StageStore: ObservableObject {
         self.arrowQuickSwitchScheme = AppStorage.loadArrowQuickSwitchScheme()
         self.showSlotNumberBadge = AppStorage.loadShowSlotNumberBadge()
         self.acpDefaultDirectory = AppStorage.loadACPDefaultDirectory()
+        self.defaultACPPermissionPolicy = AppStorage.loadDefaultACPPermissionPolicy()
         self.showACPEntry = AppStorage.loadShowACPEntry()
         self.agentMCPEnabled = AppStorage.loadAgentMCPEnabled()
         self.agentMCPPort = AppStorage.loadAgentMCPPort()
         self.mailListViewMode = AppStorage.loadAgentMailViewMode()
-        self.agentMailAutoSubmit = AppStorage.loadAgentMailAutoSubmit()
-        self.agentMailSingleWindowDirectFill = AppStorage.loadAgentMailSingleWindowDirectFill()
-        var loadedSubmitKeys: [String: AgentSubmitKey] = [:]
-        for (bundleID, raw) in AppStorage.loadAgentMailSubmitKeyOverrides() {
-            if let key = AgentSubmitKey(rawValue: raw) { loadedSubmitKeys[bundleID] = key }
-        }
-        self.agentMailSubmitKeyOverrides = loadedSubmitKeys
-        self.mailDispatch = AgentMailDispatchService()
+        self.collaborationSoundEnabled = AppStorage.loadCollaborationSoundEnabled()
         self.disabledACPMailAgentIDs = AppStorage.loadDisabledACPMailAgents()
         self.ignoredRunningAppIDs = AppStorage.loadIgnoredRunningApps()
         self.showRunningDrawerEntry = AppStorage.loadShowRunningDrawerEntry()
@@ -199,24 +212,12 @@ final class StageStore: ObservableObject {
             self.lastActiveNonSelfBundleID = front
         }
 
-        // 「去处理」里「角色没关联 App 时让用户选一个」要用的两样东西
-        var dispatchEnvironment = mailDispatch.environment
-        dispatchEnvironment.bindingCandidates = { [weak self] in self?.mailBindingCandidates ?? [] }
-        dispatchEnvironment.bindRole = { [weak self] projectID, role, bundleID in
-            guard let self else { return }
-            try self.setMailRoleBinding(projectID: projectID, role: role, bundleID: bundleID)
-        }
-        mailDispatch.environment = dispatchEnvironment
-        mailDispatch.autoSubmitEnabled = agentMailAutoSubmit
-        mailDispatch.submitKeyOverrides = agentMailSubmitKeyOverrides
-        mailDispatch.singleWindowDirectFill = agentMailSingleWindowDirectFill
-
         setupWorkspaceObservers()
         refreshSpaceStatuses()
         guard startsBackgroundServices else { return }
         rescanACPAgents()
         startMonitoring()
-        setupAgentSignals()
+        refreshAgentApps()
         setupAgentMail()
     }
 
@@ -253,8 +254,15 @@ final class StageStore: ObservableObject {
         }
     }
 
+    /// 第 2 层「我的 Agent Pool」中所有启用且非归档的 ACP 模板（供按项目新建多实例与配置使用）。
+    var availableACPPoolTemplates: [AgentRecord] {
+        agentPoolRecords
+            .filter { $0.channelType == .acp && !$0.commandPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
     var hasACPSlot: Bool {
-        showACPEntry && !acpSessions.isEmpty
+        showACPEntry && (!acpSessions.isEmpty || !availableACPPoolTemplates.isEmpty)
     }
 
     var activeACPSession: ACPSessionController? {
@@ -265,7 +273,7 @@ final class StageStore: ObservableObject {
     }
 
     var aggregateACPState: ACPAgentRunState {
-        if acpSessions.contains(where: { $0.runState == .needsApproval }) { return .needsApproval }
+        if acpSessions.contains(where: { $0.isAwaitingApproval }) { return .needsApproval }
         if acpSessions.contains(where: { $0.runState == .thinking }) { return .thinking }
         if acpSessions.contains(where: { $0.runState == .connecting }) { return .connecting }
         if acpSessions.contains(where: { $0.runState == .ready }) { return .ready }
@@ -278,17 +286,47 @@ final class StageStore: ObservableObject {
         return .disconnected
     }
 
+    /// 停靠栏「ACP 工作台」仅展示正在运行或需人工介入（待审批 / 异常）的实例，不展示空闲实例避免刷屏。
+    var runningSidebarACPSessions: [ACPSessionController] {
+        _ = acpOverviewTick
+        return acpSessions.filter { session in
+            if session.pendingPermission != nil { return true }
+            switch session.runState {
+            case .connecting, .thinking, .needsApproval, .error:
+                return true
+            case .ready, .disconnected:
+                return false
+            }
+        }
+    }
+
     var acpApprovalCount: Int {
-        acpSessions.filter { $0.runState == .needsApproval }.count
+        _ = acpOverviewTick
+        return acpSessions.filter { $0.runState == .needsApproval || $0.pendingPermission != nil }.count
     }
 
     var acpTotalMemoryBytes: UInt64 {
         acpSessions.reduce(0) { $0 &+ $1.memoryBytes }
     }
 
+    var acpRunningMemoryBytes: UInt64 {
+        runningSidebarACPSessions.reduce(0) { $0 &+ $1.memoryBytes }
+    }
+
+    var acpRunningCompactMemory: String {
+        let bytes = acpRunningMemoryBytes
+        guard bytes > 0 else { return "" }
+        let gb = Double(bytes) / (1024.0 * 1024.0 * 1024.0)
+        if gb >= 1.0 { return String(format: "%.1fG", gb) }
+        let mb = Double(bytes) / (1024.0 * 1024.0)
+        return String(format: "%.0fM", max(1, mb))
+    }
+
     var acpCompactMemory: String {
         let bytes = acpTotalMemoryBytes
-        guard bytes > 0 else { return "\(acpSessions.count)代理" }
+        guard bytes > 0 else {
+            return acpSessions.isEmpty ? "ACP" : "\(acpSessions.count)实例"
+        }
         let gb = Double(bytes) / (1024.0 * 1024.0 * 1024.0)
         if gb >= 1.0 { return String(format: "%.1fG", gb) }
         let mb = Double(bytes) / (1024.0 * 1024.0)
@@ -420,10 +458,24 @@ final class StageStore: ObservableObject {
         }
     }
 
+    /// 右键「切换到前台并铺满剩余区域」：显式开启/进入铺满模式，将目标应用切到前台并立即贴合剩余工作区，
+    /// 后续在精简模式与列表模式之间切换时也会持续跟随侧边栏宽度自动伸缩。
+    func selectAppAndFillWorkspace(_ app: ManagedApp) {
+        if !sameSpaceMode {
+            sameSpaceMode = true
+            AppStorage.saveSameSpaceMode(true)
+        }
+        workspaceFittedBundleIDs.insert(app.bundleIdentifier)
+        selectApp(app)
+    }
+
     func selectApp(_ app: ManagedApp) {
         onTooltipChanged?(nil)
         activeSplitPair = nil
         lastStageBarSwitch = (app.name, Date())
+        if sameSpaceMode {
+            workspaceFittedBundleIDs.insert(app.bundleIdentifier)
+        }
         if focusMode && isACPWorkspaceVisible {
             onHideACPWorkspace?()
         }
@@ -498,6 +550,8 @@ final class StageStore: ObservableObject {
             rightBundleID: app.bundleIdentifier,
             ratio: chosenRatio
         )
+        workspaceFittedBundleIDs.insert(partnerID)
+        workspaceFittedBundleIDs.insert(app.bundleIdentifier)
         lastStageBarSwitch = (app.name, Date())
 
         WindowController.splitSideBySide(
@@ -844,53 +898,580 @@ final class StageStore: ObservableObject {
         return FileManager.default.fileExists(atPath: workspace) ? workspace : NSHomeDirectory()
     }
 
-    func rescanACPAgents() {
-        let defaultCWD = resolvedACPWorkingDirectory
+    /// 第 1 层只读扫描：刷新本机支持的 ACP CLI 工具定位结果，**不自动写入** Agent Pool。
+    func rescanLocalCatalog() {
+        discoveredACPCatalog = ACPDiscovery.scanACPCatalog()
+    }
 
-        let discovered = ACPDiscovery.scanLocalAgents()
-        let existingByID = Dictionary(uniqueKeysWithValues: acpSessions.map { ($0.id, $0) })
+    /// 规范化某个 ACP Agent Pool 记录对应的 MCP 注入开关偏好键（`acp:claude-code-acp` → `claude-code-acp`）。
+    func acpMCPPreferenceKey(forPoolAgentID poolAgentID: String) -> String {
+        poolAgentID.hasPrefix(AgentID.acpPrefix)
+            ? String(poolAgentID.dropFirst(AgentID.acpPrefix.count))
+            : poolAgentID
+    }
 
-        var updatedSessions: [ACPSessionController] = []
-        for agent in discovered {
-            let session: ACPSessionController
-            if let existing = existingByID[agent.id] {
-                session = existing
-            } else {
-                session = ACPSessionController(agent: agent, workingDirectory: defaultCWD)
-            }
-            session.mcpServersProvider = { [weak self, agentID = agent.id] supportsHTTP in
-                guard let self else { return [] }
-                return self.acpMCPServers(for: agentID, supportsHTTP: supportsHTTP)
-            }
-            // 用户开会话、真实握手把它升级成 verified 之后，Agent 池里的在线状态要跟着变
-            session.onAgentVerified = { [weak self] in self?.syncAgentPool() }
-            updatedSessions.append(session)
+    /// 同步项目实例列表与 Agent Pool 模板：
+    /// 不再自动平铺全局模板标签；仅移除所属模板已被删除/归档的未连接空实例，并同步运行中实例的展示信息。
+    func rebuildACPSessionsFromPool() {
+        let activePoolByID = Dictionary(uniqueKeysWithValues: availableACPPoolTemplates.map { ($0.agentID, $0) })
+        let updated = acpSessions.filter { session in
+            if session.isDispatchedSession { return true }
+            if activePoolByID[session.poolAgentID] != nil { return true }
+            // 模板已从 Pool 移出：若实例已断开则顺手清理；仍在运行则留给用户手动关闭
+            return session.childPID != nil
         }
-
-        acpSessions = updatedSessions
+        if updated.count != acpSessions.count {
+            acpSessions = updated
+        }
         if activeACPSessionID == nil || !acpSessions.contains(where: { $0.id == activeACPSessionID }) {
             activeACPSessionID = acpSessions.first?.id
         }
+    }
 
-        // Run real ACP initialize handshake in background for unverified agents
-        for session in acpSessions {
-            guard !session.agent.isVerified else { continue }
-            let agentSnapshot = session.agent
-            let cwd = session.workingDirectory
-            DispatchQueue.global(qos: .utility).async { [weak session] in
-                let status = ACPDiscovery.probeAgent(agentSnapshot, cwd: cwd)
-                DispatchQueue.main.async { [weak self] in
-                    guard let session else { return }
-                    // 如果探测返回期间该会话已经通过真实连接升级为 verified，不要被旧结果覆盖
-                    if session.agent.isVerified, case .detectedUnverified = status {
-                        return
-                    }
-                    session.agent.probeStatus = status
-                    // 在线 / 离线变了，Agent 池跟着变
-                    self?.syncAgentPool()
+    /// 后台探测某个 ACP Agent 的真实可用模型列表并写入 `cachedModelsByAgentID`（供设置页「默认模型」下拉选择）。
+    func fetchAvailableModels(forAgentID agentID: String) {
+        guard !fetchingModelsAgentIDs.contains(agentID) else { return }
+        guard let record = allAgentPoolRecords.first(where: { $0.agentID == agentID }),
+              record.channelType == .acp,
+              let spec = HeadlessCommandResolver.resolve(agent: record) else {
+            return
+        }
+        fetchingModelsAgentIDs.insert(agentID)
+        let cwd = mailProjects.first?.project.rootPath ?? resolvedACPWorkingDirectory
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = ACPDiscovery.probeSessionModels(
+                executablePath: spec.executablePath,
+                arguments: spec.arguments,
+                cwd: cwd
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.fetchingModelsAgentIDs.remove(agentID)
+                if case .success(let catalog) = result {
+                    self.cachedModelsByAgentID[agentID] = catalog
                 }
             }
         }
+    }
+
+    /// 供 MCP `start_project_roles`（及界面一键启动）调用：按项目配置一键启动指定或全部已绑定角色的运行实例。
+    /// - ACP 角色：在「ACP AI 工作台」对应项目节点下拉起或复用独立 ACP 会话进程（支持 `forceNew` 多开与 `prompt` 就绪后自动发送）；
+    /// - GUI 角色：若桌面应用未运行则拉起应用（不强行抢焦点）。
+    func startProjectRoles(_ request: StartProjectRolesRequest) throws -> StartProjectRolesResult {
+        guard let mailStore = agentMailStore else {
+            throw AgentCollaborationError(code: "store_unavailable", message: "协作台存储尚未就绪")
+        }
+        guard let norm = AgentMailNormalizer.normalizeProject(request.project) else {
+            throw AgentCollaborationError.invalid("项目名称不合法：「\(request.project)」")
+        }
+        var overview = try mailStore.fetchOverviewSnapshot()
+        var projectSummary = overview.projects.first(where: { $0.project.id == norm.id })
+        var configuredRoles = (try? mailStore.projectRoles(projectID: norm.id)) ?? []
+
+        // 若项目尚未创建或尚未配置角色，按指定模板（或默认模板）自动一键初始化角色
+        if projectSummary == nil || configuredRoles.isEmpty {
+            let templateKey = request.template?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTemplateKey = (templateKey?.isEmpty == false) ? templateKey! : "default"
+            if let resolved = try? mailStore.resolveRoleInputs(fromTemplate: resolvedTemplateKey) {
+                let targetRoot = request.rootPath ?? projectSummary?.project.rootPath
+                let configResult = try mailStore.configureProject(
+                    project: request.project,
+                    rootPath: targetRoot,
+                    agents: [],
+                    roles: resolved.roles
+                )
+                configuredRoles = configResult.roles
+                overview = try mailStore.fetchOverviewSnapshot()
+                projectSummary = overview.projects.first(where: { $0.project.id == configResult.project.id })
+            }
+        }
+
+        guard let projectSummary else {
+            throw AgentMailError.projectNotFound(norm.id)
+        }
+        // 确保内存中的项目列表与 Agent Pool 同步最新
+        if mailProjects != overview.projects {
+            mailProjects = overview.projects
+        }
+        let allAgents = try mailStore.listAgents(includeArchived: true)
+        let activeAgents = allAgents.filter { !$0.archived }
+        if allAgentPoolRecords != allAgents {
+            allAgentPoolRecords = allAgents
+        }
+        if agentPoolRecords != activeAgents {
+            agentPoolRecords = activeAgents
+        }
+
+        if configuredRoles.isEmpty {
+            configuredRoles = try mailStore.projectRoles(projectID: projectSummary.project.id)
+        }
+        guard !configuredRoles.isEmpty else {
+            throw AgentCollaborationError(
+                code: "roles_not_configured",
+                message: "项目「\(projectSummary.project.displayName)」还没有配置任何角色，请先调用 configure_project 或配置默认角色模板"
+            )
+        }
+
+        let requestedRoleSet: Set<String>? = {
+            guard let raw = request.roles, !raw.isEmpty else { return nil }
+            return Set(raw.compactMap { AgentMailNormalizer.normalizeRole($0) })
+        }()
+
+        let targetRoles: [ProjectRoleRecord]
+        if let wanted = requestedRoleSet {
+            let byName = Dictionary(uniqueKeysWithValues: configuredRoles.map { ($0.role, $0) })
+            let missing = wanted.filter { byName[$0] == nil }.sorted()
+            if !missing.isEmpty {
+                throw AgentCollaborationError(
+                    code: "role_not_configured",
+                    message: "项目「\(projectSummary.project.displayName)」未配置角色：\(missing.joined(separator: ", "))"
+                )
+            }
+            targetRoles = configuredRoles.filter { wanted.contains($0.role) }
+        } else {
+            targetRoles = configuredRoles.filter { $0.agentID != nil }
+        }
+
+        let rawRoot = projectSummary.project.rootPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cwd = rawRoot.isEmpty ? resolvedACPWorkingDirectory : rawRoot
+        let agentsByID = Dictionary(uniqueKeysWithValues: allAgents.map { ($0.agentID, $0) })
+
+        var outcomes: [StartProjectRoleOutcome] = []
+        var startedAnyACP = false
+
+        for roleRecord in targetRoles {
+            guard let agentID = roleRecord.agentID, !agentID.isEmpty else {
+                outcomes.append(StartProjectRoleOutcome(
+                    role: roleRecord.role,
+                    agentID: nil,
+                    displayName: "",
+                    channelType: "unassigned",
+                    state: "skipped",
+                    sessionID: nil,
+                    instanceTitle: nil,
+                    modelID: nil,
+                    detail: "该角色尚未绑定 Agent"
+                ))
+                continue
+            }
+            guard let agent = agentsByID[agentID] else {
+                outcomes.append(StartProjectRoleOutcome(
+                    role: roleRecord.role,
+                    agentID: agentID,
+                    displayName: agentID,
+                    channelType: "unknown",
+                    state: "error",
+                    sessionID: nil,
+                    instanceTitle: nil,
+                    modelID: nil,
+                    detail: "Agent Pool 中找不到 \(agentID)"
+                ))
+                continue
+            }
+            if agent.archived {
+                outcomes.append(StartProjectRoleOutcome(
+                    role: roleRecord.role,
+                    agentID: agentID,
+                    displayName: agent.displayName,
+                    channelType: agent.channelType.rawValue,
+                    state: "skipped",
+                    sessionID: nil,
+                    instanceTitle: nil,
+                    modelID: agent.modelID.isEmpty ? nil : agent.modelID,
+                    detail: "Agent「\(agent.displayName)」已归档，请先恢复启用"
+                ))
+                continue
+            }
+
+            // 模型优先级：role_models[role] > model_id > Agent Pool 配置的默认模型
+            let effectiveModelID: String? = {
+                if let m = request.roleModels[roleRecord.role]?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+                    return m
+                }
+                if let m = request.modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+                    return m
+                }
+                let def = agent.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+                return def.isEmpty ? nil : def
+            }()
+
+            switch agent.channelType {
+            case .acp:
+                guard HeadlessCommandResolver.resolve(agent: agent) != nil else {
+                    outcomes.append(StartProjectRoleOutcome(
+                        role: roleRecord.role,
+                        agentID: agentID,
+                        displayName: agent.displayName,
+                        channelType: "acp",
+                        state: "error",
+                        sessionID: nil,
+                        instanceTitle: nil,
+                        modelID: effectiveModelID,
+                        detail: "可执行文件不可用或未通过安全校验：\(agent.commandPath)"
+                    ))
+                    continue
+                }
+                if !request.forceNew,
+                   let existing = acpSessions.first(where: {
+                       $0.projectID == projectSummary.project.id
+                           && $0.roleName == roleRecord.role
+                           && $0.poolAgentID == agent.agentID
+                           && !$0.isDispatchedSession
+                   }) {
+                    if let targetModel = effectiveModelID, targetModel != existing.currentModelID {
+                        existing.setModel(targetModel)
+                    }
+                    if case .disconnected = existing.runState {
+                        existing.connect(cwd: cwd)
+                    } else if case .error = existing.runState {
+                        existing.connect(cwd: cwd)
+                    }
+                    if let prompt = request.prompt {
+                        existing.enqueuePromptWhenReady(prompt)
+                    }
+                    activeACPSessionID = existing.id
+                    startedAnyACP = true
+                    outcomes.append(StartProjectRoleOutcome(
+                        role: roleRecord.role,
+                        agentID: agentID,
+                        displayName: agent.displayName,
+                        channelType: "acp",
+                        state: "reused",
+                        sessionID: existing.id,
+                        instanceTitle: existing.instanceTitle,
+                        modelID: effectiveModelID ?? existing.currentModelID,
+                        detail: "已复用「\(projectSummary.project.displayName)」下现有的 \(existing.instanceTitle) 实例"
+                    ))
+                } else {
+                    let session = createProjectACPSession(
+                        projectID: projectSummary.project.id,
+                        projectName: projectSummary.project.displayName,
+                        workingDirectory: cwd,
+                        agentRecord: agent,
+                        roleName: roleRecord.role,
+                        rolePermissionMode: roleRecord.permissionMode,
+                        modelID: effectiveModelID,
+                        autoConnect: true,
+                        openWorkspace: false
+                    )
+                    if let prompt = request.prompt {
+                        session.enqueuePromptWhenReady(prompt)
+                    }
+                    startedAnyACP = true
+                    outcomes.append(StartProjectRoleOutcome(
+                        role: roleRecord.role,
+                        agentID: agentID,
+                        displayName: agent.displayName,
+                        channelType: "acp",
+                        state: "started",
+                        sessionID: session.id,
+                        instanceTitle: session.instanceTitle,
+                        modelID: effectiveModelID,
+                        detail: "已在「\(projectSummary.project.displayName)」下启动 \(session.instanceTitle)（cwd: \(cwd)）"
+                    ))
+                }
+
+            case .gui:
+                let bundleID = agent.bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                let running = !bundleID.isEmpty && NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains { !$0.isTerminated }
+                if running {
+                    outcomes.append(StartProjectRoleOutcome(
+                        role: roleRecord.role,
+                        agentID: agentID,
+                        displayName: agent.displayName,
+                        channelType: "gui",
+                        state: "already_running",
+                        sessionID: nil,
+                        instanceTitle: nil,
+                        modelID: effectiveModelID,
+                        detail: "桌面应用「\(agent.displayName)」已在运行中"
+                    ))
+                } else if !bundleID.isEmpty, let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = false
+                    NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+                    outcomes.append(StartProjectRoleOutcome(
+                        role: roleRecord.role,
+                        agentID: agentID,
+                        displayName: agent.displayName,
+                        channelType: "gui",
+                        state: "launched_app",
+                        sessionID: nil,
+                        instanceTitle: nil,
+                        modelID: effectiveModelID,
+                        detail: "已拉起桌面应用「\(agent.displayName)」"
+                    ))
+                } else {
+                    outcomes.append(StartProjectRoleOutcome(
+                        role: roleRecord.role,
+                        agentID: agentID,
+                        displayName: agent.displayName,
+                        channelType: "gui",
+                        state: "error",
+                        sessionID: nil,
+                        instanceTitle: nil,
+                        modelID: effectiveModelID,
+                        detail: "本机未找到桌面应用：\(bundleID)"
+                    ))
+                }
+
+            case .cli:
+                outcomes.append(StartProjectRoleOutcome(
+                    role: roleRecord.role,
+                    agentID: agentID,
+                    displayName: agent.displayName,
+                    channelType: "cli",
+                    state: "skipped",
+                    sessionID: nil,
+                    instanceTitle: nil,
+                    modelID: effectiveModelID,
+                    detail: "普通 CLI 通道不支持常驻工作台会话"
+                ))
+            }
+        }
+
+        if request.openWorkspace && startedAnyACP {
+            onOpenACPWorkspace?()
+        }
+
+        return StartProjectRolesResult(
+            projectID: projectSummary.project.id,
+            projectName: projectSummary.project.displayName,
+            rootPath: cwd,
+            outcomes: outcomes
+        )
+    }
+
+    /// 在指定项目（或独立目录）下新建一个独立 ACP 实例（对应 TUI Agent 的单个独立会话进程）。
+    /// 支持在同一项目下多次调用，为同一个 ACP 模板（例如 Claude Code）开出 `#1`、`#2`… 并行实例。
+    func effectivePermissionPolicy(for agentRecord: AgentRecord?) -> HeadlessPermissionPolicy {
+        agentRecord?.permissionPolicyOverride ?? defaultACPPermissionPolicy
+    }
+
+    func effectivePermissionPolicy(forPoolAgentID poolAgentID: String) -> HeadlessPermissionPolicy {
+        let matched = allAgentPoolRecords.first(where: { $0.agentID == poolAgentID })
+        return matched?.permissionPolicyOverride ?? defaultACPPermissionPolicy
+    }
+
+    func setDefaultACPPermissionPolicy(_ policy: HeadlessPermissionPolicy) {
+        guard defaultACPPermissionPolicy != policy else { return }
+        defaultACPPermissionPolicy = policy
+        AppStorage.saveDefaultACPPermissionPolicy(policy)
+        let overriddenIDs = Set(allAgentPoolRecords.filter { $0.permissionPolicyOverride != nil }.map(\.agentID))
+        for session in acpSessions where !overriddenIDs.contains(session.poolAgentID) {
+            session.setPermissionPolicy(policy)
+        }
+        headlessACPRunner?.applyPermissionPolicy(policy, excludingAgentIDs: overriddenIDs)
+    }
+
+    /// 单独修改某个 Agent 的权限审批策略（`nil` = 跟随全局默认策略），并实时同步给该 Agent 的存活交互与无头会话。
+    @discardableResult
+    func setAgentPermissionPolicy(agentID: String, policyOverride: HeadlessPermissionPolicy?) throws -> AgentRecord {
+        guard let mailStore = agentMailStore else {
+            throw AgentMailError.databaseError("协作台存储尚未就绪")
+        }
+        let updated = try mailStore.setAgentPermissionPolicy(agentID: agentID, policyOverride: policyOverride)
+        if let idx = agentPoolRecords.firstIndex(where: { $0.agentID == agentID }) {
+            agentPoolRecords[idx] = updated
+        }
+        if let idx = allAgentPoolRecords.firstIndex(where: { $0.agentID == agentID }) {
+            allAgentPoolRecords[idx] = updated
+        }
+        let effective = policyOverride ?? defaultACPPermissionPolicy
+        for session in acpSessions where session.poolAgentID == agentID {
+            session.setPermissionPolicy(effective)
+        }
+        headlessACPRunner?.applyPermissionPolicy(effective, forAgentID: agentID)
+        refreshAgentMailSnapshot()
+        return updated
+    }
+
+    @discardableResult
+    func createProjectACPSession(
+        projectID: String?,
+        projectName: String?,
+        workingDirectory: String,
+        agentRecord: AgentRecord,
+        roleName: String? = nil,
+        rolePermissionMode: RolePermissionMode = .readWrite,
+        modelID: String? = nil,
+        autoConnect: Bool = true,
+        openWorkspace: Bool = true
+    ) -> ACPSessionController {
+        let prefKey = acpMCPPreferenceKey(forPoolAgentID: agentRecord.agentID)
+        let spec = ACPDiscovery.knownSpecs.first(where: { $0.id == prefKey })
+        let resolvedSpec = HeadlessCommandResolver.resolve(agent: agentRecord)
+        let commandPath = resolvedSpec?.executablePath ?? agentRecord.commandPath
+        let arguments = resolvedSpec?.arguments ?? agentRecord.commandArgs
+
+        let probeStatus: ACPProbeStatus = agentRecord.isConnectivityVerified
+            ? .verified(protocolVersion: 1, title: agentRecord.displayName, version: "")
+            : .probing
+
+        let instanceID = "inst-\(UUID().uuidString.lowercased())"
+        let discovered = DiscoveredACPAgent(
+            id: prefKey,
+            displayName: agentRecord.displayName,
+            commandPath: commandPath,
+            arguments: arguments,
+            symbolName: spec?.symbolName ?? "terminal.fill",
+            accentHex: spec?.accentHex ?? "4F9CF9",
+            probeStatus: probeStatus
+        )
+
+        // 同项目内同模板多实例自动编号（第 1 个不加 #1；出现第 2 个时把第 1 个补成 #1、新实例标 #2）
+        let siblings = acpSessions.filter {
+            $0.projectID == projectID && $0.poolAgentID == agentRecord.agentID && !$0.isDispatchedSession
+        }
+        let instanceTitle: String
+        if siblings.isEmpty {
+            instanceTitle = agentRecord.displayName
+        } else {
+            if siblings.count == 1, siblings[0].instanceTitle == agentRecord.displayName {
+                siblings[0].instanceTitle = "\(agentRecord.displayName) #1"
+            }
+            instanceTitle = "\(agentRecord.displayName) #\(siblings.count + 1)"
+        }
+
+        let effectiveModel: String? = {
+            if let explicit = modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            let def = agentRecord.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            return def.isEmpty ? nil : def
+        }()
+
+        let session = ACPSessionController(
+            agent: discovered,
+            workingDirectory: workingDirectory,
+            idOverride: instanceID,
+            poolAgentID: agentRecord.agentID,
+            projectID: projectID,
+            projectDisplayName: projectName,
+            roleName: roleName,
+            instanceTitle: instanceTitle,
+            desiredModelID: effectiveModel,
+            permissionPolicy: effectivePermissionPolicy(for: agentRecord),
+            rolePermissionMode: rolePermissionMode
+        )
+        session.mcpServersProvider = { [weak self, prefKey] supportsHTTP in
+            guard let self else { return [] }
+            return self.acpMCPServers(for: prefKey, supportsHTTP: supportsHTTP)
+        }
+        session.onAgentVerified = { [weak self] in self?.syncAgentPool() }
+        session.onModelsDiscovered = { [weak self, agentID = agentRecord.agentID] catalog in
+            self?.cachedModelsByAgentID[agentID] = catalog
+        }
+        session.onApprovalStateChanged = { [weak self, weak session] in
+            guard let self else { return }
+            self.acpOverviewTick &+= 1
+            if session?.runState == .needsApproval {
+                self.playCollaborationSound(.acpApproval)
+            }
+        }
+        session.onRunStateChanged = { [weak self] in
+            self?.acpOverviewTick &+= 1
+        }
+
+        acpSessions.append(session)
+        activeACPSessionID = session.id
+        if autoConnect {
+            session.connect(cwd: workingDirectory)
+        }
+        if openWorkspace {
+            if focusMode {
+                WindowController.hideOtherManagedApps(except: "__stagebar_acp__", allManaged: managedApps)
+            }
+            onOpenACPWorkspace?()
+        }
+        return session
+    }
+
+    /// 在某项目下按角色启动（或直接切到已存在的同角色交互实例）对应的 ACP 实例。
+    @discardableResult
+    func launchACPRoleSession(project summary: MailProjectSummary, role: ProjectRoleRecord, forceNew: Bool = false) -> ACPSessionController? {
+        guard let targetAgentID = role.agentID,
+              let record = availableACPPoolTemplates.first(where: { $0.agentID == targetAgentID }) else {
+            return nil
+        }
+        if !forceNew,
+           let existing = acpSessions.first(where: {
+               $0.projectID == summary.id && $0.roleName == role.role && $0.poolAgentID == record.agentID
+           }) {
+            selectACPSession(existing.id)
+            return existing
+        }
+        let rawRoot = summary.project.rootPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cwd = rawRoot.isEmpty ? resolvedACPWorkingDirectory : rawRoot
+        return createProjectACPSession(
+            projectID: summary.id,
+            projectName: summary.project.displayName,
+            workingDirectory: cwd,
+            agentRecord: record,
+            roleName: role.role,
+            rolePermissionMode: role.permissionMode,
+            autoConnect: true
+        )
+    }
+
+    /// 从任务看板点击「查看 ACP 会话」：优先切到同 `(projectID, role, agentID)` 已挂载的派发/交互会话，若无则按角色拉起。
+    func openACPSessionForDispatch(_ dispatch: TaskDispatchRecord) {
+        if !dispatch.acpSessionID.isEmpty,
+           let bySID = acpSessions.first(where: { $0.sessionID == dispatch.acpSessionID }) {
+            selectACPSession(bySID.id)
+            return
+        }
+        if let byRole = acpSessions.first(where: {
+            $0.projectID == dispatch.projectID && $0.roleName == dispatch.role && $0.poolAgentID == dispatch.agentID
+        }) {
+            selectACPSession(byRole.id)
+            return
+        }
+        if let summary = mailProjects.first(where: { $0.id == dispatch.projectID }),
+           let roleRecord = fetchProjectRoles(projectID: dispatch.projectID).first(where: { $0.role == dispatch.role }) {
+            _ = launchACPRoleSession(project: summary, role: roleRecord)
+            return
+        }
+        if let record = availableACPPoolTemplates.first(where: { $0.agentID == dispatch.agentID }) {
+            openACPWorkspace(forPoolAgent: record)
+        }
+    }
+
+    /// 从设置页「在 ACP 工作台打开」某个模板：若已有运行实例则切过去，否则在首个项目下新建实例。
+    func openACPWorkspace(forPoolAgent record: AgentRecord) {
+        if let existing = acpSessions.first(where: { $0.poolAgentID == record.agentID }) {
+            selectACPSession(existing.id)
+            return
+        }
+        let picked = mailProjects.first(where: { summary in
+            !(summary.project.rootPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }) ?? mailProjects.first
+        if let summary = picked {
+            let rawRoot = summary.project.rootPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cwd = rawRoot.isEmpty ? resolvedACPWorkingDirectory : rawRoot
+            _ = createProjectACPSession(
+                projectID: summary.id,
+                projectName: summary.project.displayName,
+                workingDirectory: cwd,
+                agentRecord: record,
+                roleName: nil,
+                autoConnect: true
+            )
+        } else {
+            _ = createProjectACPSession(
+                projectID: nil,
+                projectName: nil,
+                workingDirectory: resolvedACPWorkingDirectory,
+                agentRecord: record,
+                roleName: nil,
+                autoConnect: true
+            )
+        }
+    }
+
+    func rescanACPAgents() {
+        rescanLocalCatalog()
+        rebuildACPSessionsFromPool()
         syncAgentPool()
     }
 
@@ -898,7 +1479,7 @@ final class StageStore: ObservableObject {
         onTooltipChanged?(nil)
         activeACPSessionID = id
         if let session = acpSessions.first(where: { $0.id == id }) {
-            if session.runState == .disconnected {
+            if session.runState == .disconnected && !session.isDispatchedSession {
                 session.connect()
             }
         }
@@ -909,7 +1490,9 @@ final class StageStore: ObservableObject {
     }
 
     func openDefaultACPWorkspace() {
-        if let id = activeACPSessionID ?? acpSessions.first?.id {
+        if let pending = acpSessions.first(where: { $0.runState == .needsApproval || $0.pendingPermission != nil }) {
+            selectACPSession(pending.id)
+        } else if let id = activeACPSessionID ?? runningSidebarACPSessions.first?.id ?? acpSessions.first?.id {
             selectACPSession(id)
         } else {
             onOpenACPWorkspace?()
@@ -920,8 +1503,159 @@ final class StageStore: ObservableObject {
         for session in acpSessions {
             session.disconnect()
         }
-        headlessACPRunner?.shutdownAll()
-        guiDispatcher?.shutdownAll()
+        agentRegistry?.shutdownAll()
+    }
+
+    /// 关闭并销毁任意 ACP 实例（交互式或后台派发），立即回收对应子进程与内存。
+    func closeACPSession(_ id: String) {
+        guard let idx = acpSessions.firstIndex(where: { $0.id == id }) else { return }
+        let session = acpSessions[idx]
+        let prevProjectID = session.projectID
+        session.disconnect()
+        acpSessions.remove(at: idx)
+        if activeACPSessionID == id {
+            activeACPSessionID = acpSessions.first(where: { $0.projectID == prevProjectID })?.id
+                ?? acpSessions.first?.id
+        }
+        acpOverviewTick &+= 1
+    }
+
+    /// 关闭一个已结束（或手动断开）的后台派发 ACP 会话标签。
+    func closeDispatchedACPSession(_ id: String) {
+        closeACPSession(id)
+    }
+
+    private func findDispatchedSession(tabID: String) -> ACPSessionController? {
+        acpSessions.first(where: { $0.dispatchedTabID == tabID || $0.id == tabID })
+    }
+
+    private func wireDispatchedCallbacks(on tab: ACPSessionController, tabID: String) {
+        tab.dispatchedTabID = tabID
+        tab.onRunStateChanged = { [weak self] in
+            self?.acpOverviewTick &+= 1
+        }
+        tab.onApprovalStateChanged = { [weak self] in
+            self?.acpOverviewTick &+= 1
+        }
+        tab.onDispatchedSendPrompt = { [weak self] prompt in
+            self?.headlessACPRunner?.sendInteractiveFollowUp(tabID: tabID, prompt: prompt)
+        }
+        tab.onDispatchedCancel = { [weak self] in
+            self?.headlessACPRunner?.cancelInteractiveSession(tabID: tabID)
+            self?.acpOverviewTick &+= 1
+        }
+        tab.onDispatchedPermissionRespond = { [weak self] option in
+            self?.headlessACPRunner?.respondToInteractivePermission(tabID: tabID, optionID: option.optionId)
+            self?.acpOverviewTick &+= 1
+        }
+        tab.onDispatchedPermissionCancel = { [weak self] in
+            self?.headlessACPRunner?.respondToInteractivePermission(tabID: tabID, optionID: nil)
+            self?.acpOverviewTick &+= 1
+        }
+        tab.onDispatchedDisconnect = { [weak self] in
+            self?.headlessACPRunner?.disconnectInteractiveSession(tabID: tabID)
+            self?.acpOverviewTick &+= 1
+        }
+    }
+
+    /// 将 `HeadlessACPRunner` 的实时事件流同步到 `ACPWorkspaceView` 项目层级树（同项目同角色原地唤醒复用 + 权限审批闭环）。
+    private func handleHeadlessACPStreamEvent(_ event: HeadlessACPStreamEvent) {
+        switch event {
+        case .sessionReady(
+            let tabID, let agentID, let agentDisplayName, let commandPath, let arguments,
+            let role, let projectName, _, let taskTitle, let cwd, let childPID, let acpSessionID, let supportsHTTPMCP
+        ):
+            let matchedProject = mailProjects.first(where: { summary in
+                if summary.project.displayName.caseInsensitiveCompare(projectName) == .orderedSame { return true }
+                if summary.id.caseInsensitiveCompare(projectName) == .orderedSame { return true }
+                if let root = summary.project.rootPath, !root.isEmpty, root == cwd { return true }
+                return false
+            })
+            let roleTag = "调度 · \(role)"
+            // 优先命中相同 tabID；否则原地复用同一 (project, role, agentID) 的空闲会话卡片，绝不堆叠历史断开空壳
+            let reusableIdle = acpSessions.first(where: { s in
+                let sameProject: Bool = {
+                    if let pid = matchedProject?.id, let spid = s.projectID { return pid == spid }
+                    return s.projectDisplayName?.caseInsensitiveCompare(projectName) == .orderedSame
+                }()
+                let isIdle = (s.childPID == nil) && (s.runState == .disconnected || s.runState == .ready)
+                return sameProject && s.roleName == role && s.poolAgentID == agentID && isIdle
+            })
+            if let existing = findDispatchedSession(tabID: tabID) ?? reusableIdle {
+                existing.dispatchedRoleTag = roleTag
+                existing.roleName = role
+                existing.projectDisplayName = matchedProject?.project.displayName ?? projectName
+                existing.setPermissionPolicy(effectivePermissionPolicy(forPoolAgentID: agentID))
+                wireDispatchedCallbacks(on: existing, tabID: tabID)
+                existing.ingestDispatchedReady(
+                    cwd: cwd, pid: childPID, acpSessionID: acpSessionID,
+                    supportsHTTP: supportsHTTPMCP, taskTitle: taskTitle
+                )
+                acpOverviewTick &+= 1
+            } else {
+                let discovered = DiscoveredACPAgent(
+                    id: agentID,
+                    displayName: agentDisplayName,
+                    commandPath: commandPath,
+                    arguments: arguments,
+                    symbolName: "terminal",
+                    accentHex: "4F9CF9",
+                    probeStatus: .verified(protocolVersion: 1, title: agentDisplayName, version: "")
+                )
+                let tab = ACPSessionController(
+                    agent: discovered,
+                    workingDirectory: cwd,
+                    idOverride: tabID,
+                    poolAgentID: agentID,
+                    projectID: matchedProject?.id,
+                    projectDisplayName: matchedProject?.project.displayName ?? projectName,
+                    roleName: role,
+                    instanceTitle: agentDisplayName,
+                    permissionPolicy: effectivePermissionPolicy(forPoolAgentID: agentID),
+                    dispatchedRoleTag: roleTag,
+                    dispatchedTaskTitle: taskTitle
+                )
+                tab.onRunStateChanged = { [weak self] in
+                    self?.acpOverviewTick &+= 1
+                }
+                wireDispatchedCallbacks(on: tab, tabID: tabID)
+                tab.ingestDispatchedReady(
+                    cwd: cwd, pid: childPID, acpSessionID: acpSessionID,
+                    supportsHTTP: supportsHTTPMCP, taskTitle: taskTitle
+                )
+                acpSessions.append(tab)
+                if activeACPSessionID == nil {
+                    activeACPSessionID = tab.id
+                }
+                acpOverviewTick &+= 1
+            }
+
+        case .turnStarted(let tabID, _, let prompt, let taskTitle):
+            findDispatchedSession(tabID: tabID)?.ingestDispatchedTurnStart(prompt: prompt, taskTitle: taskTitle)
+            acpOverviewTick &+= 1
+
+        case .messageChunk(let tabID, let text):
+            findDispatchedSession(tabID: tabID)?.ingestDispatchedMessageChunk(text)
+
+        case .thoughtChunk(let tabID, let text):
+            findDispatchedSession(tabID: tabID)?.ingestDispatchedThoughtChunk(text)
+
+        case .toolCall(let tabID, let id, let title, let status, let detail):
+            findDispatchedSession(tabID: tabID)?.ingestDispatchedToolCall(id: id, title: title, status: status, detail: detail)
+
+        case .permissionRequested(let tabID, _, let request, _):
+            findDispatchedSession(tabID: tabID)?.ingestDispatchedPermission(request)
+            acpOverviewTick &+= 1
+            playCollaborationSound(.acpApproval)
+
+        case .turnFinished(let tabID, _, let error):
+            findDispatchedSession(tabID: tabID)?.ingestDispatchedTurnFinish(error: error)
+            acpOverviewTick &+= 1
+
+        case .sessionExited(let tabID, let status, let stderr):
+            findDispatchedSession(tabID: tabID)?.ingestDispatchedExit(status: status, stderr: stderr)
+            acpOverviewTick &+= 1
+        }
     }
 
     /// 设置是否在停靠栏显示 ACP AI 入口；关闭后 `⌥1` 会直接还给第一个受管 GUI 应用。
@@ -1000,27 +1734,53 @@ final class StageStore: ObservableObject {
 
     func setDockPosition(_ pos: DockPosition) {
         guard dockPosition != pos else { return }
+        let previousRect = currentWorkspaceRect()
         onTooltipChanged?(nil)
         dockPosition = pos
         AppStorage.saveDockPosition(pos)
         onDockLayoutChanged?()
-        if sameSpaceMode {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                self?.realignAllVisibleApps()
-            }
-        }
+        scheduleDockResizeRefit(previousWorkspaceRect: previousRect)
     }
 
     func toggleCompactEdge() {
+        let previousRect = currentWorkspaceRect()
         onTooltipChanged?(nil)
         isCompactEdge.toggle()
         AppStorage.saveCompactEdge(isCompactEdge)
         onDockLayoutChanged?()
-        if sameSpaceMode {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                self?.realignAllVisibleApps()
+        scheduleDockResizeRefit(previousWorkspaceRect: previousRect)
+    }
+
+    /// 停靠栏切换「精简 58px ↔ 列表 232px」或切换停靠边后的双拍窗口同步伸缩：
+    /// 第 1 拍（0.02s）立即推动前台窗口跟随；第 2 拍（0.22s）在动画落定后兜底校准，兼容 Electron / Chromium 异步窗口桥。
+    private func scheduleDockResizeRefit(previousWorkspaceRect: NSRect) {
+        let candidatesToRefit = resolveDockResizeTargetApps(previousWorkspaceRect: previousWorkspaceRect)
+        guard sameSpaceMode || activeSplitPair != nil || !candidatesToRefit.isEmpty else { return }
+
+        dockResizeRefitGeneration &+= 1
+        let generation = dockResizeRefitGeneration
+        for delay in [0.02, 0.22] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.dockResizeRefitGeneration == generation else { return }
+                if self.sameSpaceMode {
+                    self.realignAllVisibleApps()
+                } else if self.activeSplitPair != nil {
+                    self.realignAllVisibleApps(force: true)
+                } else if !candidatesToRefit.isEmpty {
+                    WindowController.fitAllVisibleManagedApps(
+                        candidatesToRefit,
+                        prioritizing: self.frontmostBundleID,
+                        to: self.currentWorkspaceRect()
+                    )
+                }
             }
         }
+    }
+
+    /// 当 `sameSpaceMode == false` 时，仅对显式进入铺满/分屏托管态的窗口跟随侧边栏伸缩，不误改自由悬浮小窗。
+    private func resolveDockResizeTargetApps(previousWorkspaceRect _: NSRect) -> [ManagedApp] {
+        guard !sameSpaceMode else { return managedApps }
+        return managedApps.filter { workspaceFittedBundleIDs.contains($0.bundleIdentifier) }
     }
 
     func realignFrontmostApp() {
@@ -1033,20 +1793,27 @@ final class StageStore: ObservableObject {
             return
         }
         guard managedApps.contains(where: { $0.bundleIdentifier == bid }) else { return }
+        workspaceFittedBundleIDs.insert(bid)
         WindowController.fitRunningApp(bundleID: bid, to: currentWorkspaceRect())
     }
 
-    func realignAllVisibleApps() {
-        guard sameSpaceMode else { return }
+    func realignAllVisibleApps(force: Bool = false) {
+        guard sameSpaceMode || force else { return }
+        let targetRect = currentWorkspaceRect()
         if let pair = activeSplitPair {
-            let rects = WindowController.splitRects(in: currentWorkspaceRect(), leftFraction: pair.ratio.leftFraction)
+            let rects = WindowController.splitRects(in: targetRect, leftFraction: pair.ratio.leftFraction)
             WindowController.fitRunningApp(bundleID: pair.leftBundleID, to: rects.left)
             WindowController.fitRunningApp(bundleID: pair.rightBundleID, to: rects.right)
+            workspaceFittedBundleIDs.insert(pair.leftBundleID)
+            workspaceFittedBundleIDs.insert(pair.rightBundleID)
             let others = managedApps.filter { !pair.contains($0.bundleIdentifier) }
-            WindowController.fitAllVisibleManagedApps(others, to: currentWorkspaceRect())
+            WindowController.fitAllVisibleManagedApps(others, prioritizing: frontmostBundleID, to: targetRect)
             return
         }
-        WindowController.fitAllVisibleManagedApps(managedApps, to: currentWorkspaceRect())
+        for app in managedApps where metricsByBundleID[app.bundleIdentifier]?.isRunning == true {
+            workspaceFittedBundleIDs.insert(app.bundleIdentifier)
+        }
+        WindowController.fitAllVisibleManagedApps(managedApps, prioritizing: frontmostBundleID, to: targetRect)
     }
 
     func gatherAppToCurrentSpace(_ app: ManagedApp) {
@@ -1183,6 +1950,8 @@ final class StageStore: ObservableObject {
         AppStorage.saveSameSpaceMode(sameSpaceMode)
         if sameSpaceMode {
             realignAllVisibleApps()
+        } else {
+            workspaceFittedBundleIDs.removeAll()
         }
     }
 
@@ -1317,9 +2086,6 @@ final class StageStore: ObservableObject {
         let trusted = WindowController.isAccessibilityTrusted()
         guard trusted != hasAccessibilityPermission else { return }
         hasAccessibilityPermission = trusted
-        // 用户刚在系统设置里授权回来：Gemini 的窗口探测可以马上开始 / 停下
-        agentSignalMonitor.geminiAXObserver.refresh()
-        // 权限变了，Gemini「在运行但没有信号」算空闲还是在线也跟着变，Agent 池同步一下
         syncAgentPool()
     }
 
@@ -1755,49 +2521,38 @@ final class StageStore: ObservableObject {
 
     // MARK: - Agent Signals（GUI Agent 工作状态信号中心）
 
-    /// 各受支持 Agent 当前的聚合状态，按 Bundle ID 索引；`idle` 不在其中。
-    @Published private(set) var agentSignals: [String: AgentSignalSnapshot] = [:]
-    /// 各应用的 Hook 安装状态，设置页展示用。
-    @Published private(set) var agentHookStates: [SupportedAgentKind: AgentHookSetupState] = [:]
-    /// 本机检测到的应用位置；没检测到的不在字典里。
+    // MARK: - 指挥端（Owner）MCP 一键接入与协作提示音
+
+    enum CollaborationSoundKind {
+        case ownerInbox
+        case acpApproval
+    }
+
+    func playCollaborationSound(_ kind: CollaborationSoundKind) {
+        guard startsBackgroundServices, collaborationSoundEnabled else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastCollaborationSoundAt) >= 1.2 else { return }
+        lastCollaborationSoundAt = now
+
+        let soundName: NSSound.Name = (kind == .acpApproval) ? "Ping" : "Glass"
+        if let sound = NSSound(named: soundName) ?? NSSound(named: "Tink") {
+            sound.play()
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    /// 本机检测到的指挥端应用位置；没检测到的不在字典里。
     @Published private(set) var agentAppURLs: [SupportedAgentKind: URL] = [:]
-    /// 启用 / 停用之后给用户看的一句话结果。
+    /// 一键配置 / 移除 MCP 之后的一句话反馈。
     @Published private(set) var agentSignalNotices: [SupportedAgentKind: String] = [:]
     @Published private(set) var isAgentHookBusy = false
-    /// 需要弹窗告知的错误；设置页展示之后调用 `clearAgentSignalError()`。
     @Published private(set) var agentSignalError: String?
-    /// Gemini 的只读窗口探测开关（持久化）。
-    @Published private(set) var isGeminiAXObservingEnabled = false
-    /// 偏好设置当前选中的 Tab；侧边栏右键菜单可以请求直接切到「Agent 信号」。
     @Published var selectedSettingsTab: SettingsTab = .general
     var onOpenAgentSignalSettings: (() -> Void)?
 
-    private let agentSignalMonitor = AgentSignalMonitor()
+    func shutdownAgentSignals() {}
 
-    private func setupAgentSignals() {
-        isGeminiAXObservingEnabled = AppStorage.loadGeminiAXObservingEnabled()
-        agentSignalMonitor.onSignalsChanged = { [weak self] snapshots in
-            self?.agentSignals = snapshots
-            // 工作状态变了，Agent 池里的 idle / busy 跟着变（内部有节流）
-            self?.syncAgentPool()
-        }
-        agentSignalMonitor.start()
-        refreshAgentApps()
-        refreshAgentHookStates()
-        agentSignalMonitor.geminiAXObserver.setEnabled(isGeminiAXObservingEnabled)
-        // 启动时维护托管脚本：已经启用过（脚本存在）才检查版本并静默更新；失败就等下次启动
-        if (try? AgentHookInstaller.updateScriptIfNeeded(
-            stageBarDirectory: AgentHookInstaller.defaultStageBarDirectory()
-        )) == true {
-            refreshAgentHookStates()
-        }
-    }
-
-    func shutdownAgentSignals() {
-        agentSignalMonitor.stop()
-    }
-
-    /// 重新检测三款应用装在哪里。先问 LaunchServices（装在任何位置都能找到），再退回两个常见目录。
     func refreshAgentApps() {
         let fallbackDirectories = ["/Applications", NSHomeDirectory() + "/Applications"]
         var found: [SupportedAgentKind: URL] = [:]
@@ -1812,10 +2567,8 @@ final class StageStore: ObservableObject {
             found[kind] = candidates.first { FileManager.default.fileExists(atPath: $0.path) }
         }
         agentAppURLs = found
-        syncAgentPool()
     }
 
-    /// 写进 Hook 配置的 Bundle ID：本机实际装的是哪个版本就用哪个（MiniMax 有国内 / 国际两个标识）。
     func preferredAgentBundleID(for kind: SupportedAgentKind) -> String {
         kind.bundleIDs.first { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil }
             ?? kind.primaryBundleID
@@ -1828,141 +2581,8 @@ final class StageStore: ObservableObject {
         }
     }
 
-    func refreshAgentHookStates() {
-        var states: [SupportedAgentKind: AgentHookSetupState] = [:]
-        for kind in SupportedAgentKind.allCases {
-            states[kind] = AgentHookInstaller.setupState(for: kind)
-        }
-        agentHookStates = states
-        // 装没装 Hook 决定「在运行但没有信号」算空闲还是在线
-        syncAgentPool()
-    }
-
-    /// 设置页「信号状态」一栏：`未配置` / `已启用` / `已连接 · Xs 前`，有进行中的状态时直接显示它。
-    func agentSignalStatusText(for kind: SupportedAgentKind, now: Date = Date()) -> String {
-        let bundleIDs = kind.bundleIDs
-        if let active = bundleIDs.lazy.compactMap({ self.agentSignals[$0] }).first {
-            return active.tooltipLine
-        }
-        if let state = agentHookStates[kind] {
-            if let readError = state.readError { return "配置文件无法读取：\(readError)" }
-            if state.isExplicitlyDisabled { return state.statusLabel }
-            if state.isInstalled {
-                for date in bundleIDs.lazy.compactMap({ self.agentSignalMonitor.lastHookSignalDate(for: $0) }) {
-                    let seconds = Int(now.timeIntervalSince(date))
-                    if seconds < 60 { return "已连接 · \(max(0, seconds))s 前" }
-                    if seconds < 3600 { return "已连接 · \(seconds / 60) 分钟前" }
-                    break
-                }
-                return "已启用"
-            }
-        }
-        if kind.supportsAXObserving, isGeminiAXObservingEnabled {
-            return hasAccessibilityPermission ? "窗口探测中" : "等待辅助功能权限"
-        }
-        return "未配置"
-    }
-
-    /// 把 Hook 条目合并进该应用的配置文件（先备份、只追加）。文件操作在后台，结果回到主线程。
-    func enableAgentSignals(for kind: SupportedAgentKind) async {
-        guard !isAgentHookBusy else { return }
-        isAgentHookBusy = true
-        defer { isAgentHookBusy = false }
-
-        let bundleID = preferredAgentBundleID(for: kind)
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let stageBar = AgentHookInstaller.defaultStageBarDirectory()
-        let result = await Task.detached(priority: .userInitiated) {
-            Result { try AgentHookInstaller.install(for: kind, bundleID: bundleID, homeDirectory: home, stageBarDirectory: stageBar) }
-        }.value
-
-        switch result {
-        case .success(let summary):
-            agentSignalMonitor.ensureSignalDirectoryWatching()
-            refreshAgentHookStates()
-            var notice = "已启用：修改了 \(Self.abbreviated(summary.configFile.path))"
-            if let backup = summary.backupFile {
-                notice += "，原配置备份为 \(Self.abbreviated(backup.path))"
-            } else {
-                notice += "（文件原本不存在，由 StageBar 创建）"
-            }
-            if kind == .minimaxCode, isAgentAppRunning(kind) {
-                notice += "。重启 MiniMax Code 后生效"
-            }
-            agentSignalNotices[kind] = notice
-        case .failure(let error):
-            refreshAgentHookStates()
-            agentSignalError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-        }
-    }
-
-    /// 无痕卸载：只拿掉 StageBar 写进去的条目与它建的容器 / 文件，并清掉还在显示的旧信号。
-    func disableAgentSignals(for kind: SupportedAgentKind) async {
-        guard !isAgentHookBusy else { return }
-        isAgentHookBusy = true
-        defer { isAgentHookBusy = false }
-
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let stageBar = AgentHookInstaller.defaultStageBarDirectory()
-        let result = await Task.detached(priority: .userInitiated) {
-            Result { try AgentHookInstaller.uninstall(for: kind, homeDirectory: home, stageBarDirectory: stageBar) }
-        }.value
-
-        switch result {
-        case .success(let summary):
-            refreshAgentHookStates()
-            for bundleID in kind.bundleIDs {
-                agentSignalMonitor.handleApplicationTermination(bundleID: bundleID)
-            }
-            var notice = summary.removedConfigFile
-                ? "已停用并移除，配置文件已删除（它原本就是 StageBar 创建的）。"
-                : "已停用并移除，配置恢复到启用前的样子。"
-            if summary.keptBackup {
-                let config = AgentHookInstaller.configURL(for: kind, homeDirectory: home)
-                notice += "你在启用之后改过这份配置，所以备份保留在 \(Self.abbreviated(AgentHookInstaller.backupURL(forConfig: config).path))。"
-            }
-            agentSignalNotices[kind] = notice
-        case .failure(let error):
-            refreshAgentHookStates()
-            agentSignalError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-        }
-    }
-
     func clearAgentSignalError() {
         agentSignalError = nil
-    }
-
-    /// 演示一遍：工作中 → 等待确认 → 刚刚完成。需要这款应用在停靠栏里才看得到。
-    func runAgentSignalTest(for kind: SupportedAgentKind) {
-        agentSignalMonitor.runTestSignalSequence(for: preferredAgentBundleID(for: kind))
-    }
-
-    func setGeminiAXObservingEnabled(_ enabled: Bool) {
-        guard isGeminiAXObservingEnabled != enabled else { return }
-        isGeminiAXObservingEnabled = enabled
-        AppStorage.saveGeminiAXObservingEnabled(enabled)
-        agentSignalMonitor.geminiAXObserver.setEnabled(enabled)
-        syncAgentPool()
-    }
-
-    /// 侧边栏右键「开启工作状态灯…」：打开偏好设置并直接定位到「AI 协作」。
-    func openAgentSignalSettings() {
-        refreshAgentApps()
-        refreshAgentHookStates()
-        refreshAgentMCPConfigStates()
-        selectedSettingsTab = .aiCollaboration
-        onOpenAgentSignalSettings?()
-    }
-
-    /// 把 StageBar 要追加的 Hook 条目复制到剪贴板（不含用户配置里的任何内容）。
-    @discardableResult
-    func copyAgentHookConfig(for kind: SupportedAgentKind) -> Bool {
-        let snippet = AgentHookInstaller.previewConfigSnippet(
-            for: kind, bundleID: preferredAgentBundleID(for: kind)
-        )
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        return pasteboard.setString(snippet, forType: .string)
     }
 
     private static func abbreviated(_ path: String) -> String {
@@ -2045,16 +2665,11 @@ final class StageStore: ObservableObject {
             forName: NSWorkspace.didLaunchApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] note in
-            let bundleID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.refreshSpaceStatuses()
                 self.triggerImmediateSample()
-                // Gemini 启动后窗口探测的条件可能成立了，不必等它的下一个节拍
-                self.agentSignalMonitor.geminiAXObserver.refresh()
-                // 桌面 Agent App 刚启动：Agent 池里的「在不在运行」要跟着变
-                self.syncAgentPoolAfterAppChange(bundleID: bundleID)
             }
         }
 
@@ -2062,18 +2677,11 @@ final class StageStore: ObservableObject {
             forName: NSWorkspace.didTerminateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] note in
-            let bundleID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.refreshSpaceStatuses()
                 self.triggerImmediateSample()
-                // Agent 退出：它的工作状态立刻清空，不留一个永远「工作中」的灯；Agent 池里的在线状态也跟着变
-                if let bundleID, SupportedAgentKind.matching(bundleID: bundleID) != nil {
-                    self.agentSignalMonitor.handleApplicationTermination(bundleID: bundleID)
-                    self.syncAgentPoolAfterAppChange(bundleID: bundleID)
-                }
-                self.agentSignalMonitor.geminiAXObserver.refresh()
             }
         }
 
@@ -2166,21 +2774,15 @@ final class StageStore: ObservableObject {
         monitorCadence = desired
         monitorTimer?.invalidate()
         monitorTimer = nil
-        // 熄屏 / 锁屏期间 Gemini 的窗口探测也跟着停
-        agentSignalMonitor.geminiAXObserver.setPaused(desired == .paused)
 
         if desired == .paused {
-            // 暂停前把今日时长落盘
             persistUsageNow()
             return
         }
 
-        // 从暂停恢复：重置计时起点，避免把离开期间的时间记到前台应用上
         if previous == .paused {
             lastSampleDate = Date()
             refreshSpaceStatuses()
-            // 睡眠期间积压的「工作中」信号早已失联，立刻巡检一次而不是等看门狗的下一个节拍
-            agentSignalMonitor.sweepNow()
         }
         // 回到全速时立即刷新一次：暂停恢复，或从降频态切回（此时上一次采样可能已是 10 秒前，例如在设置里改了菜单栏显示样式）
         if previous != .active {
@@ -2303,7 +2905,7 @@ final class StageStore: ObservableObject {
     }
 
     private(set) var headlessACPRunner: HeadlessACPRunner?
-    private(set) var guiDispatcher: GUIDispatcher?
+    private(set) var agentRegistry: AgentRegistry?
     private(set) var taskDispatchRouter: TaskDispatchRouter?
 
     private func setupAgentMail() {
@@ -2325,20 +2927,46 @@ final class StageStore: ObservableObject {
                     return [AgentMCPServer.acpSessionMCPServerConfig(port: activePort, supportsHTTP: supportsHTTP)]
                 }
             )
-            let gui = GUIDispatcher(mailStore: mailStore, dispatchService: self.mailDispatch)
-            let router = TaskDispatchRouter(acpRunner: runner, guiDispatcher: gui)
+            acpWorkspaceVisibleBox.set(isACPWorkspaceVisible)
+            runner.canPresentInteractivePermission = { [visibleBox = acpWorkspaceVisibleBox] in
+                visibleBox.get()
+            }
+            runner.onStreamEvent = { [weak self] event in
+                DispatchQueue.main.async {
+                    self?.handleHeadlessACPStreamEvent(event)
+                }
+            }
+            let registry = AgentRegistry(
+                mailStore: mailStore,
+                sharedACPRunner: runner
+            )
+            let router = TaskDispatchRouter(registry: registry)
             let server = AgentMCPServer(
                 mailStore: mailStore,
-                // 桌面感知（`/desktop-mcp`）：默认关闭，打开后还要带令牌才能访问。开关每次请求时现读。
                 desktopMCP: DesktopMCPService(
                     backend: MacOSDesktopSurface(environment: .live),
                     isEnabled: { AppStorage.loadDesktopMCPEnabled() }
                 ),
-                dispatchRouter: router
+                dispatchRouter: router,
+                agentRegistry: registry,
+                projectRoleStarter: { [weak self] request, completion in
+                    Task { @MainActor [weak self] in
+                        guard let self else {
+                            completion(.failure(AgentCollaborationError(code: "store_unavailable", message: "StageBar 未就绪")))
+                            return
+                        }
+                        do {
+                            let res = try self.startProjectRoles(request)
+                            completion(.success(res))
+                        } catch {
+                            completion(.failure(error))
+                        }
+                    }
+                }
             )
             portBox.server = server
             self.headlessACPRunner = runner
-            self.guiDispatcher = gui
+            self.agentRegistry = registry
             self.taskDispatchRouter = router
             self.agentMailStore = mailStore
             self.agentMCPServer = server
@@ -2354,9 +2982,9 @@ final class StageStore: ObservableObject {
                 }
             }
 
-            refreshAgentMailSnapshot()
-            // 邮局建好（老库也已升级）之后，把此刻的发现结果并进 Agent 池
-            syncAgentPool()
+            refreshAgentMailSnapshot { [weak self] in
+                self?.syncAgentPool()
+            }
             if agentMCPEnabled {
                 server.start(port: agentMCPPort)
             } else {
@@ -2367,29 +2995,15 @@ final class StageStore: ObservableObject {
         }
     }
 
-    // MARK: - 物理 Agent 池（协作框架）
+    // MARK: - 物理 ACP Agent 池
 
-    /// Agent 池两次同步之间的最小间隔。信号每变一次都会触发，不节流的话一次繁忙的会话里每秒要写好几回库。
     private static let agentPoolSyncInterval: TimeInterval = 1
     private var agentPoolSyncLastRun: Date?
     private var agentPoolSyncPending: DispatchWorkItem?
     private let agentPoolSyncQueue = DispatchQueue(label: "com.stagebar.agentmail.pool", qos: .utility)
 
-    /// 桌面 Agent App 启动 / 退出之后同步 Agent 池（只认支持的那几款 App）。通知到达的那一刻
-    /// `runningApplications` 不一定已经更新，所以除了立刻同步，再在节流窗口之外补一次，保证读到的是稳定后的状态。
-    private func syncAgentPoolAfterAppChange(bundleID: String?) {
-        guard startsBackgroundServices, let bundleID, SupportedAgentKind.matching(bundleID: bundleID) != nil else { return }
-        syncAgentPool()
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.agentPoolSyncInterval + 0.5) { [weak self] in
-            self?.syncAgentPool()
-        }
-    }
-
-    /// 把此刻的发现结果并进协作框架的 Agent 池（`agents` 表）：ACP 扫描到的 CLI + 装了的桌面 Agent App。
-    /// 节流到最多每秒一次，窗口内的最后一次触发一定会补跑；写库在后台队列，不占主线程。
-    /// 邮局没建起来时什么都不做；离线自测（不启动后台服务）也不写池子。
     func syncAgentPool() {
-        guard startsBackgroundServices, agentMailStore != nil else { return }
+        guard startsBackgroundServices, hasLoadedInitialMailSnapshot, agentMailStore != nil else { return }
         let now = Date()
         if let last = agentPoolSyncLastRun, now.timeIntervalSince(last) < Self.agentPoolSyncInterval {
             guard agentPoolSyncPending == nil else { return }
@@ -2408,52 +3022,30 @@ final class StageStore: ObservableObject {
         guard let mailStore = agentMailStore else { return }
         agentPoolSyncQueue.async {
             do {
-                try mailStore.syncDiscoveredAgents(updates)
+                try mailStore.syncDiscoveredAgents(updates, insertMissing: false)
             } catch {
-                // 同步失败不打扰使用：下一次发现结果变化时会再试
                 agentPoolLogger.error("agent pool sync failed: \(error.localizedDescription)")
             }
         }
     }
 
-    /// 此刻的发现结果，只读当前状态、不写库。映射规则在 `AgentPoolMapping`（纯函数，离线可测）。
     func currentAgentPoolUpdates() -> [DiscoveredAgentUpdate] {
-        var updates = acpSessions.map { session in
-            AgentPoolMapping.acpUpdate(
-                agentID: session.id,
-                displayName: session.agent.displayName,
-                commandPath: session.agent.commandPath,
-                isVerified: session.agent.isVerified
-            )
-        }
-        for kind in SupportedAgentKind.allCases {
-            // 没装的不进列表：池里对应的行会被记成下线
-            guard agentAppURLs[kind] != nil else { continue }
-            let bundleIDs = kind.bundleIDs
-            let running = isAgentAppRunning(kind)
-            // 用实际在跑的那个版本的 Bundle ID（MiniMax 有国内 / 国际两个）
-            let bundleID = running
-                ? NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier).first { bundleIDs.contains($0) }
-                    ?? preferredAgentBundleID(for: kind)
-                : preferredAgentBundleID(for: kind)
-            // 多个会话同时有信号时取最忙的那个（waiting > working > justFinished > idle）
-            let workState = bundleIDs.compactMap { agentSignals[$0] }
-                .map(\.state)
-                .max { $0.aggregatePriority < $1.aggregatePriority }?
-                .rawValue
-            var hasLiveSignalSource = false
-            if let hookState = agentHookStates[kind], hookState.isInstalled, !hookState.isExplicitlyDisabled {
-                hasLiveSignalSource = true
-            } else if kind.supportsAXObserving, isGeminiAXObservingEnabled, hasAccessibilityPermission {
-                hasLiveSignalSource = true
+        var updates: [DiscoveredAgentUpdate] = []
+        for record in availableACPPoolTemplates where record.source == .discovered && record.agentID.hasPrefix(AgentID.acpPrefix) {
+            let strippedID = String(record.agentID.dropFirst(AgentID.acpPrefix.count))
+            let hasLiveSession = acpSessions.contains {
+                $0.poolAgentID == record.agentID && ($0.agent.isVerified || $0.childPID != nil)
             }
-            updates.append(AgentPoolMapping.guiUpdate(GUIAgentObservation(
-                bundleID: bundleID,
-                displayName: kind.displayName,
-                isRunning: running,
-                workState: workState,
-                hasLiveSignalSource: hasLiveSignalSource
-            )))
+            let resolvedSpec = HeadlessCommandResolver.resolve(agent: record)
+            let executableReady = (resolvedSpec != nil)
+            let isOnline = executableReady && (record.isConnectivityVerified || hasLiveSession || record.status == .online)
+            updates.append(AgentPoolMapping.acpUpdate(
+                agentID: strippedID,
+                displayName: record.displayName,
+                commandPath: resolvedSpec?.executablePath ?? record.commandPath,
+                commandArgs: resolvedSpec?.arguments ?? record.commandArgs,
+                isVerified: isOnline
+            ))
         }
         return updates
     }
@@ -2484,7 +3076,7 @@ final class StageStore: ObservableObject {
         if changed {
             Task { [weak self] in
                 let home = FileManager.default.homeDirectoryForCurrentUser
-                let stageBar = AgentHookInstaller.defaultStageBarDirectory()
+                let stageBar = AgentMCPConfigInstaller.defaultStageBarDirectory()
                 let report = await Task.detached(priority: .utility) {
                     AgentMCPConfigInstaller.syncPortIfInstalledWithReport(port: port, homeDirectory: home, stageBarDirectory: stageBar)
                 }.value
@@ -2525,6 +3117,47 @@ final class StageStore: ObservableObject {
     /// 打开邮局窗口。`focus` 非空时选中它的项目并落到那个角色上（收件箱或发信）。
     /// 定位请求由 AppDelegate 在窗口已经到前台之后再发布（`requestMailFocus`）：窗口已存在时视图不会再次
     /// `onAppear`，只靠 `pendingMailFocus` 的变化来响应。
+    /// 在统一「AI 协作台」窗口中直接切到「ACP 会话」页签，并按需定位到指定实例（未指定时优先落到待审批实例）。
+    func openCollabACPView(sessionID: String? = nil) {
+        if let sessionID {
+            activeACPSessionID = sessionID
+        } else if let pendingApproval = acpSessions.first(where: { $0.runState == .needsApproval }) {
+            activeACPSessionID = pendingApproval.id
+        }
+        pendingMailWindowMode = .acp
+        openAgentMailWindow()
+    }
+
+    /// 同步统一「AI 协作台」窗口在屏幕上的打开/最小化/关闭状态，以精确更新 `isACPWorkspaceVisible`。
+    func setCollabWindowOpen(_ open: Bool) {
+        guard isCollabWindowOpen != open else { return }
+        isCollabWindowOpen = open
+        syncACPWorkspaceVisibility()
+    }
+
+    /// 同步统一「AI 协作台」当前激活的页签模式（仅窗口打开且处于 `.acp` 页签时 `isACPWorkspaceVisible` 为 `true`）。
+    func setActiveCollabWindowMode(_ mode: MailWindowMode) {
+        if mode == .acp {
+            let currentHasApproval = activeACPSession.map {
+                $0.runState == .needsApproval || $0.pendingPermission != nil
+            } ?? false
+            if !currentHasApproval,
+               let pending = acpSessions.first(where: { $0.runState == .needsApproval || $0.pendingPermission != nil }) {
+                activeACPSessionID = pending.id
+            }
+        }
+        guard activeCollabWindowMode != mode else { return }
+        activeCollabWindowMode = mode
+        syncACPWorkspaceVisibility()
+    }
+
+    private func syncACPWorkspaceVisibility() {
+        let next = isCollabWindowOpen && (activeCollabWindowMode == .acp)
+        if isACPWorkspaceVisible != next {
+            isACPWorkspaceVisible = next
+        }
+    }
+
     func openAgentMailWindow(focus: MailFocusRequest? = nil) {
         if let focus, !mailProjects.contains(where: { $0.id == focus.projectID }) {
             refreshAgentMailSnapshot { [weak self] in
@@ -2622,16 +3255,26 @@ final class StageStore: ObservableObject {
         let generation = mailSnapshotGeneration
         mailRefreshQueue.async { [weak self] in
             let fetched = try? mailStore.fetchOverviewSnapshot()
+            let fetchedAllAgents = ((try? mailStore.listAgents(includeArchived: true)) ?? []).filter { $0.channelType == .acp }
+            let fetchedActiveAgents = fetchedAllAgents.filter { !$0.archived }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard self.mailSnapshotGeneration == generation else {
                     completion?()
                     return
                 }
-                // 按 agent_name 推断关联 App 要看本机的应用列表，放到主线程上做
-                let snapshot = fetched.map { Self.applyingInferredBindings(to: $0, candidates: self.mailBindingCandidates) }
-                if let snapshot {
+                let poolChanged = (self.agentPoolRecords != fetchedActiveAgents)
+                if self.allAgentPoolRecords != fetchedAllAgents {
+                    self.allAgentPoolRecords = fetchedAllAgents
+                }
+                if poolChanged {
+                    self.agentPoolRecords = fetchedActiveAgents
+                    self.rebuildACPSessionsFromPool()
+                }
+                if let snapshot = fetched {
                     let oldUnread = self.totalUnreadMailCount
+                    let wasInitialized = self.hasLoadedInitialMailSnapshot
+                    self.hasLoadedInitialMailSnapshot = true
                     if self.mailProjects != snapshot.projects {
                         self.mailProjects = snapshot.projects
                     }
@@ -2643,6 +3286,9 @@ final class StageStore: ObservableObject {
                     }
                     if oldUnread != self.totalUnreadMailCount {
                         self.onMailUnreadCountChanged?()
+                        if wasInitialized && snapshot.totalUnreadCount > oldUnread {
+                            self.playCollaborationSound(.ownerInbox)
+                        }
                     }
                 }
                 completion?()
@@ -2724,16 +3370,16 @@ final class StageStore: ObservableObject {
         }
     }
 
-    /// 重置协作台数据：先停掉所有活跃的无头 ACP 与 GUI 派发，再在后台清空项目/角色/任务/邮件（保留物理 Agent 池），
+    /// 重置协作台数据：在后台队列先停掉所有活跃的无头 ACP 派发（不阻塞主线程 UI），再清空项目/角色/任务/邮件（保留物理 Agent 池），
     /// 绝不删除磁盘上的项目代码目录；完成后同步刷新快照与物理 Agent 池。
     func resetCollaborationData(completion: @escaping @MainActor (Result<CollaborationResetResult, Error>) -> Void) {
         guard let mailStore = agentMailStore else {
             completion(.failure(AgentCollaborationError(code: "mail_store_unavailable", message: "协作台数据库还没有准备好")))
             return
         }
-        headlessACPRunner?.shutdownAll()
-        guiDispatcher?.shutdownAll()
+        let acpRunner = headlessACPRunner
         mailRefreshQueue.async { [weak self] in
+            acpRunner?.shutdownAll()
             let result = Result { try mailStore.resetCollaborationData() }
             Task { @MainActor [weak self] in
                 if case .success = result, let self {
@@ -2828,31 +3474,20 @@ final class StageStore: ObservableObject {
 
     // MARK: - 邮局中栏：单封列表、按角色筛选、角色与 App 的绑定
 
-    /// 除受管应用之外，本机可能装着的 AI 桌面应用。只用来发现「哪些可以关联」；没装的不会出现在候选里。
-    /// ZCode / MiniMax / Gemini 跟着 `SupportedAgentKind` 走，不在这里重复写。
+    /// 除受管应用之外，本机可能装着的 AI 桌面应用（供手动「去处理」找不到应用时兜底提示）。
     private static let extraAIDesktopBundleIDs = [
         "com.google.antigravity",
         "com.anthropic.claudefordesktop",
         "com.todesktop.230313mzl4w4u92",
     ]
 
-    /// 按 `agent_name` 推断关联 App 时认的关键词，顺序即优先级。只认这几个明确的词：
-    /// `claude` / `cursor` / `codex` 多半是命令行工具，只有同名应用已经在停靠栏里时才认。
-    private static let inferenceRules: [(keyword: String, bundleIDs: [String])] = [
-        ("antigravity", ["com.google.antigravity"]),
-        ("zcode", SupportedAgentKind.zcode.bundleIDs),
-        ("minimax", SupportedAgentKind.minimaxCode.bundleIDs),
-        ("gemini", SupportedAgentKind.gemini.bundleIDs),
-    ]
-    private static let managedOnlyInferenceKeywords = ["cursor", "claude", "codex"]
-
-    /// 可关联 App 候选的缓存：算一次要向 LaunchServices 问好几次，左栏每个角色行都会来取。
+    /// 可关联 App 候选的缓存。
     private var mailBindingCandidateCache: (key: String, at: Date, candidates: [MailBindingCandidate])?
     private static let mailBindingCandidateCacheTTL: TimeInterval = 5
     /// Bundle ID → 应用名。只在主线程上读写。
     private static var installedAppNames: [String: String?] = [:]
 
-    /// 可以把角色关联到的 App：停靠栏里的受管应用在前，其后是本机装了的 AI 桌面应用。
+    /// 本机已安装与受管的桌面应用候选（仅供手动「去处理」降级菜单使用；角色选型统一走 `agentPoolRecords`）。
     var mailBindingCandidates: [MailBindingCandidate] {
         let key = managedApps.map(\.bundleIdentifier).joined(separator: "|")
         if let cache = mailBindingCandidateCache, cache.key == key,
@@ -2890,181 +3525,434 @@ final class StageStore: ObservableObject {
         return name
     }
 
-    /// `agent_name` 里带着明确的应用名、且这个应用本机正好装着（或已在停靠栏里）时，推断出它的 Bundle ID。
-    /// 命中多个就不猜；没有手动绑定时才轮得到它。
-    static func inferredBundleID(agentName: String?, candidates: [MailBindingCandidate]) -> String? {
-        guard let agentName, !agentName.isEmpty else { return nil }
-        let lowered = agentName.lowercased()
-        var hits = Set<String>()
-        for rule in inferenceRules where lowered.contains(rule.keyword) {
-            for bundleID in rule.bundleIDs where candidates.contains(where: { $0.bundleID == bundleID }) {
-                hits.insert(bundleID)
-            }
-        }
-        for keyword in managedOnlyInferenceKeywords where lowered.contains(keyword) {
-            for candidate in candidates
-            where candidate.isManaged && candidate.name.lowercased().contains(keyword) {
-                hits.insert(candidate.bundleID)
-            }
-        }
-        return hits.count == 1 ? hits.first : nil
-    }
+    // MARK: - 统一 Agent Pool 角色选型与连通性验证
 
-    /// 把按 `agent_name` 推断出来的关联补进快照：角色的 `bundleID` / `bindingSource`，以及按应用汇总的未读数
-    /// （存储层只知道手动绑定与会话上报，推断出来的角色在这里把未读数算到推断出的 App 头上）。
-    /// 纯函数：存储层在后台队列上跑，推断要看本机的应用列表，所以放在主线程这一侧做。
-    static func applyingInferredBindings(
-        to snapshot: MailOverviewSnapshot,
-        candidates: [MailBindingCandidate]
-    ) -> MailOverviewSnapshot {
-        var unreadByBundle = snapshot.unreadByBundleID
-        let projects = snapshot.projects.map { project -> MailProjectSummary in
-            var project = project
-            project.roles = project.roles.map { role in
-                var role = role
-                // 手动绑定过（包括「明确不要关联」）或会话已上报的，都不再推断
-                guard role.bindingSource == .none, role.manualBundleID == nil,
-                      let bundleID = inferredBundleID(agentName: role.latestAgentName, candidates: candidates) else {
-                    return role
-                }
-                role.bundleID = bundleID
-                role.bindingSource = .inferred
-                if role.unreadCount > 0 {
-                    unreadByBundle[bundleID, default: 0] += role.unreadCount
-                }
-                return role
-            }
-            return project
-        }
-        return MailOverviewSnapshot(projects: projects, totalUnreadCount: snapshot.totalUnreadCount, unreadByBundleID: unreadByBundle)
-    }
-
-    /// 手动把某个角色关联到 App（或改绑 / 取消）。`bundleID` 的含义见 `AgentMailStore.setRoleBinding`。
-    func setMailRoleBinding(projectID: String, role: String, bundleID: String?) throws {
+    /// 将项目中的角色直接分配给 Agent Pool 里的物理 Agent（`agentID == nil` 表示取消分配），
+    /// 内部走 `configureProject` 完整校验（含唯一写权限与防自审互斥校验）。
+    func assignRoleAgent(projectID: String, role: String, agentID: String?) throws {
         guard let mailStore = agentMailStore else {
             throw AgentMailError.databaseError("协作台存储尚未就绪")
         }
-        try mailStore.setRoleBinding(projectID: projectID, role: role, bundleID: bundleID)
+        let input = ProjectRoleInput(role: role, agentID: agentID, agentIDProvided: true)
+        _ = try mailStore.configureProject(project: projectID, roles: [input])
         refreshAgentMailSnapshot()
     }
 
-    // MARK: - 一键处理（「去处理」）
-
-    func setAgentMailAutoSubmit(_ enabled: Bool) {
-        agentMailAutoSubmit = enabled
+    /// 在任务看板/项目角色编辑器中创建或更新项目角色配置（角色名、职责、权限、物理 Agent、互斥角色一步完成）。
+    func saveProjectRole(projectID: String, input: ProjectRoleInput) throws {
+        guard let mailStore = agentMailStore else {
+            throw AgentMailError.databaseError("协作台存储尚未就绪")
+        }
+        _ = try mailStore.configureProject(project: projectID, roles: [input])
+        refreshAgentMailSnapshot()
     }
 
-    func setAgentMailSingleWindowDirectFill(_ enabled: Bool) {
-        agentMailSingleWindowDirectFill = enabled
-    }
-
-    /// 按 App 改提交键。和默认键一样时就把覆盖删掉。
-    func setAgentMailSubmitKey(_ key: AgentSubmitKey, forBundleID bundleID: String) {
-        var overrides = agentMailSubmitKeyOverrides
-        if key == AgentAppAdapter.forBundleID(bundleID).profile.defaultSubmitKey {
-            overrides[bundleID] = nil
+    /// 在 Agent Pool 管理界面手动登记一个自定义 Agent（`manual:<slug>`）。
+    @discardableResult
+    func createManualAgent(
+        slug rawSlug: String,
+        displayName: String,
+        channelType: AgentChannelType,
+        modelID: String,
+        customCapabilities: [String],
+        concurrencyMode: AgentConcurrencyMode,
+        bundleID: String,
+        commandPath: String,
+        commandArgs: [String] = [],
+        autoVerify: Bool = true
+    ) throws -> AgentRecord {
+        guard let mailStore = agentMailStore else {
+            throw AgentMailError.databaseError("协作台存储尚未就绪")
+        }
+        let cleanedSlug = rawSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fullID = cleanedSlug.lowercased().hasPrefix(AgentID.manualPrefix)
+            ? cleanedSlug
+            : AgentID.manualPrefix + cleanedSlug
+        var input = AgentMetadataInput(agentID: fullID)
+        input.displayName = displayName
+        input.channelType = channelType
+        input.modelID = modelID
+        input.capabilities = customCapabilities.filter { !AgentCapabilityTokens.isSystemCapability($0) }
+        input.concurrencyMode = concurrencyMode
+        if channelType == .gui {
+            input.bundleID = bundleID
         } else {
-            overrides[bundleID] = key
+            input.commandPath = commandPath
+            input.commandArgs = commandArgs
         }
-        agentMailSubmitKeyOverrides = overrides
+        let created = try mailStore.upsertAgent(input)
+        refreshAgentMailSnapshot()
+        if autoVerify {
+            verifyAgent(id: created.agentID)
+        }
+        return created
     }
 
-    func setMailRoleWindowHint(projectID: String, role: String, hint: String) throws {
+    /// 第 1 层（本机扫描）→ 第 2 层（我的 ACP Agent Pool）：显式加入一个 ACP 目录项（支持直连二进制或 `npx` 桥接）。
+    @discardableResult
+    func addCatalogACPAgentToPool(
+        _ item: DiscoveredACPCatalogItem,
+        autoVerify: Bool = true
+    ) throws -> AgentRecord {
         guard let mailStore = agentMailStore else {
             throw AgentMailError.databaseError("协作台存储尚未就绪")
         }
-        try mailStore.setRoleWindowHint(projectID: projectID, role: role, hint: hint)
+        guard let commandPath = item.scanState.launchCommandPath else {
+            throw AgentCollaborationError.invalid("\(item.displayName) 尚未在本机定位到可执行文件或 ACP 桥接")
+        }
+        let record = try mailStore.addCatalogAgentToPool(
+            agentID: item.poolAgentID,
+            displayName: item.displayName,
+            channelType: .acp,
+            commandPath: commandPath,
+            commandArgs: item.scanState.launchArguments,
+            concurrencyMode: .multiSession,
+            status: .offline
+        )
+        refreshAgentMailSnapshot()
+        if autoVerify {
+            verifyAgent(id: record.agentID)
+        }
+        return record
+    }
+
+    /// 在 Agent Pool 管理界面编辑任意已有 Agent 的元数据（自动保留系统 `verified:*` / `cap:*` 能力标签）。
+    @discardableResult
+    func updateAgentPoolProfile(
+        agentID: String,
+        displayName: String,
+        modelID: String,
+        customCapabilities: [String],
+        concurrencyMode: AgentConcurrencyMode,
+        bundleID: String? = nil,
+        commandPath: String? = nil,
+        commandArgs: [String]? = nil,
+        updatePermissionPolicy: Bool = false,
+        permissionPolicyOverride: HeadlessPermissionPolicy? = nil
+    ) throws -> AgentRecord {
+        guard let mailStore = agentMailStore else {
+            throw AgentMailError.databaseError("协作台存储尚未就绪")
+        }
+        let updated = try mailStore.updateAgentProfile(
+            agentID: agentID,
+            displayName: displayName,
+            modelID: modelID,
+            customCapabilities: customCapabilities,
+            concurrencyMode: concurrencyMode,
+            bundleID: bundleID,
+            commandPath: commandPath,
+            commandArgs: commandArgs,
+            updatePermissionPolicy: updatePermissionPolicy,
+            permissionPolicyOverride: permissionPolicyOverride
+        )
+        if updatePermissionPolicy {
+            let effective = permissionPolicyOverride ?? defaultACPPermissionPolicy
+            for session in acpSessions where session.poolAgentID == agentID {
+                session.setPermissionPolicy(effective)
+            }
+            headlessACPRunner?.applyPermissionPolicy(effective, forAgentID: agentID)
+        }
+        refreshAgentMailSnapshot()
+        return updated
+    }
+
+    /// 归档或恢复 Agent Pool 中的条目。
+    func setAgentArchived(agentID: String, archived: Bool) throws {
+        guard let mailStore = agentMailStore else {
+            throw AgentMailError.databaseError("协作台存储尚未就绪")
+        }
+        _ = try mailStore.setAgentArchived(agentID: agentID, archived: archived)
         refreshAgentMailSnapshot()
     }
 
-    /// 「去处理」的请求：收件角色关联的 App、指定的窗口关键字都从这里取。
+    /// 从「我的 Agent Pool」中彻底移出未被项目角色绑定的任意 Agent（移出后不会再被后台扫描自动加回）。
+    func removeAgentFromPool(agentID: String) throws {
+        guard let mailStore = agentMailStore else {
+            throw AgentMailError.databaseError("协作台存储尚未就绪")
+        }
+        try mailStore.removeAgentFromPool(agentID: agentID)
+        refreshAgentMailSnapshot()
+    }
+
+    /// 删除未被项目角色引用的手动登记（`manual:*`）Agent。
+    func deleteManualAgent(agentID: String) throws {
+        guard let mailStore = agentMailStore else {
+            throw AgentMailError.databaseError("协作台存储尚未就绪")
+        }
+        try mailStore.deleteManualAgent(agentID: agentID)
+        refreshAgentMailSnapshot()
+    }
+
+    func openAICollaborationSettings() {
+        selectedSettingsTab = .aiCollaboration
+        onOpenAgentSignalSettings?()
+    }
+
+    func acpSession(for record: AgentRecord) -> ACPSessionController? {
+        guard record.channelType == .acp else { return nil }
+        let sessionID = record.agentID.hasPrefix(AgentID.acpPrefix)
+            ? String(record.agentID.dropFirst(AgentID.acpPrefix.count))
+            : record.agentID
+        return acpSessions.first { !$0.isDispatchedSession && $0.id == sessionID }
+    }
+
+    func isCatalogACPAgentInPool(_ item: DiscoveredACPCatalogItem) -> Bool {
+        agentPoolRecords.contains { $0.agentID == item.poolAgentID }
+    }
+
+    func poolRecord(forACPSessionID id: String) -> AgentRecord? {
+        let target = AgentID.acp(id)
+        return allAgentPoolRecords.first(where: { $0.agentID == target })
+    }
+
+    func rescanAndSyncAgentPool() {
+        rescanACPAgents()
+        refreshAgentApps()
+        refreshAgentMCPConfigStates()
+        syncAgentPool()
+        refreshAgentMailSnapshot()
+    }
+
+    /// 读取全部全局角色协作模板（默认模板排首位）。
+    func fetchRoleTemplates() -> [RoleTemplateRecord] {
+        guard let mailStore = agentMailStore else { return [] }
+        return (try? mailStore.listRoleTemplates()) ?? []
+    }
+
+    /// 把指定模板（或 `"default"`）一键套用到项目角色配置中。
+    @discardableResult
+    func applyRoleTemplate(project: String, rootPath: String? = nil, templateID: String = "default") throws -> ProjectConfigurationResult {
+        guard let mailStore = agentMailStore else {
+            throw AgentMailError.databaseError("协作台存储尚未就绪")
+        }
+        let resolved = try mailStore.resolveRoleInputs(fromTemplate: templateID)
+        let result = try mailStore.configureProject(
+            project: project,
+            rootPath: rootPath,
+            agents: [],
+            roles: resolved.roles
+        )
+        refreshAgentMailSnapshot()
+        return result
+    }
+
+    /// 把某个项目的当前角色配置保存为全局默认角色模板。
+    @discardableResult
+    func saveProjectAsDefaultRoleTemplate(projectID: String, templateName: String) throws -> RoleTemplateRecord {
+        guard let mailStore = agentMailStore else {
+            throw AgentMailError.databaseError("协作台存储尚未就绪")
+        }
+        let roles = try mailStore.projectRoles(projectID: projectID)
+        guard !roles.isEmpty else {
+            throw AgentCollaborationError(code: "roles_not_configured", message: "当前项目还没有配置任何角色，无法存为模板")
+        }
+        let slug = "tpl-\(projectID)-\(Int(Date().timeIntervalSince1970) % 10000)"
+        let specs = roles.map { r in
+            RoleTemplateRoleSpec(
+                role: r.role,
+                agentID: r.agentID,
+                permissionMode: r.permissionMode,
+                exclusiveWith: r.exclusiveWith,
+                responsibility: r.responsibility,
+                windowTitleHint: r.windowTitleHint
+            )
+        }
+        let saved = try mailStore.saveRoleTemplate(
+            templateID: slug,
+            displayName: templateName,
+            description: "由项目「\(projectID)」角色配置一键保存的默认模板",
+            roles: specs,
+            setAsDefault: true
+        )
+        refreshAgentMailSnapshot()
+        return saved
+    }
+
+    /// 读取指定项目的完整角色配置列表（供项目角色编辑器使用）。
+    func fetchProjectRoles(projectID: String) -> [ProjectRoleRecord] {
+        guard let mailStore = agentMailStore else { return [] }
+        return (try? mailStore.projectRoles(projectID: projectID)) ?? []
+    }
+
+    /// 验证单个物理 Agent 的连通性并写回 Agent Pool。
+    func verifyAgent(id agentID: String, projectID: String? = nil) {
+        guard let registry = agentRegistry else { return }
+        guard !verifyingAgentIDs.contains(agentID) else { return }
+        verifyingAgentIDs.insert(agentID)
+        let context = verificationContext(forProjectID: projectID)
+        Task {
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.verifyingAgentIDs.remove(agentID)
+                }
+            }
+            if let report = try? await registry.verifyAgent(id: agentID, context: context) {
+                await MainActor.run { [weak self] in
+                    self?.agentVerificationReports[agentID] = report
+                    self?.refreshAgentMailSnapshot()
+                }
+            }
+        }
+    }
+
+    /// 依次验证 Agent Pool 中全部非归档的 ACP / GUI Agent。
+    func verifyAllAgents(projectID: String? = nil) {
+        guard let registry = agentRegistry else { return }
+        let ids = agentPoolRecords.map(\.agentID)
+        for id in ids { verifyingAgentIDs.insert(id) }
+        let context = verificationContext(forProjectID: projectID)
+        Task {
+            let reports = await registry.verifyAll(context: context)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                for id in ids { self.verifyingAgentIDs.remove(id) }
+                for report in reports {
+                    self.agentVerificationReports[report.agentID] = report
+                }
+                self.refreshAgentMailSnapshot()
+            }
+        }
+    }
+
+    private func verificationContext(forProjectID projectID: String?) -> AgentVerificationContext {
+        if let projectID, let project = mailProjects.first(where: { $0.id == projectID }) {
+            return AgentVerificationContext(
+                sampleProjectName: project.project.displayName,
+                sampleRootPath: project.project.rootPath
+            )
+        }
+        return AgentVerificationContext()
+    }
+
+    // MARK: - Owner 收件回切 & ACP 角色直接投递（零无障碍猜测）
+
+    /// 可选为项目 `Owner App` 的桌面软件候选（停靠栏受管应用 + 本机已安装的常见桌面 AI/终端应用）。
+    var ownerAppCandidates: [MailBindingCandidate] {
+        mailBindingCandidates
+    }
+
+    /// 手动指定或清除某项目的指挥端（Owner App）Bundle ID。
+    func setProjectOwnerApp(projectID: String, bundleID: String?) {
+        try? agentMailStore?.setProjectOwnerApp(project: projectID, bundleID: bundleID)
+        refreshAgentMailSnapshot()
+    }
+
+    /// 查询某项目下某个 ACP 角色的实时聚合运行状态（空闲 / 运行中 / 待审批 / 异常）以及对应会话 ID。
+    func acpRoleRuntimeInfo(projectID: String, role: String) -> (state: ACPAgentRunState, sessionID: String?, memoryText: String?) {
+        let sessions = acpSessions.filter { $0.projectID == projectID && $0.roleName == role }
+        if let approval = sessions.first(where: { $0.runState == .needsApproval }) {
+            return (.needsApproval, approval.id, nil)
+        }
+        if let running = sessions.first(where: { $0.runState == .thinking || $0.runState == .connecting }) {
+            return (.thinking, running.id, running.childPID != nil ? running.formattedMemory : nil)
+        }
+        if let err = sessions.first(where: { if case .error = $0.runState { return true } else { return false } }) {
+            return (err.runState, err.id, nil)
+        }
+        if let warm = sessions.first(where: { $0.childPID != nil }) {
+            return (.ready, warm.id, warm.formattedMemory)
+        }
+        return (.disconnected, sessions.first?.id, nil)
+    }
+
     func makeMailDispatchRequest(projectID: String, role: String, target: MailDispatchTarget) -> MailDispatchRequest? {
-        guard let project = mailProjects.first(where: { $0.id == projectID }),
-              let summary = project.roles.first(where: { $0.role == role }) else { return nil }
+        guard let project = mailProjects.first(where: { $0.id == projectID }) else { return nil }
+        let summary = project.roles.first(where: { $0.role == role })
         return MailDispatchRequest(
             projectID: projectID,
             projectDisplayName: project.project.displayName,
             rootPath: project.project.rootPath,
             toRole: role,
             target: target,
-            bundleID: summary.bundleID,
-            windowTitleHint: summary.windowTitleHint
+            ownerBundleID: project.project.ownerBundleID,
+            agentID: summary?.agentID
         )
     }
 
+    /// 统一处理「Owner 去收件」与「发入 ACP 会话」：
+    /// - `owner`：复制单行收件指令到剪贴板，并（非 `copyOnly` 时）切回该项目对应的 Owner 桌面软件；
+    /// - 执行角色（ACP）：直接拉起/复用该项目角色的 ACP 会话并投递或预填输入框，绝不弹“关联桌面软件”。
     func dispatchMail(_ request: MailDispatchRequest, mode: MailDispatchMode) {
-        Task { @MainActor in
-            _ = await mailDispatch.dispatch(request, mode: mode)
-        }
-    }
+        let instruction = MailDispatchInstruction.text(for: request)
 
-    /// 点角色行「切过去」：先按项目把它在关联 App 里的窗口拉到最前（和「去处理」同一套挑窗口的逻辑），
-    /// 再走和点击图标一样的切换链路（过场、同桌面避让）。用户在选择窗口的菜单里取消了就不切。
-    func switchToMailRole(_ role: MailRoleSummary, projectID: String) {
-        Task { @MainActor in
-            if let request = makeMailDispatchRequest(projectID: projectID, role: role.role, target: .roleUnread(unreadCount: role.unreadCount)),
-               await mailDispatch.raiseProjectWindow(request) == .cancelled {
-                return
-            }
-            activateApp(forMailRole: role)
-        }
-    }
-
-    /// 「指定匹配窗口」：列出关联 App 现在开着的窗口让用户点一个，从它的标题里取一段稳定的文字存成关键字。
-    /// 返回有没有存上；没存上的原因（没开窗口 / 取消 / 这个角色没关联 App）由调用方提示。
-    func chooseMailRoleWindow(projectID: String, role: String) async -> MailDispatchResult<String> {
-        guard let project = mailProjects.first(where: { $0.id == projectID }),
-              let summary = project.roles.first(where: { $0.role == role }),
-              let bundleID = summary.bundleID else { return .failure("这个角色还没有关联 App") }
-        let titles = await AgentAXReader.shared.windowTitles(bundleID: bundleID).filter { !$0.isEmpty }
-        guard !titles.isEmpty else { return .failure("关联的 App 现在没有开着的窗口") }
-        guard let chosen = await MailDispatchMenuPrompt().chooseWindowTitle(from: titles) else { return .cancelled }
-        let keywords = AgentWindowMatcher.keywords(
-            projectDisplayName: project.project.displayName, projectID: project.id, rootPath: project.project.rootPath
-        )
-        let appName = mailAppName(forBundleID: bundleID) ?? bundleID
-        let hint = AgentWindowMatcher.suggestedHint(fromWindowTitle: chosen, keywords: keywords, appName: appName)
-        do {
-            try setMailRoleWindowHint(projectID: projectID, role: role, hint: hint)
-        } catch {
-            return .failure(error.localizedDescription)
-        }
-        return .success(hint)
-    }
-
-    /// 「指定匹配窗口」+ 提示。
-    func chooseMailRoleWindowAndReport(projectID: String, role: String) async {
-        switch await chooseMailRoleWindow(projectID: projectID, role: role) {
-        case .success(let hint):
-            MailDispatchToastController.shared.show("以后按标题里的「\(hint)」识别 \(role) 的窗口", isError: false)
-        case .failure(let message):
-            MailDispatchToastController.shared.show(message, isError: true)
-        case .cancelled:
-            break
-        }
-    }
-
-    /// 「探测窗口元素」+ 提示。
-    func diagnoseMailRoleApp(projectID: String, role: String) async {
-        guard let summary = mailProjects.first(where: { $0.id == projectID })?.roles.first(where: { $0.role == role }),
-              let bundleID = summary.bundleID else {
-            MailDispatchToastController.shared.show("这个角色还没有关联 App", isError: true)
+        if mode == .copyOnly {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(instruction, forType: .string)
+            MailDispatchToastController.shared.show(request.isOwnerRole ? "收件指令已复制到剪贴板" : "处理指令已复制到剪贴板")
             return
         }
-        let copied = await copyMailAXDiagnostics(bundleID: bundleID)
-        MailDispatchToastController.shared.show(copied ? "诊断报告已复制" : "正在诊断另一个 App，稍后再试", isError: !copied)
+
+        if request.isOwnerRole {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(instruction, forType: .string)
+            let bid = request.ownerBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !bid.isEmpty {
+                let appLabel = mailAppName(forBundleID: bid) ?? bid
+                if let managed = managedApps.first(where: { $0.bundleIdentifier == bid }) {
+                    selectApp(managed)
+                } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    NSWorkspace.shared.openApplication(at: url, configuration: config)
+                }
+                MailDispatchToastController.shared.show("已切到 \(appLabel) 并复制收件指令，直接 ⌘V 回车即可")
+            } else {
+                MailDispatchToastController.shared.show("收件指令已复制（该项目尚未识别 Owner 软件，可在浮层点击指定）")
+            }
+            return
+        }
+
+        guard let agentID = request.agentID, !agentID.isEmpty else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(instruction, forType: .string)
+            MailDispatchToastController.shared.show("「\(request.toRole)」尚未分配 ACP Agent（指令已复制）", isError: true)
+            return
+        }
+
+        let promptToSend: String? = (mode == .fillAndSubmit) ? instruction : nil
+        do {
+            let result = try startProjectRoles(StartProjectRolesRequest(
+                project: request.projectID,
+                roles: [request.toRole],
+                openWorkspace: false,
+                prompt: promptToSend
+            ))
+            guard let outcome = result.outcomes.first(where: { $0.role == request.toRole }) ?? result.outcomes.first,
+                  outcome.state != "error", outcome.state != "skipped",
+                  let sid = outcome.sessionID,
+                  let session = acpSessions.first(where: { $0.id == sid }) else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(instruction, forType: .string)
+                MailDispatchToastController.shared.show("未能启动「\(request.toRole)」的 ACP 会话（指令已复制）", isError: true)
+                return
+            }
+            if mode == .fillOnly {
+                session.inputText = instruction
+                openCollabACPView(sessionID: session.id)
+                MailDispatchToastController.shared.show("指令已填入「\(request.toRole)」的 ACP 输入框")
+            } else {
+                openCollabACPView(sessionID: session.id)
+                MailDispatchToastController.shared.show("已发送至「\(request.toRole)」的 ACP 会话")
+            }
+        } catch {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(instruction, forType: .string)
+            let msg = (error as? AgentCollaborationError)?.message ?? error.localizedDescription
+            MailDispatchToastController.shared.show("启动「\(request.toRole)」ACP 会话失败：\(msg)（指令已复制）", isError: true)
+        }
     }
 
-    func clearMailRoleWindowHint(projectID: String, role: String) {
-        try? setMailRoleWindowHint(projectID: projectID, role: role, hint: "")
-    }
-
-    /// 「探测窗口元素」：诊断报告复制到剪贴板。返回有没有复制成。
-    func copyMailAXDiagnostics(bundleID: String) async -> Bool {
-        guard let report = await mailDispatch.diagnostics(bundleID: bundleID) else { return false }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(report, forType: .string)
-        return true
+    func switchToOwnerApp(projectID: String) {
+        guard let project = mailProjects.first(where: { $0.id == projectID }) else { return }
+        let bid = project.project.ownerBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bid.isEmpty else { return }
+        if let managed = managedApps.first(where: { $0.bundleIdentifier == bid }) {
+            selectApp(managed)
+        } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: config)
+        }
     }
 
     /// 「单封」列表。结果回来时调用方要自己确认项目 / 筛选条件还没变（用 `isCurrent` 之类的世代标记）。
@@ -3162,6 +4050,16 @@ final class StageStore: ObservableObject {
     }
 
     @discardableResult
+    func markAllRoleUnreadDone(projectID: String, role: String) throws -> Int {
+        guard let mailStore = agentMailStore else {
+            throw AgentMailError.databaseError("协作台存储尚未就绪")
+        }
+        let cleared = try mailStore.markAllRoleUnreadDone(projectID: projectID, role: role)
+        refreshAgentMailSnapshot()
+        return cleared
+    }
+
+    @discardableResult
     func createMailProject(name: String, rootPath: String? = nil) throws -> MailProject {
         guard let mailStore = agentMailStore else {
             throw AgentMailError.databaseError("协作台存储尚未就绪")
@@ -3183,9 +4081,19 @@ final class StageStore: ObservableObject {
         AgentMCPServer.configSnippet(for: preset, port: agentMCPPort)
     }
 
+    /// 生成供用户一键复制的 Owner 固定提示词（与 MCP `prompts/get: owner_orchestrator` 共用同一份动态模板）。
+    func ownerOrchestratorPrompt(project: String? = nil, rootPath: String? = nil) -> String {
+        AgentMCPServer.renderOwnerOrchestratorPrompt(
+            mailStore: agentMailStore,
+            project: project,
+            rootPath: rootPath
+        )
+    }
+
     func mcpConfigSnippet(for kind: SupportedAgentKind) -> String {
         switch kind {
         case .zcode: return mcpConfigSnippet(for: AgentMCPClientPreset.zcode)
+        case .antigravity: return mcpConfigSnippet(for: AgentMCPClientPreset.antigravity)
         case .minimaxCode: return mcpConfigSnippet(for: AgentMCPClientPreset.minimax)
         case .gemini: return mcpConfigSnippet(for: AgentMCPClientPreset.antigravity)
         }
@@ -3227,7 +4135,7 @@ final class StageStore: ObservableObject {
 
         let port = agentMCPPort
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let stageBar = AgentHookInstaller.defaultStageBarDirectory()
+        let stageBar = AgentMCPConfigInstaller.defaultStageBarDirectory()
         let result = await Task.detached(priority: .userInitiated) {
             Result {
                 try AgentMCPConfigInstaller.install(for: kind, port: port, homeDirectory: home, stageBarDirectory: stageBar)
@@ -3251,14 +4159,14 @@ final class StageStore: ObservableObject {
         }
     }
 
-    /// 单独移除某款桌面应用的本地邮局 MCP 配置。
+    /// 单独移除某款指挥端桌面应用的本地邮局 MCP 配置。
     func disableAgentMCP(for kind: SupportedAgentKind) async {
         guard !isAgentHookBusy else { return }
         isAgentHookBusy = true
         defer { isAgentHookBusy = false }
 
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let stageBar = AgentHookInstaller.defaultStageBarDirectory()
+        let stageBar = AgentMCPConfigInstaller.defaultStageBarDirectory()
         let result = await Task.detached(priority: .userInitiated) {
             Result {
                 try AgentMCPConfigInstaller.uninstall(for: kind, homeDirectory: home, stageBarDirectory: stageBar)
@@ -3275,110 +4183,5 @@ final class StageStore: ObservableObject {
             refreshAgentMCPConfigStates()
             agentSignalError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
-    }
-
-    /// 一键联合接入某款桌面应用：同时开启状态感知（Hook 或 Gemini AX）与已核实的本地邮局 MCP 配置。
-    func enableUnifiedIntegration(for kind: SupportedAgentKind) async {
-        guard !isAgentHookBusy else { return }
-        isAgentHookBusy = true
-        defer { isAgentHookBusy = false }
-
-        let bundleID = preferredAgentBundleID(for: kind)
-        let port = agentMCPPort
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let stageBar = AgentHookInstaller.defaultStageBarDirectory()
-
-        var notes: [String] = []
-
-        if kind.supportsAXObserving {
-            setGeminiAXObservingEnabled(true)
-            notes.append(hasAccessibilityPermission ? "已开启窗口状态探测" : "已开启窗口状态探测（待授予辅助功能权限）")
-        } else {
-            let hookResult = await Task.detached(priority: .userInitiated) {
-                Result { try AgentHookInstaller.install(for: kind, bundleID: bundleID, homeDirectory: home, stageBarDirectory: stageBar) }
-            }.value
-            switch hookResult {
-            case .success(let summary):
-                agentSignalMonitor.ensureSignalDirectoryWatching()
-                notes.append("已写入状态灯 Hook（\(Self.abbreviated(summary.configFile.path))）")
-            case .failure(let error):
-                refreshAgentHookStates()
-                refreshAgentMCPConfigStates()
-                agentSignalError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                return
-            }
-        }
-
-        if AgentMCPConfigInstaller.supportsAutoInstall(for: kind) {
-            let mcpResult = await Task.detached(priority: .userInitiated) {
-                Result { try AgentMCPConfigInstaller.install(for: kind, port: port, homeDirectory: home, stageBarDirectory: stageBar) }
-            }.value
-            switch mcpResult {
-            case .success(let summary):
-                notes.append("已写入协作台 MCP（\(Self.abbreviated(summary.configFile.path))）")
-            case .failure(let error):
-                refreshAgentHookStates()
-                refreshAgentMCPConfigStates()
-                agentSignalError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                return
-            }
-        } else {
-            notes.append("协作台 MCP 请点「复制 MCP 配置」在应用内添加")
-        }
-
-        if kind == .minimaxCode, isAgentAppRunning(kind) {
-            notes.append("重启 MiniMax Code 后生效")
-        }
-
-        refreshAgentHookStates()
-        refreshAgentMCPConfigStates()
-        agentSignalNotices[kind] = notes.joined(separator: "；")
-    }
-
-    /// 一键无痕移除某款桌面应用的全部 StageBar 接入（状态感知 + MCP 配置）。
-    func disableUnifiedIntegration(for kind: SupportedAgentKind) async {
-        guard !isAgentHookBusy else { return }
-        isAgentHookBusy = true
-        defer { isAgentHookBusy = false }
-
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let stageBar = AgentHookInstaller.defaultStageBarDirectory()
-
-        if kind.supportsAXObserving {
-            setGeminiAXObservingEnabled(false)
-        }
-
-        let hookInstalled = AgentHookInstaller.setupState(for: kind, homeDirectory: home).isInstalled
-        if hookInstalled {
-            let hookResult = await Task.detached(priority: .userInitiated) {
-                Result { try AgentHookInstaller.uninstall(for: kind, homeDirectory: home, stageBarDirectory: stageBar) }
-            }.value
-            if case .failure(let error) = hookResult {
-                refreshAgentHookStates()
-                refreshAgentMCPConfigStates()
-                agentSignalError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                return
-            }
-            for bundleID in kind.bundleIDs {
-                agentSignalMonitor.handleApplicationTermination(bundleID: bundleID)
-            }
-        }
-
-        if AgentMCPConfigInstaller.supportsAutoInstall(for: kind),
-           AgentMCPConfigInstaller.setupState(for: kind, homeDirectory: home).isInstalled {
-            let mcpResult = await Task.detached(priority: .userInitiated) {
-                Result { try AgentMCPConfigInstaller.uninstall(for: kind, homeDirectory: home, stageBarDirectory: stageBar) }
-            }.value
-            if case .failure(let error) = mcpResult {
-                refreshAgentHookStates()
-                refreshAgentMCPConfigStates()
-                agentSignalError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                return
-            }
-        }
-
-        refreshAgentHookStates()
-        refreshAgentMCPConfigStates()
-        agentSignalNotices[kind] = "已无痕移除 \(kind.displayName) 的 StageBar 状态灯与协作台接入，原有配置保持不变。"
     }
 }

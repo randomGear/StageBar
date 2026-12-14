@@ -16,6 +16,7 @@ struct DiscoveredAgentUpdate: Equatable, Sendable {
     var channelType: AgentChannelType
     var bundleID: String = ""
     var commandPath: String = ""
+    var commandArgs: [String] = []
     var concurrencyMode: AgentConcurrencyMode
     var status: AgentPoolStatus
 }
@@ -60,12 +61,19 @@ enum AgentPoolMapping {
         )
     }
 
-    static func acpUpdate(agentID: String, displayName: String, commandPath: String, isVerified: Bool) -> DiscoveredAgentUpdate {
+    static func acpUpdate(
+        agentID: String,
+        displayName: String,
+        commandPath: String,
+        commandArgs: [String] = [],
+        isVerified: Bool
+    ) -> DiscoveredAgentUpdate {
         DiscoveredAgentUpdate(
             agentID: AgentID.acp(agentID),
             displayName: displayName,
             channelType: .acp,
             commandPath: commandPath,
+            commandArgs: commandArgs,
             concurrencyMode: .multiSession,
             status: isVerified ? .online : .offline
         )
@@ -83,6 +91,7 @@ struct AgentMetadataInput: Equatable, Sendable {
     var concurrencyMode: AgentConcurrencyMode?
     var bundleID: String?
     var commandPath: String?
+    var commandArgs: [String]?
 }
 
 /// `configure_project` 里的一项角色配置。nil = 没传（不改）；只传 `{role, agent_id}` 就是热切换，只换映射。
@@ -215,7 +224,15 @@ extension AgentMailStore {
     /// - 1：`agents` / `project_roles` / `tasks` / `task_events` 四张表。
     /// - 2：`tasks` 多了 `parent_task_id` / `depends_on_json` 两列（父子与依赖）。
     /// - 3：新增 `task_dispatches` 表（Phase 2 无头子 Agent 派发记录）。
-    static let collaborationSchemaVersion: Int32 = 3
+    /// - 4：`agents` 新增 `verified_at` / `verification_summary` 两列（统一连通性验证），并将遗留 `role_bindings` 幂等补齐到 `project_roles`。
+    /// - 5：`agents` 新增 `command_args_json` 列，支持保存桥接 / 自定义 ACP CLI 启动参数（如 `npx -y @agentclientprotocol/claude-agent-acp`）。
+    /// - 6：新增 `role_templates` 表，支持保存多套全局角色分工模板并指定默认模板（新建项目或启动未配置角色的项目时可一键套用）。
+    /// - 7：`projects` 增加 `owner_bundle_id`（支持多项目多 Owner App 自动识别与独立红点），
+    ///      归档历史 `gui` Worker Agent 并解除其在 `project_roles` 中的执行绑定（收敛为纯 ACP Worker Agent Pool），
+    ///      同时清理已终态任务与自发联动邮件的历史僵尸未读。
+    /// - 8：`task_dispatches` 增加 `stderr_tail` 与 `execution_log` 两列，持久化无头 ACP 工具调用时间线与标准错误尾部供看板与 MCP 诊断。
+    /// - 9：`agents` 增加 `permission_policy` 列（空串表示跟随全局策略，支持为单个 ACP Agent 独立设置 `auto_all` 免审批等策略）。
+    static let collaborationSchemaVersion: Int32 = 9
 
     /// 协作框架的四张表。长文本列（`capabilities_json` / `responsibility` / `description` / `deviation_note`）
     /// 一律排在最后，沿用 `messages.body` 的规矩（理由见 `messagesColumnsSQL` 上方）。
@@ -321,7 +338,174 @@ extension AgentMailStore {
                 try migrateTaskDispatchesLocked()
                 try execLocked("PRAGMA user_version = 3;")
             }
+            if version < 4 {
+                try migrateAgentVerificationLocked()
+                try execLocked("PRAGMA user_version = 4;")
+            }
+            if version < 5 {
+                try migrateAgentCommandArgsLocked()
+                try execLocked("PRAGMA user_version = 5;")
+            }
+            if version < 6 {
+                try migrateRoleTemplatesLocked()
+                try execLocked("PRAGMA user_version = 6;")
+            }
+            if version < 7 {
+                try migratePureACPAndOwnerAppsLocked()
+                try execLocked("PRAGMA user_version = 7;")
+            }
+            if version < 8 {
+                try migrateTaskDispatchTraceLocked()
+                try execLocked("PRAGMA user_version = 8;")
+            }
+            if version < 9 {
+                try migrateAgentPermissionPolicyLocked()
+                try execLocked("PRAGMA user_version = 9;")
+            }
         }
+    }
+
+    /// `7 → 8`：`task_dispatches` 表尾新增 `stderr_tail` 与 `execution_log`，用于持久化无头 ACP 执行轨迹与 stderr 摘要。
+    private func migrateTaskDispatchTraceLocked() throws {
+        try addColumnIfMissingLocked(table: "task_dispatches", column: "stderr_tail", definition: "TEXT NOT NULL DEFAULT ''")
+        try addColumnIfMissingLocked(table: "task_dispatches", column: "execution_log", definition: "TEXT NOT NULL DEFAULT ''")
+    }
+
+    /// `8 → 9`：`agents` 表新增 `permission_policy`，支持按单个 Agent 独立配置权限审批策略（空串 = 跟随全局）。
+    private func migrateAgentPermissionPolicyLocked() throws {
+        try addColumnIfMissingLocked(table: "agents", column: "permission_policy", definition: "TEXT NOT NULL DEFAULT ''")
+    }
+
+    /// `6 → 7`：多项目 `owner_bundle_id` 回填、纯 ACP Agent Pool 归档迁移、以及历史已结单任务僵尸未读一次性清理。
+    private func migratePureACPAndOwnerAppsLocked() throws {
+        try addColumnIfMissingLocked(table: "projects", column: "owner_bundle_id", definition: "TEXT NOT NULL DEFAULT ''")
+        let now = AgentMailNormalizer.currentTimestampMs()
+
+        // 1) 从原 `project_roles(role='owner') -> agents(channel_type='gui')` 或最近一次 `sessions(role='owner')` 回填 owner_bundle_id
+        try execLocked("""
+            UPDATE projects
+            SET owner_bundle_id = COALESCE(
+                (
+                    SELECT a.bundle_id
+                    FROM project_roles pr
+                    JOIN agents a ON a.agent_id = pr.agent_id
+                    WHERE pr.project_id = projects.id
+                      AND pr.role = 'owner'
+                      AND a.channel_type = 'gui'
+                      AND a.bundle_id != ''
+                    LIMIT 1
+                ),
+                (
+                    SELECT s.bundle_id
+                    FROM sessions s
+                    WHERE s.project_id = projects.id
+                      AND s.role = 'owner'
+                      AND s.bundle_id IS NOT NULL
+                      AND s.bundle_id != ''
+                    ORDER BY s.last_seen_at DESC
+                    LIMIT 1
+                ),
+                owner_bundle_id
+            )
+            WHERE owner_bundle_id = '';
+            """)
+
+        // 2) 解除 `project_roles` 中指向历史 `gui` Agent 的绑定，并将所有 `gui` Agent 归档
+        try execLocked("""
+            UPDATE project_roles
+            SET agent_id = NULL, updated_at = \(now)
+            WHERE agent_id IN (SELECT agent_id FROM agents WHERE channel_type = 'gui');
+            """)
+        try execLocked("""
+            UPDATE agents
+            SET archived = 1, updated_at = \(now)
+            WHERE channel_type = 'gui' AND archived = 0;
+            """)
+
+        // 3) 一次性清理已结单/已取消任务以及自发自收的历史僵尸未读
+        try execLocked("""
+            UPDATE messages
+            SET status = 'done',
+                read_at = COALESCE(read_at, \(now)),
+                done_at = COALESCE(done_at, \(now))
+            WHERE status = 'unread'
+              AND (
+                  from_role = to_role
+                  OR thread_id IN (
+                      SELECT thread_id FROM tasks
+                      WHERE stage IN ('done', 'cancelled') AND thread_id IS NOT NULL
+                  )
+              );
+            """)
+    }
+
+    /// `5 → 6`：新增全局角色协作模板表 `role_templates`，并在空表时预置一套「反重力开发 + Claude Code 审查测试」默认模板。
+    private func migrateRoleTemplatesLocked() throws {
+        try execLocked("""
+            CREATE TABLE IF NOT EXISTS role_templates (
+                template_id  TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                is_default   INTEGER NOT NULL DEFAULT 0,
+                created_at   INTEGER NOT NULL,
+                updated_at   INTEGER NOT NULL,
+                description  TEXT NOT NULL DEFAULT '',
+                roles_json   TEXT NOT NULL DEFAULT '[]'
+            );
+            """)
+        let count = (try? scalarIntLocked("SELECT COUNT(*) FROM role_templates;")) ?? 0
+        if count == 0 {
+            let now = AgentMailNormalizer.currentTimestampMs()
+            let defaultRoles: [RoleTemplateRoleSpec] = [
+                RoleTemplateRoleSpec(
+                    role: "developer",
+                    agentID: "acp:antigravity-acp",
+                    permissionMode: .writeExclusive,
+                    exclusiveWith: ["reviewer"],
+                    responsibility: "负责功能实现、Bug 修复、代码重构与构建验证，完成后流转至 review 阶段"
+                ),
+                RoleTemplateRoleSpec(
+                    role: "reviewer",
+                    agentID: "acp:claude-code-acp",
+                    permissionMode: .readOnly,
+                    exclusiveWith: ["developer"],
+                    responsibility: "负责代码审查、边界与回归测试验证，出具测试结论、通过结单或打回整改意见"
+                ),
+                RoleTemplateRoleSpec(
+                    role: "owner",
+                    agentID: nil,
+                    permissionMode: .readOnly,
+                    exclusiveWith: [],
+                    responsibility: "负责需求拆解、任务派发、进度协同与最终验收结单"
+                )
+            ]
+            let json = try Self.encodeRoleTemplateSpecs(defaultRoles)
+            let stmt = try prepareLocked("""
+                INSERT OR IGNORE INTO role_templates
+                    (template_id, display_name, is_default, created_at, updated_at, description, roles_json)
+                VALUES (?, ?, 1, ?, ?, ?, ?);
+                """)
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, "antigravity-dev-cc-review")
+            bindText(stmt, 2, "Antigravity 开发 + Claude Code 审查测试")
+            sqlite3_bind_int64(stmt, 3, now)
+            sqlite3_bind_int64(stmt, 4, now)
+            bindText(stmt, 5, "默认双 ACP 分工模板：developer 走 Antigravity CLI（唯一写权限），reviewer 走 Claude Code（只读审查与测试，与 developer 互斥）")
+            bindText(stmt, 6, json)
+            try stepDoneLocked(stmt)
+        }
+    }
+
+    /// `4 → 5`：`agents` 增加 `command_args_json` 列，持久化自定义 / 桥接 ACP CLI 启动参数。
+    private func migrateAgentCommandArgsLocked() throws {
+        try addColumnIfMissingLocked(table: "agents", column: "command_args_json", definition: "TEXT NOT NULL DEFAULT '[]'")
+    }
+
+    /// `3 → 4`：`agents` 增加连通性自检时间戳与摘要两列，并做一次幂等 `role_bindings → project_roles` 回填，
+    /// 确保旧库里残留的 App 绑定在收口为 `project_roles` 单一真相源前全部无损归位。
+    private func migrateAgentVerificationLocked() throws {
+        try addColumnIfMissingLocked(table: "agents", column: "verified_at", definition: "INTEGER")
+        try addColumnIfMissingLocked(table: "agents", column: "verification_summary", definition: "TEXT NOT NULL DEFAULT ''")
+        try backfillFromRoleBindingsLocked()
     }
 
     /// `1 → 2`：`tasks` 加 `parent_task_id`（父任务，删除父任务时置空）和 `depends_on_json`（显式依赖的上游任务），
@@ -414,14 +598,16 @@ extension AgentMailStore {
 
     /// 重置协作台所有项目、虚拟角色、任务、执行历史、派发记录与协作单邮件；
     /// 保留 `agents` 物理池，绝不删除磁盘上的任何本地项目源码目录。
-    /// 清空前自动通过 `VACUUM INTO` 留存一份 `0600` 的 `*.pre-reset-<时间>.sqlite` 快照防误触。
+    /// 非空库清空前**必须**通过 `VACUUM INTO` 成功留存 `0600` 的 `*.pre-reset-<时间>.sqlite` 快照；
+    /// 若快照创建失败（如目录不可写、磁盘空间不足），立即中止重置并抛错，绝不在无快照保护下删库。
     func resetCollaborationData() throws -> CollaborationResetResult {
         let result: CollaborationResetResult = try queue.sync {
             let deletedProjects = Int((try? scalarIntLocked("SELECT COUNT(*) FROM projects;")) ?? 0)
             let messageCount = Int((try? scalarIntLocked("SELECT COUNT(*) FROM messages;")) ?? 0)
+            let taskCount = Int((try? scalarIntLocked("SELECT COUNT(*) FROM tasks;")) ?? 0)
             let snapshotURL: URL?
-            if deletedProjects > 0 || messageCount > 0 {
-                snapshotURL = backupBeforeResetLocked()
+            if deletedProjects > 0 || messageCount > 0 || taskCount > 0 {
+                snapshotURL = try backupBeforeResetLocked()
             } else {
                 snapshotURL = nil
             }
@@ -453,7 +639,7 @@ extension AgentMailStore {
         return result
     }
 
-    private func backupBeforeResetLocked() -> URL? {
+    private func backupBeforeResetLocked() throws -> URL {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
@@ -476,7 +662,10 @@ extension AgentMailStore {
             try stepDoneLocked(stmt)
         } catch {
             try? FileManager.default.removeItem(at: backupURL)
-            return nil
+            throw AgentCollaborationError(
+                code: "reset_backup_failed",
+                message: "重置已中止：无法创建重置前快照（\(error.localizedDescription)），原有数据未被清空"
+            )
         }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
         return backupURL
@@ -504,93 +693,47 @@ extension AgentMailStore {
             """)
     }
 
-    // MARK: - 与「去处理」的角色绑定（role_bindings）双向同步
-
-    /// 「去处理」那边这一行手动绑定现在是什么样；没有行（按会话上报 / 推断找 App）时是 nil。
-    func roleBindingRowLocked(projectID: String, role: String) throws -> (bundleID: String, windowTitleHint: String)? {
-        let stmt = try prepareLocked("SELECT bundle_id, window_title_hint FROM role_bindings WHERE project_id = ? AND role = ?;")
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, projectID)
-        bindText(stmt, 2, role)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return (columnText(stmt, 0), columnText(stmt, 1))
-    }
-
-    /// 界面里改了角色的关联 App / 匹配窗口之后，把协作框架里的角色映射跟上（和界面那边的写入在同一个事务里）。
-    /// - 角色还没有配置行时建一行（只带默认值）。
-    /// - 已有的行只在「没绑 Agent」或「绑的是 GUI Agent」时才跟着变：经 `configure_project` 绑到 ACP / CLI
-    ///   Agent 上的角色不受影响，也不会被界面解绑。
-    /// - 界面换了一个 App 才换 Agent；绑定的 App 没换（只是改匹配窗口、或者把同一个 App 又选了一遍）时，
-    ///   角色现有的 Agent 原样保留——它可能是经 `configure_project` 登记的 `manual:*` GUI Agent，
-    ///   带着自定义的 `model_id` / `capabilities`，换成 `gui:<bundle>` 会把它们弄丢。
-    /// - 清掉一个本来就不存在的绑定、角色也没有配置行时，什么都不会发生。
-    func syncProjectRoleFromBindingLocked(projectID: String, role: String, now: Int64) throws {
-        let binding = try roleBindingRowLocked(projectID: projectID, role: role)
-        var record = try projectRoleLocked(projectID: projectID, role: role)
-        if let current = record {
-            if let agentID = current.agentID, try !isGUIAgentLocked(agentID) { return }
-        } else {
-            guard binding != nil else { return }
-            record = ProjectRoleRecord(
-                projectID: projectID, role: role, agentID: nil, permissionMode: .readWrite,
-                windowTitleHint: "", exclusiveWith: [], responsibility: "", createdAt: now, updatedAt: now
-            )
-        }
-        guard let original = record else { return }
-
-        var updated = original
-        let bundleID = binding?.bundleID ?? ""
-        if bundleID.isEmpty {
-            updated.agentID = nil
-        } else if try guiBundleLocked(agentID: original.agentID) != bundleID {
-            // 界面换了一个 App：映射跟到那个 App 的自动发现行上（池子里没见过就先登记）
-            updated.agentID = AgentID.gui(bundleID)
-            try ensureDiscoveredGUIAgentLocked(bundleID: bundleID, now: now)
-        }
-        updated.windowTitleHint = binding?.windowTitleHint ?? ""
-        guard updated != original else { return }
-        try upsertProjectRoleLocked(updated, now: now)
-    }
-
-    /// `configure_project` 这边改了角色的映射之后，反过来同步「去处理」的关联 App：
-    /// 绑着 GUI Agent 就写它的 Bundle ID；从 GUI Agent 换成别的（或解除绑定）时留一行空串——
-    /// 明确「不关联」，界面那边的「去处理」不会再按会话 / 推断去找原来那个 App。两边都不是 GUI 时不碰。
-    /// 返回这次有没有写。
-    private func syncRoleBindingFromProjectRoleLocked(_ record: ProjectRoleRecord, previous: ProjectRoleRecord?, now: Int64) throws -> Bool {
-        let newBundle = try guiBundleLocked(agentID: record.agentID) ?? ""
-        let oldBundle = try guiBundleLocked(agentID: previous?.agentID) ?? ""
-        guard !newBundle.isEmpty || !oldBundle.isEmpty else { return false }
-        if let existing = try roleBindingRowLocked(projectID: record.projectID, role: record.role),
-           existing.bundleID == newBundle, existing.windowTitleHint == record.windowTitleHint {
-            return false
-        }
-        let stmt = try prepareLocked("""
-            INSERT INTO role_bindings (project_id, role, bundle_id, updated_at, window_title_hint)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(project_id, role) DO UPDATE SET
-                window_title_hint = excluded.window_title_hint,
-                bundle_id  = excluded.bundle_id,
-                updated_at = excluded.updated_at;
-            """)
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, record.projectID)
-        bindText(stmt, 2, record.role)
-        bindText(stmt, 3, newBundle)
-        sqlite3_bind_int64(stmt, 4, now)
-        bindText(stmt, 5, record.windowTitleHint)
-        try stepDoneLocked(stmt)
-        return true
-    }
+    // MARK: - 角色与 GUI Bundle 解析（project_roles 单一真相源）
 
     /// `agentID` 对应的桌面 App 的 Bundle ID；不是 GUI Agent（或没绑、行不存在）时是 nil。
-    private func guiBundleLocked(agentID: String?) throws -> String? {
+    func guiBundleLocked(agentID: String?) throws -> String? {
         guard let agentID, let agent = try agentLocked(id: agentID) else { return nil }
         guard agent.channelType == .gui, !agent.bundleID.isEmpty else { return nil }
         return agent.bundleID
     }
 
-    private func isGUIAgentLocked(_ agentID: String) throws -> Bool {
-        try guiBundleLocked(agentID: agentID) != nil
+    /// 供 `AgentMailStore.setRoleBinding` / `setRoleWindowHint` 在 `project_roles` 单一真相源上直接更新角色绑定。
+    func assignGUIBundleToProjectRoleLocked(projectID: String, role: String, bundleID: String?, now: Int64) throws {
+        var record = try projectRoleLocked(projectID: projectID, role: role)
+            ?? ProjectRoleRecord(
+                projectID: projectID, role: role, agentID: nil, permissionMode: .readWrite,
+                windowTitleHint: "", exclusiveWith: [], responsibility: "", createdAt: now, updatedAt: now
+            )
+        let cleanBundle = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if cleanBundle.isEmpty {
+            record.agentID = nil
+            record.windowTitleHint = ""
+        } else {
+            let currentBundle = try guiBundleLocked(agentID: record.agentID) ?? ""
+            if currentBundle != cleanBundle {
+                try ensureDiscoveredGUIAgentLocked(bundleID: cleanBundle, now: now)
+                record.agentID = AgentID.gui(cleanBundle)
+                record.windowTitleHint = ""
+            }
+        }
+        record.updatedAt = now
+        try upsertProjectRoleLocked(record, now: now)
+    }
+
+    /// 供 `AgentMailStore.setRoleWindowHint` 直接写入 `project_roles.window_title_hint`（仅限已绑定 GUI Agent 的角色）。
+    func setProjectRoleWindowHintLocked(projectID: String, role: String, hint: String, now: Int64) throws {
+        guard var record = try projectRoleLocked(projectID: projectID, role: role),
+              let bundle = try guiBundleLocked(agentID: record.agentID), !bundle.isEmpty else {
+            throw AgentMailError.invalidArgument("该角色尚未分配桌面（GUI）Agent，无法指定匹配窗口")
+        }
+        record.windowTitleHint = hint
+        record.updatedAt = now
+        try upsertProjectRoleLocked(record, now: now)
     }
 
     /// 协作框架的三个数（`list_project_status` 用）：角色数、未结任务、熔断过的任务。
@@ -618,7 +761,7 @@ extension AgentMailStore {
     // MARK: - 物理 Agent 池
 
     private static let agentColumnsSQL =
-        "agent_id, display_name, channel_type, model_id, bundle_id, command_path, concurrency_mode, source, status, archived, created_at, updated_at, capabilities_json"
+        "agent_id, display_name, channel_type, model_id, bundle_id, command_path, concurrency_mode, source, status, archived, created_at, updated_at, capabilities_json, verified_at, verification_summary, command_args_json, permission_policy"
 
     func listAgents(
         channelType: AgentChannelType? = nil, capability: String? = nil, includeArchived: Bool = false
@@ -644,13 +787,16 @@ extension AgentMailStore {
         }
     }
 
-    /// 把一轮自动发现的结果并进 Agent 池，返回有没有行真的变了（没变就不发变更通知）。
+    /// 把一轮发现 / 运行态探测结果同步进 Agent 池，返回有没有行真的变了（没变就不发变更通知）。
     ///
-    /// 合并纪律：自动发现只刷新运行态（`status` / `command_path` / `bundle_id`）和还是占位的显示名；
+    /// - `insertMissing == true`（默认，兼容历史调用与单测）：尚未登记的发现项也会写入 `agents`。
+    /// - `insertMissing == false`（第 2 层 Opt-in 模式）：**只刷新已在 Pool 中的成员运行态**，绝不把未加入的本机工具偷偷塞回 Pool。
+    ///
+    /// 合并纪律：只刷新运行态（`status` / `command_path` / `bundle_id`）和还是占位的显示名；
     /// `model_id` / `capabilities` / 并发模式和人起的名字一律不碰，`manual` 来源的行整行不碰。
     /// 这一轮里没出现的该通道的自动发现行记为下线。
     @discardableResult
-    func syncDiscoveredAgents(_ updates: [DiscoveredAgentUpdate]) throws -> Bool {
+    func syncDiscoveredAgents(_ updates: [DiscoveredAgentUpdate], insertMissing: Bool = true) throws -> Bool {
         for update in updates {
             try Self.validateDiscovered(update)
         }
@@ -659,7 +805,7 @@ extension AgentMailStore {
             try inTransactionLocked {
                 var changed = false
                 for update in updates {
-                    if try mergeDiscoveredAgentLocked(update, now: now) { changed = true }
+                    if try mergeDiscoveredAgentLocked(update, insertMissing: insertMissing, now: now) { changed = true }
                 }
                 for channel in AgentChannelType.allCases {
                     let listed = updates.filter { $0.channelType == channel }.map(\.agentID)
@@ -674,6 +820,88 @@ extension AgentMailStore {
         return changed
     }
 
+    /// 第 1 层（目录 / 本机扫描）→ 第 2 层（我的 Agent Pool）：显式加入或恢复一个已定位的 GUI / ACP Agent。
+    /// - 若 Pool 中尚未存在：以 `source = .discovered`、`archived = false` 写入；
+    /// - 若已存在但处于归档状态：自动恢复启用，并按需刷新路径与参数；
+    /// - 若已存在且启用中：按需刷新路径与参数后直接返回。
+    @discardableResult
+    func addCatalogAgentToPool(
+        agentID rawAgentID: String,
+        displayName rawDisplayName: String,
+        channelType: AgentChannelType,
+        bundleID rawBundleID: String = "",
+        commandPath rawCommandPath: String = "",
+        commandArgs rawCommandArgs: [String] = [],
+        concurrencyMode: AgentConcurrencyMode? = nil,
+        status: AgentPoolStatus = .offline
+    ) throws -> AgentRecord {
+        guard let agentID = AgentID.normalizeExisting(rawAgentID) else {
+            throw AgentCollaborationError.invalid("agent_id 不合法：「\(rawAgentID)」")
+        }
+        let expectedPrefix = channelType == .gui ? AgentID.guiPrefix : AgentID.acpPrefix
+        guard channelType != .cli, agentID.hasPrefix(expectedPrefix), agentID.count > expectedPrefix.count else {
+            throw AgentCollaborationError.invalid("目录 Agent 标识与通道不匹配：\(agentID)（\(channelType.rawValue)）")
+        }
+        let cleanName = try Self.normalizedText(
+            rawDisplayName, limit: AgentCollaborationLimits.displayName, name: "display_name", singleLine: true, required: true
+        )
+        let cleanBundle = try Self.normalizedText(
+            rawBundleID, limit: AgentMailLimits.bundleID, name: "bundle_id", singleLine: true
+        )
+        let cleanCmd = try Self.normalizedText(
+            rawCommandPath, limit: AgentCollaborationLimits.commandPath, name: "command_path", singleLine: true
+        )
+        let cleanArgs = try Self.normalizedCommandArgs(rawCommandArgs)
+        if channelType == .gui {
+            guard !cleanBundle.isEmpty else {
+                throw AgentCollaborationError.invalid("GUI Agent（\(agentID)）缺少 bundle_id")
+            }
+        } else if !cleanCmd.isEmpty {
+            _ = try AgentCommandPathGuard.validate(cleanCmd)
+        }
+
+        let now = AgentMailNormalizer.currentTimestampMs()
+        let result: AgentRecord = try queue.sync {
+            try inTransactionLocked {
+                if var existing = try agentLocked(id: agentID) {
+                    existing.archived = false
+                    if existing.hasPlaceholderDisplayName {
+                        existing.displayName = cleanName
+                    }
+                    if !cleanBundle.isEmpty { existing.bundleID = cleanBundle }
+                    if !cleanCmd.isEmpty { existing.commandPath = cleanCmd }
+                    if !cleanArgs.isEmpty || cleanCmd != existing.commandPath {
+                        existing.commandArgs = cleanArgs
+                    }
+                    existing.status = status
+                    existing.updatedAt = now
+                    try updateAgentLocked(existing)
+                    return existing
+                }
+                let fresh = AgentRecord(
+                    agentID: agentID,
+                    displayName: cleanName,
+                    channelType: channelType,
+                    modelID: "",
+                    bundleID: cleanBundle,
+                    commandPath: cleanCmd,
+                    commandArgs: cleanArgs,
+                    concurrencyMode: concurrencyMode ?? channelType.defaultConcurrencyMode,
+                    source: .discovered,
+                    status: status,
+                    archived: false,
+                    createdAt: now,
+                    updatedAt: now,
+                    capabilities: []
+                )
+                try insertAgentLocked(fresh)
+                return fresh
+            }
+        }
+        notifyChange()
+        return result
+    }
+
     /// 登记或补充一个 Agent，语义同 `configure_project` 的 `agents_metadata`：
     /// 新行只能是 `manual:*`；已有的行只改 `model_id` / `capabilities` / `concurrency_mode` 里传了的项。
     @discardableResult
@@ -684,6 +912,210 @@ extension AgentMailStore {
         }
         notifyChange()
         return record
+    }
+
+    /// 供「Agent Pool 管理」界面编辑任意已有 Agent：
+    /// - 所有来源均支持修改 `displayName`、`modelID`、`concurrencyMode` 与自定义能力标签（系统 `verified:*` / `cap:*` 标签自动保留）；
+    /// - `manual` 来源额外支持修改 `bundleID`（GUI）；
+    /// - 所有非 GUI Agent（含目录加入与手动登记的 ACP / CLI）均支持调整 `commandPath`（经 `AgentCommandPathGuard` 校验）与 `commandArgs`。
+    @discardableResult
+    func updateAgentProfile(
+        agentID rawAgentID: String,
+        displayName rawDisplayName: String,
+        modelID rawModelID: String,
+        customCapabilities rawCustomCapabilities: [String],
+        concurrencyMode: AgentConcurrencyMode,
+        bundleID rawBundleID: String? = nil,
+        commandPath rawCommandPath: String? = nil,
+        commandArgs rawCommandArgs: [String]? = nil,
+        updatePermissionPolicy: Bool = false,
+        permissionPolicyOverride: HeadlessPermissionPolicy? = nil
+    ) throws -> AgentRecord {
+        guard let agentID = AgentID.normalizeExisting(rawAgentID) else {
+            throw AgentCollaborationError.invalid("agent_id 不合法：「\(rawAgentID)」")
+        }
+        let cleanName = try Self.normalizedText(
+            rawDisplayName, limit: AgentCollaborationLimits.displayName, name: "display_name", singleLine: true, required: true
+        )
+        let cleanModel = try Self.normalizedText(
+            rawModelID, limit: AgentCollaborationLimits.modelID, name: "model_id", singleLine: true
+        )
+        let cleanCustom = try Self.normalizedCapabilities(
+            rawCustomCapabilities.filter { !AgentCapabilityTokens.isSystemCapability($0) }
+        )
+        let cleanArgs = try rawCommandArgs.map { try Self.normalizedCommandArgs($0) }
+        let now = AgentMailNormalizer.currentTimestampMs()
+
+        let updated: AgentRecord = try queue.sync {
+            try inTransactionLocked {
+                guard var record = try agentLocked(id: agentID) else {
+                    throw AgentCollaborationError(code: "agent_not_found", message: "Agent 不存在：\(agentID)")
+                }
+                record.displayName = cleanName
+                record.modelID = cleanModel
+                record.concurrencyMode = concurrencyMode
+                let existingSystem = Set(record.capabilities.filter(AgentCapabilityTokens.isSystemCapability))
+                record.capabilities = AgentCapabilityTokens.merge(existing: cleanCustom, verifiedCapabilities: existingSystem)
+
+                if record.channelType == .gui {
+                    if record.source == .manual, let rawBundleID {
+                        let cleanBundle = try Self.normalizedText(
+                            rawBundleID, limit: AgentMailLimits.bundleID, name: "bundle_id", singleLine: true, required: true
+                        )
+                        record.bundleID = cleanBundle
+                    }
+                } else {
+                    if let rawCommandPath {
+                        let cleanCmd = try Self.normalizedText(
+                            rawCommandPath, limit: AgentCollaborationLimits.commandPath, name: "command_path", singleLine: true
+                        )
+                        if !cleanCmd.isEmpty {
+                            _ = try AgentCommandPathGuard.validate(cleanCmd)
+                        }
+                        record.commandPath = cleanCmd
+                    }
+                    if let cleanArgs {
+                        record.commandArgs = cleanArgs
+                    }
+                }
+                if updatePermissionPolicy {
+                    record.permissionPolicyOverride = permissionPolicyOverride
+                }
+                record.updatedAt = now
+                try updateAgentLocked(record)
+                return record
+            }
+        }
+        notifyChange()
+        return updated
+    }
+
+    /// 单独修改某个 Agent 的权限审批策略覆写（`nil` 表示恢复跟随全局默认策略）。
+    @discardableResult
+    func setAgentPermissionPolicy(
+        agentID rawAgentID: String,
+        policyOverride: HeadlessPermissionPolicy?
+    ) throws -> AgentRecord {
+        guard let agentID = AgentID.normalizeExisting(rawAgentID) else {
+            throw AgentCollaborationError.invalid("agent_id 不合法：「\(rawAgentID)」")
+        }
+        let now = AgentMailNormalizer.currentTimestampMs()
+        let updated: AgentRecord = try queue.sync {
+            try inTransactionLocked {
+                guard var record = try agentLocked(id: agentID) else {
+                    throw AgentCollaborationError(code: "agent_not_found", message: "Agent 不存在：\(agentID)")
+                }
+                record.permissionPolicyOverride = policyOverride
+                record.updatedAt = now
+                try updateAgentLocked(record)
+                return record
+            }
+        }
+        notifyChange()
+        return updated
+    }
+
+    /// 归档或恢复一个 Agent（归档后不再出现在角色分配下拉菜单中，但保留历史任务事件引用）。
+    @discardableResult
+    func setAgentArchived(agentID rawAgentID: String, archived: Bool) throws -> AgentRecord {
+        guard let agentID = AgentID.normalizeExisting(rawAgentID) else {
+            throw AgentCollaborationError.invalid("agent_id 不合法：「\(rawAgentID)」")
+        }
+        let now = AgentMailNormalizer.currentTimestampMs()
+        let updated: AgentRecord = try queue.sync {
+            try inTransactionLocked {
+                guard var record = try agentLocked(id: agentID) else {
+                    throw AgentCollaborationError(code: "agent_not_found", message: "Agent 不存在：\(agentID)")
+                }
+                record.archived = archived
+                record.updatedAt = now
+                try updateAgentLocked(record)
+                return record
+            }
+        }
+        notifyChange()
+        return updated
+    }
+
+    /// 从「我的 Agent Pool」中彻底移出任意未被项目角色绑定的 Agent（支持目录加入的 GUI/ACP 与手动登记的 `manual:*`）。
+    /// 移出后不会卸载本机软件，也不会破坏历史任务事件快照；日后随时可从「+ 添加 Agent」重新加入。
+    func removeAgentFromPool(agentID rawAgentID: String) throws {
+        guard let agentID = AgentID.normalizeExisting(rawAgentID) else {
+            throw AgentCollaborationError.invalid("agent_id 不合法：「\(rawAgentID)」")
+        }
+        try queue.sync {
+            try inTransactionLocked {
+                guard try agentLocked(id: agentID) != nil else {
+                    throw AgentCollaborationError(code: "agent_not_found", message: "Agent 不存在：\(agentID)")
+                }
+                let refStmt = try prepareLocked("SELECT COUNT(*) FROM project_roles WHERE agent_id = ?;")
+                defer { sqlite3_finalize(refStmt) }
+                bindText(refStmt, 1, agentID)
+                let refCount = (sqlite3_step(refStmt) == SQLITE_ROW) ? Int(sqlite3_column_int64(refStmt, 0)) : 0
+                guard refCount == 0 else {
+                    throw AgentCollaborationError(
+                        code: "agent_in_use",
+                        message: "该 Agent 正被 \(refCount) 个项目角色使用，请先在项目角色中切换或解绑，或直接将其归档"
+                    )
+                }
+                let delStmt = try prepareLocked("DELETE FROM agents WHERE agent_id = ?;")
+                defer { sqlite3_finalize(delStmt) }
+                bindText(delStmt, 1, agentID)
+                try stepDoneLocked(delStmt)
+            }
+        }
+        notifyChange()
+    }
+
+    /// 彻底删除一个未被任何项目角色引用的手动登记（`manual:*`）Agent；自动发现的 Agent 若走此旧入口仍按原约束报错。
+    func deleteManualAgent(agentID rawAgentID: String) throws {
+        guard let agentID = AgentID.normalizeExisting(rawAgentID) else {
+            throw AgentCollaborationError.invalid("agent_id 不合法：「\(rawAgentID)」")
+        }
+        try queue.sync {
+            try inTransactionLocked {
+                guard let record = try agentLocked(id: agentID) else {
+                    throw AgentCollaborationError(code: "agent_not_found", message: "Agent 不存在：\(agentID)")
+                }
+                guard record.source == .manual else {
+                    throw AgentCollaborationError.invalid("自动发现的 Agent 不支持删除，请改用「归档」隐藏")
+                }
+                let refStmt = try prepareLocked("SELECT COUNT(*) FROM project_roles WHERE agent_id = ?;")
+                defer { sqlite3_finalize(refStmt) }
+                bindText(refStmt, 1, agentID)
+                let refCount = (sqlite3_step(refStmt) == SQLITE_ROW) ? Int(sqlite3_column_int64(refStmt, 0)) : 0
+                guard refCount == 0 else {
+                    throw AgentCollaborationError(
+                        code: "agent_in_use",
+                        message: "该 Agent 正被 \(refCount) 个项目角色使用，请先在项目角色中切换或解绑，或直接将其归档"
+                    )
+                }
+                let delStmt = try prepareLocked("DELETE FROM agents WHERE agent_id = ?;")
+                defer { sqlite3_finalize(delStmt) }
+                bindText(delStmt, 1, agentID)
+                try stepDoneLocked(delStmt)
+            }
+        }
+        notifyChange()
+    }
+
+    private static func normalizedCommandArgs(_ raw: [String]) throws -> [String] {
+        var cleaned: [String] = []
+        for item in raw {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            guard !trimmed.contains("\0"), !trimmed.contains("\n"), !trimmed.contains("\r") else {
+                throw AgentCollaborationError.invalid("启动参数不能包含控制字符或换行")
+            }
+            guard trimmed.count <= 256 else {
+                throw AgentCollaborationError.invalid("单个启动参数不能超过 256 个字符")
+            }
+            cleaned.append(trimmed)
+        }
+        guard cleaned.count <= 16 else {
+            throw AgentCollaborationError.invalid("启动参数不能超过 16 项")
+        }
+        return cleaned
     }
 
     private static func validateDiscovered(_ update: DiscoveredAgentUpdate) throws {
@@ -699,9 +1131,10 @@ extension AgentMailStore {
         }
     }
 
-    /// 新发现就整行写入；已有的行按合并纪律只换运行态。返回这次有没有写。
-    private func mergeDiscoveredAgentLocked(_ update: DiscoveredAgentUpdate, now: Int64) throws -> Bool {
+    /// 新发现就整行写入（仅 `insertMissing == true` 时）；已有的行按合并纪律只换运行态。返回这次有没有写。
+    private func mergeDiscoveredAgentLocked(_ update: DiscoveredAgentUpdate, insertMissing: Bool, now: Int64) throws -> Bool {
         guard let original = try agentLocked(id: update.agentID) else {
+            guard insertMissing else { return false }
             try insertAgentLocked(AgentRecord(
                 agentID: update.agentID,
                 displayName: update.displayName,
@@ -709,6 +1142,7 @@ extension AgentMailStore {
                 modelID: "",
                 bundleID: update.bundleID,
                 commandPath: update.commandPath,
+                commandArgs: update.commandArgs,
                 concurrencyMode: update.concurrencyMode,
                 source: .discovered,
                 status: update.status,
@@ -726,7 +1160,15 @@ extension AgentMailStore {
         var record = original
         if original.hasPlaceholderDisplayName { record.displayName = update.displayName }
         record.status = update.status
-        if !update.commandPath.isEmpty { record.commandPath = update.commandPath }
+        if !update.commandPath.isEmpty {
+            let pathChanged = (record.commandPath != update.commandPath)
+            record.commandPath = update.commandPath
+            if pathChanged {
+                record.commandArgs = update.commandArgs
+            } else if !update.commandArgs.isEmpty && original.commandArgs.isEmpty {
+                record.commandArgs = update.commandArgs
+            }
+        }
         if !update.bundleID.isEmpty { record.bundleID = update.bundleID }
         guard record != original else { return false }
         record.updatedAt = now
@@ -808,12 +1250,21 @@ extension AgentMailStore {
         let commandPath = try input.commandPath.map {
             try Self.normalizedText($0, limit: AgentCollaborationLimits.commandPath, name: "command_path", singleLine: true)
         } ?? ""
+        let commandArgs = try input.commandArgs.map { try Self.normalizedCommandArgs($0) } ?? []
         if channel == .gui {
             guard !bundleID.isEmpty else {
                 throw AgentCollaborationError.invalid("channel_type 是 gui 的 Agent（\(agentID)）需要 bundle_id")
             }
-        } else if !bundleID.isEmpty {
-            throw AgentCollaborationError.invalid("只有 channel_type 是 gui 的 Agent 才能带 bundle_id")
+            guard commandPath.isEmpty else {
+                throw AgentCollaborationError.invalid("channel_type 是 gui 的 Agent 不允许设置 command_path")
+            }
+        } else {
+            if !bundleID.isEmpty {
+                throw AgentCollaborationError.invalid("只有 channel_type 是 gui 的 Agent 才能带 bundle_id")
+            }
+            if !commandPath.isEmpty {
+                _ = try AgentCommandPathGuard.validate(commandPath)
+            }
         }
         let fresh = AgentRecord(
             agentID: manualID ?? agentID,
@@ -824,6 +1275,7 @@ extension AgentMailStore {
             modelID: modelID ?? "",
             bundleID: bundleID,
             commandPath: commandPath,
+            commandArgs: channel == .gui ? [] : commandArgs,
             concurrencyMode: input.concurrencyMode ?? channel.defaultConcurrencyMode,
             source: .manual,
             status: .offline,
@@ -879,8 +1331,8 @@ extension AgentMailStore {
         let stmt = try prepareLocked("""
             INSERT INTO agents
                 (agent_id, display_name, channel_type, model_id, bundle_id, command_path, concurrency_mode,
-                 source, status, archived, created_at, updated_at, capabilities_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                 source, status, archived, created_at, updated_at, capabilities_json, verified_at, verification_summary, command_args_json, permission_policy)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, record.agentID)
@@ -896,6 +1348,14 @@ extension AgentMailStore {
         sqlite3_bind_int64(stmt, 11, record.createdAt)
         sqlite3_bind_int64(stmt, 12, record.updatedAt)
         bindText(stmt, 13, try Self.encodeStringArray(record.capabilities))
+        if let verifiedAt = record.verifiedAt {
+            sqlite3_bind_int64(stmt, 14, verifiedAt)
+        } else {
+            sqlite3_bind_null(stmt, 14)
+        }
+        bindText(stmt, 15, record.verificationSummary)
+        bindText(stmt, 16, try Self.encodeStringArray(record.commandArgs))
+        bindText(stmt, 17, record.permissionPolicyOverride?.rawValue ?? "")
         try stepDoneLocked(stmt)
     }
 
@@ -903,7 +1363,8 @@ extension AgentMailStore {
         // 通道和来源登记之后不改
         let stmt = try prepareLocked("""
             UPDATE agents SET display_name = ?, model_id = ?, bundle_id = ?, command_path = ?, concurrency_mode = ?,
-                              status = ?, archived = ?, updated_at = ?, capabilities_json = ?
+                              status = ?, archived = ?, updated_at = ?, capabilities_json = ?,
+                              verified_at = ?, verification_summary = ?, command_args_json = ?, permission_policy = ?
             WHERE agent_id = ?;
             """)
         defer { sqlite3_finalize(stmt) }
@@ -916,8 +1377,61 @@ extension AgentMailStore {
         sqlite3_bind_int(stmt, 7, record.archived ? 1 : 0)
         sqlite3_bind_int64(stmt, 8, record.updatedAt)
         bindText(stmt, 9, try Self.encodeStringArray(record.capabilities))
-        bindText(stmt, 10, record.agentID)
+        if let verifiedAt = record.verifiedAt {
+            sqlite3_bind_int64(stmt, 10, verifiedAt)
+        } else {
+            sqlite3_bind_null(stmt, 10)
+        }
+        bindText(stmt, 11, record.verificationSummary)
+        bindText(stmt, 12, try Self.encodeStringArray(record.commandArgs))
+        bindText(stmt, 13, record.permissionPolicyOverride?.rawValue ?? "")
+        bindText(stmt, 14, record.agentID)
         try stepDoneLocked(stmt)
+    }
+
+    /// 将一次连通性验证结果持久化到 `agents` 表（一次验证、跨项目复用）：
+    /// 保留用户/MCP 自定义无前缀标签，仅替换 `cap:` / `verified:` 系统标签，并更新 `status`、`verified_at`、`verification_summary`。
+    @discardableResult
+    func saveAgentVerification(
+        agentID rawAgentID: String,
+        status: AgentPoolStatus,
+        verifiedCapabilities: Set<String>,
+        summary: String,
+        checkedAt: Int64 = AgentMailNormalizer.currentTimestampMs()
+    ) throws -> AgentRecord {
+        guard let agentID = AgentID.normalizeExisting(rawAgentID) else {
+            throw AgentCollaborationError.invalid("agent_id 不合法：「\(rawAgentID)」")
+        }
+        let cleanSummary = String(
+            summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\n", with: " ")
+                .prefix(240)
+        )
+        let updated: AgentRecord = try queue.sync {
+            try inTransactionLocked {
+                guard var record = try agentLocked(id: agentID) else {
+                    throw AgentCollaborationError(code: "agent_not_found", message: "Agent 不存在：\(agentID)")
+                }
+                record.status = status
+                record.capabilities = AgentCapabilityTokens.merge(
+                    existing: record.capabilities,
+                    verifiedCapabilities: verifiedCapabilities
+                )
+                record.verifiedAt = checkedAt
+                record.verificationSummary = cleanSummary
+                record.updatedAt = checkedAt
+                try updateAgentLocked(record)
+                return record
+            }
+        }
+        notifyChange()
+        return updated
+    }
+
+    /// 供 `AgentRegistry` 或 MCP `verify_agent` 按 ID 读取单个 Agent。
+    func fetchAgent(id rawAgentID: String) throws -> AgentRecord? {
+        guard let agentID = AgentID.normalizeExisting(rawAgentID) else { return nil }
+        return try queue.sync { try agentLocked(id: agentID) }
     }
 
     // MARK: - 项目角色（虚拟角色 → 物理 Agent 的映射）
@@ -1044,7 +1558,7 @@ extension AgentMailStore {
                     }
                 }
 
-                var syncedBindings: [String] = []
+                // `project_roles` 已成为角色绑定的唯一真相源，不再向遗留 `role_bindings` 表双写
                 for role in order {
                     guard let configured = byRole[role] else { continue }
                     var record = configured
@@ -1054,15 +1568,12 @@ extension AgentMailStore {
                         record.updatedAt = now
                         try upsertProjectRoleLocked(record, now: now)
                     }
-                    if try syncRoleBindingFromProjectRoleLocked(record, previous: previous, now: now) {
-                        syncedBindings.append(role)
-                    }
                 }
                 return ProjectConfigurationResult(
                     project: project,
                     roles: resulting.sorted { $0.role < $1.role },
                     agents: touchedAgents,
-                    syncedRoleBindings: syncedBindings
+                    syncedRoleBindings: []
                 )
             }
         }
@@ -1416,6 +1927,16 @@ extension AgentMailStore {
                     events.append(breaker)
                 }
 
+                // 发生新一轮流转或熔断时，先把此前旧的 unread 任务邮件自动标为 done，确保同一任务最多只保留最新一条待处理红点
+                if action == .advance || action == .reject || action == .reassign || outcome.circuitBroken,
+                   let existingThreadID = updated.threadID {
+                    try markThreadUnreadMessagesDoneLocked(
+                        threadID: existingThreadID,
+                        projectID: task.projectID,
+                        now: now
+                    )
+                }
+
                 var mailMessageID: String?
                 if input.notifyMail {
                     var body = TaskMailComposer.transitionBody(task: updated, event: event)
@@ -1425,11 +1946,14 @@ extension AgentMailStore {
                     if dependenciesChanged {
                         body += "\n\n" + TaskMailComposer.dependenciesNote(task: updated)
                     }
+                    // 触发熔断进入 needs_human 时，通知邮件强制归口发给 owner，确保指挥端桌面 App 图标必亮红点
+                    let mailFromRole = (outcome.circuitBroken && fromRole == Self.humanOperatorRole) ? "system" : fromRole
+                    let mailToRole = outcome.circuitBroken ? Self.humanOperatorRole : toRole
                     let mail = try writeTaskMailLocked(
                         projectID: task.projectID,
                         threadID: updated.threadID,
-                        fromRole: fromRole,
-                        toRole: toRole,
+                        fromRole: mailFromRole,
+                        toRole: mailToRole,
                         subject: TaskMailComposer.subject(title: updated.title),
                         body: body,
                         now: now
@@ -1439,6 +1963,14 @@ extension AgentMailStore {
                         updated.threadID = mail.threadID
                         try updateTaskThreadLocked(updated)
                     }
+                }
+                // 任务进入终态（done / cancelled）：将关联协作单下所有未结单邮件批量标为 done，全部结单时同步将主题置为 resolved
+                if action == .close, let threadID = updated.threadID {
+                    try closeThreadMessagesLocked(
+                        threadID: threadID,
+                        projectID: task.projectID,
+                        now: now
+                    )
                 }
                 return TaskWriteResult(
                     task: updated,
@@ -1544,6 +2076,14 @@ extension AgentMailStore {
                     deviationNote: deviationNote
                 )
                 try insertTaskEventLocked(event)
+
+                if let existingThreadID = task.threadID {
+                    try markThreadUnreadMessagesDoneLocked(
+                        threadID: existingThreadID,
+                        projectID: task.projectID,
+                        now: now
+                    )
+                }
 
                 var mailMessageID: String?
                 if input.notifyMail {
@@ -1883,34 +2423,81 @@ extension AgentMailStore {
         }
     }
 
-    /// 事件发生那一刻 `role` 绑定的物理 Agent 和它的模型：先看角色的显式映射；
-    /// 没有映射时退到「去处理」那边实际会用的桌面 App（手动绑定 > 会话上报）。
+    /// 事件发生那一刻 `role` 绑定的物理 Agent 和它的模型：以 `project_roles` 为唯一真相源；
+    /// 未配置映射时返回空快照（若活跃会话显式上报了 bundle_id 则仅作为审计补录）。
     func actorSnapshotLocked(projectID: String, role: String) throws -> (agentID: String, modelID: String) {
         if let record = try projectRoleLocked(projectID: projectID, role: role), let agentID = record.agentID {
             let modelID = try agentLocked(id: agentID)?.modelID ?? ""
             return (agentID, modelID)
         }
-        var bundleID = try roleBindingRowLocked(projectID: projectID, role: role)?.bundleID ?? ""
-        if bundleID.isEmpty {
-            let stmt = try prepareLocked("""
-                SELECT bundle_id FROM sessions
-                WHERE project_id = ? AND role = ? AND bundle_id IS NOT NULL AND bundle_id != '' AND status != 'closed'
-                ORDER BY last_seen_at DESC LIMIT 1;
-                """)
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, projectID)
-            bindText(stmt, 2, role)
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                bundleID = columnText(stmt, 0)
-            }
-        }
+        let stmt = try prepareLocked("""
+            SELECT bundle_id FROM sessions
+            WHERE project_id = ? AND role = ? AND bundle_id IS NOT NULL AND bundle_id != '' AND status != 'closed'
+            ORDER BY last_seen_at DESC LIMIT 1;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, projectID)
+        bindText(stmt, 2, role)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return ("", "") }
+        let bundleID = columnText(stmt, 0)
         guard !bundleID.isEmpty else { return ("", "") }
         let agentID = AgentID.gui(bundleID)
         return (agentID, try agentLocked(id: agentID)?.modelID ?? "")
     }
 
+    /// 将任务关联协作单下此前残留的 `unread` 邮件自动标为 `done`，确保同一任务最多只保留最新一条待处理红点。
+    func markThreadUnreadMessagesDoneLocked(threadID: String, projectID: String, now: Int64) throws {
+        let stmt = try prepareLocked("""
+            UPDATE messages
+            SET status = 'done',
+                read_at = COALESCE(read_at, ?),
+                done_at = ?
+            WHERE project_id = ? AND thread_id = ? AND status = 'unread';
+            """)
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, now)
+        sqlite3_bind_int64(stmt, 2, now)
+        bindText(stmt, 3, projectID)
+        bindText(stmt, 4, threadID)
+        try stepDoneLocked(stmt)
+    }
+
+    /// 任务进入终态（`done` / `cancelled`）时，将关联协作单下所有残留未结单邮件批量标为 `done`；
+    /// 若该主题所有邮件均已结单，同步更新主题状态为 `resolved`。
+    func closeThreadMessagesLocked(threadID: String, projectID: String, now: Int64) throws {
+        let stmt = try prepareLocked("""
+            UPDATE messages
+            SET status = 'done',
+                read_at = COALESCE(read_at, ?),
+                done_at = ?
+            WHERE project_id = ? AND thread_id = ? AND status != 'done';
+            """)
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, now)
+        sqlite3_bind_int64(stmt, 2, now)
+        bindText(stmt, 3, projectID)
+        bindText(stmt, 4, threadID)
+        try stepDoneLocked(stmt)
+
+        let (_, remainingNotDone) = try threadCompletionStatsLocked(threadID: threadID)
+        if remainingNotDone == 0 {
+            let tStmt = try prepareLocked("""
+                UPDATE threads
+                SET status = 'resolved', updated_at = ?
+                WHERE project_id = ? AND thread_id = ?;
+                """)
+            defer { sqlite3_finalize(tStmt) }
+            sqlite3_bind_int64(tStmt, 1, now)
+            bindText(tStmt, 2, projectID)
+            bindText(tStmt, 3, threadID)
+            try stepDoneLocked(tStmt)
+        }
+    }
+
     /// 在已有事务里写一封任务联动邮件。入库规则和 `sendMail` 一致（新主题用主题当标题；老主题重新打开并刷新时间；
     /// 正文预览同一套算法），只是不开事务、不发变更通知——由调用方在最外层发。
+    /// 当 `fromRole == toRole`（例如 `owner` 自己建单、结单、取消）时，初始状态直接记为 `done`（补齐 `read_at` / `done_at`），
+    /// 保留完整协作单时间线但绝不制造假未读红点。
     func writeTaskMailLocked(
         projectID: String,
         threadID: String?,
@@ -1948,13 +2535,14 @@ extension AgentMailStore {
             targetThreadID = newThreadID
         }
 
+        let isSelfMail = (fromRole == toRole)
         let messageID = Self.newID()
         let messageStmt = try prepareLocked("""
             INSERT INTO messages (
                 message_id, thread_id, project_id, from_role, from_session_id,
                 to_role, to_session_id, subject, body, body_preview, attachments_json,
                 status, created_at, read_at, done_at
-            ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, NULL, 'unread', ?, NULL, NULL);
+            ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?);
             """)
         defer { sqlite3_finalize(messageStmt) }
         bindText(messageStmt, 1, messageID)
@@ -1965,7 +2553,15 @@ extension AgentMailStore {
         bindText(messageStmt, 6, subject)
         bindText(messageStmt, 7, body)
         bindText(messageStmt, 8, String(MailMessage.condensedBody(body).prefix(AgentMailLimits.bodyPreview)))
-        sqlite3_bind_int64(messageStmt, 9, now)
+        bindText(messageStmt, 9, isSelfMail ? MailMessageStatus.done.rawValue : MailMessageStatus.unread.rawValue)
+        sqlite3_bind_int64(messageStmt, 10, now)
+        if isSelfMail {
+            sqlite3_bind_int64(messageStmt, 11, now)
+            sqlite3_bind_int64(messageStmt, 12, now)
+        } else {
+            sqlite3_bind_null(messageStmt, 11)
+            sqlite3_bind_null(messageStmt, 12)
+        }
         try stepDoneLocked(messageStmt)
         return (targetThreadID ?? "", messageID)
     }
@@ -2237,20 +2833,26 @@ extension AgentMailStore {
     }
 
     private func readAgentRow(_ stmt: OpaquePointer) -> AgentRecord {
-        AgentRecord(
+        let verifiedAt: Int64? = sqlite3_column_type(stmt, 13) == SQLITE_NULL ? nil : sqlite3_column_int64(stmt, 13)
+        let rawPermPolicy = (columnOptionalText(stmt, 16) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return AgentRecord(
             agentID: columnText(stmt, 0),
             displayName: columnText(stmt, 1),
             channelType: AgentChannelType(rawValue: columnText(stmt, 2)) ?? .cli,
             modelID: columnText(stmt, 3),
             bundleID: columnText(stmt, 4),
             commandPath: columnText(stmt, 5),
+            commandArgs: Self.decodeStringArray(columnOptionalText(stmt, 15)),
             concurrencyMode: AgentConcurrencyMode(rawValue: columnText(stmt, 6)) ?? .exclusive,
             source: AgentSource(rawValue: columnText(stmt, 7)) ?? .discovered,
             status: AgentPoolStatus(rawValue: columnText(stmt, 8)) ?? .offline,
             archived: sqlite3_column_int64(stmt, 9) != 0,
             createdAt: sqlite3_column_int64(stmt, 10),
             updatedAt: sqlite3_column_int64(stmt, 11),
-            capabilities: Self.decodeStringArray(columnOptionalText(stmt, 12))
+            capabilities: Self.decodeStringArray(columnOptionalText(stmt, 12)),
+            verifiedAt: verifiedAt,
+            verificationSummary: columnOptionalText(stmt, 14) ?? "",
+            permissionPolicyOverride: HeadlessPermissionPolicy(rawValue: rawPermPolicy)
         )
     }
 
@@ -2322,6 +2924,266 @@ extension AgentMailStore {
             testCommand: columnText(stmt, 13),
             testSummary: columnText(stmt, 14),
             deviationNote: columnText(stmt, 15)
+        )
+    }
+
+    // MARK: - 全局角色协作模板（role_templates）
+
+    private static let roleTemplateColumnsSQL =
+        "template_id, display_name, is_default, created_at, updated_at, description, roles_json"
+
+    static func encodeRoleTemplateSpecs(_ roles: [RoleTemplateRoleSpec]) throws -> String {
+        let data = try JSONEncoder().encode(roles)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw AgentCollaborationError.invalid("无法编码角色模板 JSON")
+        }
+        return text
+    }
+
+    static func decodeRoleTemplateSpecs(_ raw: String?) -> [RoleTemplateRoleSpec] {
+        guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([RoleTemplateRoleSpec].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    static func normalizeTemplateID(_ raw: String) -> String? {
+        let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowered.isEmpty, lowered.count <= 64 else { return nil }
+        let allowed = lowered.unicodeScalars.allSatisfy { scalar in
+            scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" || scalar == ".")
+        }
+        guard allowed, lowered != "default" else { return nil }
+        return lowered
+    }
+
+    func listRoleTemplates() throws -> [RoleTemplateRecord] {
+        try queue.sync {
+            let stmt = try prepareLocked("""
+                SELECT \(Self.roleTemplateColumnsSQL) FROM role_templates
+                ORDER BY is_default DESC, updated_at DESC, template_id ASC;
+                """)
+            defer { sqlite3_finalize(stmt) }
+            var items: [RoleTemplateRecord] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                items.append(readRoleTemplateRow(stmt))
+            }
+            return items
+        }
+    }
+
+    /// 按模板 ID、展示名或 `"default"` 查找角色模板。
+    func fetchRoleTemplate(idOrDefault raw: String) throws -> RoleTemplateRecord? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return try queue.sync {
+            try fetchRoleTemplateLocked(idOrDefault: trimmed)
+        }
+    }
+
+    private func fetchRoleTemplateLocked(idOrDefault raw: String) throws -> RoleTemplateRecord? {
+        if raw.caseInsensitiveCompare("default") == .orderedSame {
+            let stmt = try prepareLocked("""
+                SELECT \(Self.roleTemplateColumnsSQL) FROM role_templates
+                WHERE is_default = 1 ORDER BY updated_at DESC LIMIT 1;
+                """)
+            defer { sqlite3_finalize(stmt) }
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                return readRoleTemplateRow(stmt)
+            }
+            // 若无显式默认，回退取最新一条
+            let fallback = try prepareLocked("""
+                SELECT \(Self.roleTemplateColumnsSQL) FROM role_templates
+                ORDER BY updated_at DESC LIMIT 1;
+                """)
+            defer { sqlite3_finalize(fallback) }
+            guard sqlite3_step(fallback) == SQLITE_ROW else { return nil }
+            return readRoleTemplateRow(fallback)
+        }
+        let lowered = raw.lowercased()
+        let stmt = try prepareLocked("""
+            SELECT \(Self.roleTemplateColumnsSQL) FROM role_templates
+            WHERE LOWER(template_id) = ? OR LOWER(display_name) = ? LIMIT 1;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, lowered)
+        bindText(stmt, 2, lowered)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return readRoleTemplateRow(stmt)
+    }
+
+    @discardableResult
+    func saveRoleTemplate(
+        templateID rawID: String,
+        displayName rawName: String,
+        description rawDesc: String = "",
+        roles rawRoles: [RoleTemplateRoleSpec],
+        setAsDefault: Bool = false
+    ) throws -> RoleTemplateRecord {
+        guard let templateID = Self.normalizeTemplateID(rawID) else {
+            throw AgentCollaborationError.invalid(
+                "template_id 不合法：「\(rawID)」（1~64 位小写字母/数字/-/_/.，且不能叫 default）"
+            )
+        }
+        let cleanName = try Self.normalizedText(
+            rawName, limit: 120, name: "display_name", singleLine: true, required: true
+        )
+        let cleanDesc = try Self.normalizedText(
+            rawDesc, limit: 500, name: "description", singleLine: false
+        )
+        guard !rawRoles.isEmpty else {
+            throw AgentCollaborationError.invalid("角色模板至少要包含 1 个角色")
+        }
+        var cleanRoles: [RoleTemplateRoleSpec] = []
+        var seenRoles = Set<String>()
+        for item in rawRoles {
+            guard let normRole = AgentMailNormalizer.normalizeRole(item.role) else {
+                throw AgentCollaborationError.invalid("模板中的角色名不合法：「\(item.role)」")
+            }
+            guard seenRoles.insert(normRole).inserted else {
+                throw AgentCollaborationError.invalid("模板中存在重复角色：\(normRole)")
+            }
+            let cleanExclusive = item.exclusiveWith.compactMap { AgentMailNormalizer.normalizeRole($0) }
+                .filter { $0 != normRole }
+            let cleanAgentID = item.agentID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanModel = item.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanRoles.append(RoleTemplateRoleSpec(
+                role: normRole,
+                agentID: (cleanAgentID?.isEmpty == false) ? cleanAgentID : nil,
+                permissionMode: item.permissionMode,
+                exclusiveWith: cleanExclusive,
+                responsibility: item.responsibility.trimmingCharacters(in: .whitespacesAndNewlines),
+                windowTitleHint: item.windowTitleHint.trimmingCharacters(in: .whitespacesAndNewlines),
+                modelID: (cleanModel?.isEmpty == false) ? cleanModel : nil
+            ))
+        }
+        let writeExclusiveCount = cleanRoles.filter { $0.permissionMode == .writeExclusive }.count
+        guard writeExclusiveCount <= 1 else {
+            throw AgentCollaborationError(code: "write_exclusive_conflict", message: "同一个模板里最多只能有 1 个 write_exclusive 角色")
+        }
+
+        let rolesJSON = try Self.encodeRoleTemplateSpecs(cleanRoles)
+        let now = AgentMailNormalizer.currentTimestampMs()
+
+        let saved: RoleTemplateRecord = try queue.sync {
+            try inTransactionLocked {
+                let existing = try fetchRoleTemplateLocked(idOrDefault: templateID)
+                let totalCount = (try? scalarIntLocked("SELECT COUNT(*) FROM role_templates;")) ?? 0
+                let shouldBeDefault = setAsDefault || (existing?.isDefault == true) || totalCount == 0
+                if shouldBeDefault {
+                    try execLocked("UPDATE role_templates SET is_default = 0 WHERE is_default = 1;")
+                }
+                let createdAt = existing?.createdAt ?? now
+                let stmt = try prepareLocked("""
+                    INSERT INTO role_templates
+                        (template_id, display_name, is_default, created_at, updated_at, description, roles_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(template_id) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        is_default   = excluded.is_default,
+                        updated_at   = excluded.updated_at,
+                        description  = excluded.description,
+                        roles_json   = excluded.roles_json;
+                    """)
+                defer { sqlite3_finalize(stmt) }
+                bindText(stmt, 1, templateID)
+                bindText(stmt, 2, cleanName)
+                sqlite3_bind_int(stmt, 3, shouldBeDefault ? 1 : 0)
+                sqlite3_bind_int64(stmt, 4, createdAt)
+                sqlite3_bind_int64(stmt, 5, now)
+                bindText(stmt, 6, cleanDesc)
+                bindText(stmt, 7, rolesJSON)
+                try stepDoneLocked(stmt)
+                return RoleTemplateRecord(
+                    templateID: templateID,
+                    displayName: cleanName,
+                    description: cleanDesc,
+                    isDefault: shouldBeDefault,
+                    roles: cleanRoles,
+                    createdAt: createdAt,
+                    updatedAt: now
+                )
+            }
+        }
+        notifyChange()
+        return saved
+    }
+
+    @discardableResult
+    func setDefaultRoleTemplate(templateID rawID: String) throws -> RoleTemplateRecord {
+        let now = AgentMailNormalizer.currentTimestampMs()
+        let updated: RoleTemplateRecord = try queue.sync {
+            try inTransactionLocked {
+                guard var record = try fetchRoleTemplateLocked(idOrDefault: rawID.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                    throw AgentCollaborationError(code: "template_not_found", message: "角色模板不存在：\(rawID)")
+                }
+                try execLocked("UPDATE role_templates SET is_default = 0 WHERE is_default = 1;")
+                let stmt = try prepareLocked("UPDATE role_templates SET is_default = 1, updated_at = ? WHERE template_id = ?;")
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_int64(stmt, 1, now)
+                bindText(stmt, 2, record.templateID)
+                try stepDoneLocked(stmt)
+                record.isDefault = true
+                record.updatedAt = now
+                return record
+            }
+        }
+        notifyChange()
+        return updated
+    }
+
+    func deleteRoleTemplate(templateID rawID: String) throws {
+        try queue.sync {
+            try inTransactionLocked {
+                guard let record = try fetchRoleTemplateLocked(idOrDefault: rawID.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                    throw AgentCollaborationError(code: "template_not_found", message: "角色模板不存在：\(rawID)")
+                }
+                let stmt = try prepareLocked("DELETE FROM role_templates WHERE template_id = ?;")
+                defer { sqlite3_finalize(stmt) }
+                bindText(stmt, 1, record.templateID)
+                try stepDoneLocked(stmt)
+            }
+        }
+        notifyChange()
+    }
+
+    /// 把指定模板展开为可直接传给 `configureProject` 的 `[ProjectRoleInput]`；
+    /// 若模板里某个 `agent_id` 在本机 Agent Pool 里不存在或已归档，自动降级为未绑定（不阻断套用）。
+    func resolveRoleInputs(fromTemplate rawTemplate: String) throws -> (template: RoleTemplateRecord, roles: [ProjectRoleInput]) {
+        guard let template = try fetchRoleTemplate(idOrDefault: rawTemplate) else {
+            throw AgentCollaborationError(code: "template_not_found", message: "找不到角色模板：「\(rawTemplate)」")
+        }
+        let activeAgents = Set((try listAgents(includeArchived: false)).map(\.agentID))
+        let inputs: [ProjectRoleInput] = template.roles.map { spec in
+            let resolvedAgent: String?
+            if let aid = spec.agentID, activeAgents.contains(aid) {
+                resolvedAgent = aid
+            } else {
+                resolvedAgent = nil
+            }
+            return ProjectRoleInput(
+                role: spec.role,
+                responsibility: spec.responsibility,
+                permissionMode: spec.permissionMode,
+                agentID: resolvedAgent,
+                agentIDProvided: resolvedAgent != nil,
+                exclusiveWith: spec.exclusiveWith,
+                windowTitleHint: spec.windowTitleHint
+            )
+        }
+        return (template, inputs)
+    }
+
+    private func readRoleTemplateRow(_ stmt: OpaquePointer) -> RoleTemplateRecord {
+        RoleTemplateRecord(
+            templateID: columnText(stmt, 0),
+            displayName: columnText(stmt, 1),
+            description: columnOptionalText(stmt, 5) ?? "",
+            isDefault: sqlite3_column_int64(stmt, 2) != 0,
+            roles: Self.decodeRoleTemplateSpecs(columnOptionalText(stmt, 6)),
+            createdAt: sqlite3_column_int64(stmt, 3),
+            updatedAt: sqlite3_column_int64(stmt, 4)
         )
     }
 }

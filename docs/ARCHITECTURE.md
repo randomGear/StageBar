@@ -1,6 +1,6 @@
 # StageBar 技术架构文档
 
-> 对应基线版本：`v0.8.0`（`arm64-apple-macosx14.0`，零第三方依赖）
+> 对应基线版本：`v0.10.0`（Build `18`，`arm64-apple-macosx14.0`，零第三方依赖）
 
 ---
 
@@ -41,7 +41,7 @@ StageBarApp.swift (AppDelegate / HUDPanel / FloatingTooltipController / Transiti
   - `DockPosition.left` / `.right`：精简 `58px` 宽 ↔ 展开 `232px` 宽（高度贴合 `screen.visibleFrame.height`）
   - `DockPosition.top` / `.bottom`：精简 `48px` 高 ↔ 展开 `58px` 高（宽度贴合 `screen.visibleFrame.width`）
   - `DockPosition.popover`：点击菜单栏图标在下方弹出的浮动监控面板
-- **`remainingWorkspaceRect(on:)`**：基于当前屏幕 `visibleFrame` 减去 StageBar 停靠条占据的边缘与安全边距，产出外部 App 与内置 `acpWorkspaceWindow` 应该贴合的目标矩形（AppKit 左下角坐标系，传给 AX 时再转换为左上角主屏坐标系）。
+- **`remainingWorkspaceRect()`**：基于当前屏幕 `visibleFrame` 减去 StageBar 停靠条占据的边缘与安全边距，产出外部 App 与本应用自身三合一协作台窗口（`agentMailWindow`）应该贴合的目标矩形，并用于对偏好设置（`settingsWindow`）及添加应用窗口（`addAppWindow`）做居中与防自遮挡边界夹紧（`clampWindowInsideWorkspace`）。切换精简 / 展开模式或切换停靠边时，通过非阻塞 `NSAnimationContext.runAnimationGroup` 并发驱动 `hudPanel` 与 `agentMailWindow` 缩放，避免阻塞主 RunLoop。
 - **零裁切悬浮气泡**：`FloatingTooltipController` 使用独立 `.popUpMenu` 层级、无边框、`ignoresMouseEvents = true` 的 `NSPanel`，按 `NSEvent.mouseLocation` 与屏幕边界自动夹紧定位，解决 `.nonactivatingPanel` 下 SwiftUI `.help()` 失效及窄栏内文字被裁切的问题。
 - **「全桌面运行中」抽屉**：独立的 `RunningAppsDrawerPanel`（见 §2.11），按停靠方向贴着停靠栏展开并夹紧在 `visibleFrame` 内。
 
@@ -52,9 +52,10 @@ StageBarApp.swift (AppDelegate / HUDPanel / FloatingTooltipController / Transiti
   2. 无论应用是否已在运行，均通过 `NSWorkspace.shared.openApplication(at:configuration:)`（`activates = true`）唤起，兼容 macOS 14+ Cooperative Activation 并能自动重建被关闭主窗口的应用（微信、Finder、Chrome、备忘录等）。
   3. 同步通过 `AXUIElement` 取消最小化（`AXMinimized = false`）并 `AXRaise`。
   4. 可选回调 `onActivated: (() -> Void)?`：目标应用激活后**至多调用一次**，供切换过场遮罩退场（§2.12）。开启「自动避让」且已授权辅助功能时排在首次窗口贴合之后，否则在 `openApplication` 回调里立即调用；原有的调用点不传该参数，行为不变。
-- **同桌面窗口贴合（需辅助功能权限）**：
+- **同桌面窗口贴合与方向感知双向伸缩（需辅助功能权限）**：
   - 若目标窗口处于原生全屏（`AXFullScreen == true`），先设 `AXFullScreen = false` 并稍作等待后再调整尺寸。
-  - 严格按 **`AXSize → AXPosition → AXSize → AXPosition`** 顺序设置，防止 WindowServer 先夹紧满屏宽窗口的位置导致左侧被遮挡。
+  - **方向感知的 AX 写入顺序**：`WindowController.setWindowFrame` 先读取窗口当前 `kAXPositionAttribute`——当窗口向右或向下收缩（如左侧栏 `58px → 232px`）时走 **`AXSize → AXPosition → AXSize → AXPosition`**，防止带着满屏旧宽度右移被 WindowServer 夹回左侧；当窗口向左或向上扩展（如左侧栏 `232px → 58px`）时走 **`AXPosition → AXSize → AXPosition → AXSize`**，防止在旧右侧坐标原地放大超出屏幕右缘而被 Electron / Chromium 异步窗口桥夹紧在旧宽度。
+  - 停靠栏切换精简/列表模式或切换停靠边时，`StageStore.scheduleDockResizeRefit` 执行 `0.02s + 0.22s` 双拍校准（优先处理当前前台窗口），右键「切换到前台并铺满剩余区域」（`selectAppAndFillWorkspace`）显式开启铺满模式并追踪已贴合窗口。
   - 在 `NSWorkspace.didActivateApplicationNotification` 及刚获得辅助功能权限时自动触发贴合。
 - **跨桌面（Space）探测与收拢（仅公开 API）**：
   - 使用 `CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)` 枚举当前 Space 可见窗口，**过滤 `kCGWindowLayer != 0`、`kCGWindowAlpha < 0.05` 及宽高 `< 200x160` 的隐形/辅助窗口**。
@@ -81,11 +82,11 @@ StageBarApp.swift (AppDelegate / HUDPanel / FloatingTooltipController / Transiti
 
 ### 2.4 偏好设置、主菜单与开机自启
 
-- **`⌘,` 偏好设置窗口**（`Views/SettingsView.swift`）：独立的 `NSWindow`（`.titled, .closable`，`isReleasedWhenClosed = false`，居中打开，`collectionBehavior = [.moveToActiveSpace]`，与添加应用窗口一致，在其它桌面被呼出时会移到当前桌面），分为 4 个 Tab，均使用原生 `Form` + `.formStyle(.grouped)`：
-  - **通用**：开机自动启动、外观模式、菜单栏显示样式、当前版本与检查更新；
-  - **快捷键**：全局切换修饰键、呼出 / 隐藏快捷键开关、冲突说明；
-  - **工作区**：停靠位置、自动避让剩余工作区、单页专注模式、辅助功能权限实时状态；「全桌面运行中」分组的入口显示开关与「清空已忽略应用」；「切换过场动画」分组（§2.12）。窗口高度固定为 520pt，内容超出时 `Form` 自行滚动；
-  - **ACP 代理**：已扫描到的 CLI 与协议版本、重新扫描、默认项目目录。
+- **`⌘,` 偏好设置窗口**（`Views/SettingsView.swift` + `Views/FeatureGuideView.swift` + `Views/AICollaborationSettingsView.swift`）：独立无边框毛玻璃顶栏 `NSWindow`（`.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView`，`isReleasedWhenClosed = false`，始终居中并夹紧在 `remainingWorkspaceRect()` 内以防被停靠栏遮挡），顶栏采用统一 `46pt` 居中胶囊导航，分为 4 个 Tab：
+  - **通用**：顶部内置 **5 幕原生 SwiftUI 微缩动画导览剧场**（`FeatureGuideView.swift`，第 1 幕实时联动「单页专注模式」开关，仅在设置页可见时驱动且自动适配「减弱动态效果」）、开机自动启动、单页专注模式（默认开启）、外观模式、菜单栏显示样式、当前版本与应用内自动更新；
+  - **快捷键**：全局槽位切换修饰键、方向键「松开即切」快速切换修饰键、图标左下角槽位角标开关、呼出 / 隐藏快捷键开关、冲突说明；
+  - **工作区**：停靠位置、自动避让剩余工作区、双窗分屏比例、多舞台场景分组管理、高内存小人提醒阈值与实时预览、「全桌面运行中」抽屉入口开关与忽略列表清理、切换过场动画及速度倍率；
+  - **AI 协作**：本地 MCP 总控与提示音开关、指挥端（Owner）桌面工具一键接入、执行端分层 ACP Agent Pool（本机只读扫描 → 加入 Pool → 连通性自检 / 默认模型 / 全局与单 Agent 独立权限策略）。
 - **入口**：主菜单「偏好设置… ⌘,」、菜单栏右键菜单「偏好设置…」、停靠栏的齿轮按钮（弹出面板为底部的「偏好设置…」）。
 - **主菜单**：`LSUIElement` 应用没有默认主菜单，`AppDelegate.setupMainMenu()` 补了一份最小菜单（应用菜单 / 编辑 / 窗口）。它同时提供「偏好设置… ⌘,」「退出 ⌘Q」，并让文本输入框获得标准的 ⌘C / ⌘V / ⌘X / ⌘A / 撤销重做（AppKit 的编辑快捷键经由主菜单派发）。
 - **开机自启**：`LoginItemController`（`Models.swift`）封装 `SMAppService.mainApp`：
@@ -93,9 +94,11 @@ StageBarApp.swift (AppDelegate / HUDPanel / FloatingTooltipController / Transiti
   - `setEnabled(_:)` 调用 `register()` / `unregister()`，在后台队列执行，并把系统拒绝的原因翻译成可读文案（例如未放入 `/Applications`：`isInstalledInApplications` 为 false 时直接给出明确提示）；
   - `requiresApproval` 状态提供 `SMAppService.openSystemSettingsLoginItems()` 跳转。
 
-### 2.5 全局快捷键方案（`HotKeyManager.swift`）
+### 2.5 全局快捷键与方向键快速切换（`HotKeyManager.swift` & `ArrowQuickSwitch.swift`）
 
 - `HotKeyModifierScheme`（`option` / `control` / `commandShift` / `disabled`）持久化于 `StageBar.hotKeyScheme.v1`；数字键 `1~9` 与 `` ` `` 固定不变，只换修饰键。
+- **方向键「松开即切」预览切换**（`ArrowQuickSwitch.swift`）：支持 `ArrowQuickSwitchScheme`（`optionShift` 默认 `⌥⇧` / `controlOption` `⌃⌥` / `commandShift` `⌘⇧` / `off`），首次按方向键从当前活跃应用向相邻项移动高亮预览（弹出模式下若面板隐藏则临时无焦点亮出面板），`ArrowQuickSwitchReleaseWatcher` 监测修饰键全部松开瞬间提交切换（按 `Esc` 取消且不切换）。
+- **图标左下角槽位序号角标**（`StageBar.showSlotNumberBadge.v1`）：在精简图标模式下展示 `1~9` 槽位序号（随全局快捷键开启联动）。
 - `HotKeyManager.configure(scheme:toggleEnabled:onSelectSlot:onToggleSidebar:)` 首次注册回调与 HotKey；`apply(scheme:toggleEnabled:)` 先 `unregisterAll()` 再按新方案重新注册（回调不变），因此修改后旧快捷键立即失效、新快捷键立即生效，无需重启。
 - 徽标文案由 `slotBadge(_:)` / `toggleBadge` 统一生成（`⌥1` / `⌃1` / `⌘⇧1` / `nil`），侧边栏、悬浮气泡、菜单栏右键菜单与状态栏 Tooltip 全部据此动态渲染；关闭全局快捷键时徽标自动隐藏。
 - **冲突检测的局限**：Carbon `RegisterEventHotKey` 只拒绝**同一进程内**的重复注册（`eventHotKeyExistsErr`）；在当前 macOS 上不同进程可以同时注册相同的全局快捷键而不报错，因此与其它应用撞车无法通过注册失败来发现，只能靠设置页的说明提醒用户。`failedHotKeys` 仅在系统真的拒绝注册时才会非空。
@@ -152,32 +155,38 @@ StageBarApp.swift (AppDelegate / HUDPanel / FloatingTooltipController / Transiti
 | Key | 类型 / 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `StageBar.managedApps.v1` | JSON `[ManagedApp]` | 受管原生应用列表（首次为空时默认取最多 6 个当前运行中的 `.regular` 应用） |
-| `StageBar.focusMode.v2` | `Bool`（默认 `false`） | 单页专注模式（切应用时自动隐藏其它受管应用） |
-| `StageBar.sameSpaceMode.v1` | `Bool`（默认 `true`） | 自动避让贴合剩余工作区 & 退出原生全屏 |
+| `StageBar.focusMode.v3` | `Bool`（默认 `true`） | 单页专注模式（切应用时自动隐藏其它受管应用，v3 起默认开启） |
+| `StageBar.sameSpaceMode.v1` | `Bool`（默认 `true`） | 自动铺满剩余工作区、退出原生全屏 & 随精简/列表模式自动伸缩 |
 | `StageBar.sortMode.v1` | `String`（默认 `默认`） | 排序方式：`默认` / `内存` / `CPU` / `时长` |
-| `StageBar.menuBarDisplayMode.v1` | `String`（默认 `iconAndFullStats`） | 菜单栏显示档位：`iconAndFullStats` / `iconAndMemory` / `iconOnly`。**首次读取时迁移旧键 `StageBar.showMenuBarStats.v1`**（旧值 `false` → `iconOnly`），迁移后旧键不再使用 |
+| `StageBar.menuBarDisplayMode.v1` | `String`（默认 `iconAndFullStats`） | 菜单栏显示档位：`iconAndFullStats` / `iconAndMemory` / `iconOnly`（首次读取自动迁移旧键 `showMenuBarStats.v1`） |
 | `StageBar.appearanceMode.v1` | `String`（默认 `system`） | 外观模式：`system` / `light` / `dark` |
-| `StageBar.hotKeyScheme.v1` | `String`（默认 `option`） | 全局快捷键修饰键方案：`option` / `control` / `commandShift` / `disabled` |
-| `StageBar.toggleHotKeyEnabled.v1` | `Bool`（默认 `true`） | 是否启用「呼出 / 隐藏停靠栏」快捷键（数字键 + `` ` ``） |
+| `StageBar.hotKeyScheme.v1` | `String`（默认 `option`） | 全局槽位快捷键修饰键方案：`option` / `control` / `commandShift` / `disabled` |
+| `StageBar.toggleHotKeyEnabled.v1` | `Bool`（默认 `true`） | 是否启用「呼出 / 隐藏停靠栏」快捷键（修饰键 + `` ` ``） |
+| `StageBar.arrowQuickSwitchScheme.v1` | `String`（默认 `optionShift`） | 修饰键 + 方向键「松开即切」方案：`optionShift` / `controlOption` / `commandShift` / `off` |
+| `StageBar.showSlotNumberBadge.v1` | `Bool`（默认 `true`） | 精简模式下是否在应用图标左下角显示快捷键槽位序号 |
 | `StageBar.acpDefaultDirectory.v1` | `String`（默认空） | 新建 ACP 会话的默认工作目录；为空时回落到 `StageStore.resolvedACPWorkingDirectory` |
+| `StageBar.acpDefaultPermissionPolicy.v2` | `String`（默认 `auto_safe`） | 全局默认 ACP 权限策略：`ask_human`（人工审批）/ `auto_safe`（安全放行）/ `auto_all`（免审批）；单个 Agent 可在 `agents.permission_policy` 独立覆盖 |
 | `StageBar.dockPosition.v1` | `String`（默认 `左侧`） | 停靠形态：`左侧` / `右侧` / `顶部` / `底部` / `弹出` |
 | `StageBar.compactEdge.v2` | `Bool`（默认 `true`） | 边缘停靠栏是否处于精简纯图标模式 |
-| `StageBar.acpExpanded.v1` | `Bool`（默认 `false`） | 侧边栏 ACP Hub 是否展开子 Agent 列表 |
+| `StageBar.acpExpanded.v1` | `Bool`（默认 `false`） | 侧边栏 ACP Hub 是否展开运行中子会话列表 |
 | `StageBar.dailyUsage.v1` | JSON `DailyUsageRecord` | 当日各 App 前台活跃秒数（按 `yyyy-MM-dd` 跨天自动清零） |
-| `StageBar.lastUpdateCheck.v1` | `Date` | 上次自动更新检查的时间戳（非用户设置，仅用于 1 小时节流） |
+| `StageBar.lastUpdateCheck.v1` | `Date` | 上次自动更新检查的时间戳（1 小时节流） |
 | `StageBar.showACPEntry.v1` | `Bool`（默认 `true`） | 是否在停靠栏显示 ACP AI 入口；关闭后 `⌥1` 自动归还给第 1 个受管 GUI 应用 |
-| `StageBar.ignoredRunningApps.v1` | JSON `[String]`（默认空） | 「全桌面运行中」里被忽略的 bundleID（按字典序保存），这些应用不再出现在抽屉与入口角标中 |
-| `StageBar.showRunningDrawerEntry.v1` | `Bool`（默认 `true`） | 是否在边缘停靠栏上显示「全桌面运行中」折叠入口（关闭时同时收起已展开的抽屉） |
-| `StageBar.switchTransitionStyle.v1` | `String`（默认 `focusGlow`） | 切换应用的过场动画：`none` / `focusGlow`（窗口聚焦微光）/ `mascotPull`（四向小人拖入）；旧值 `frostedPulse` / `snapshotCrossfade` 自动迁移 |
+| `StageBar.ignoredRunningApps.v1` | JSON `[String]`（默认空） | 「全桌面运行中」里被忽略的 bundleID 列表 |
+| `StageBar.showRunningDrawerEntry.v1` | `Bool`（默认 `true`） | 是否在边缘停靠栏显示「全桌面运行中」折叠入口 |
+| `StageBar.switchTransitionStyle.v1` | `String`（默认 `focusGlow`） | 切换应用的过场动画：`none` / `focusGlow` / `mascotPull` |
 | `StageBar.transitionSpeed.v1` | `Double`（默认 `1.0`） | 小人拖入过场播放速度倍率（`0.5` ~ `2.0`） |
-| `StageBar.splitRatio.v1` | `String`（默认 `half`） | `⇧ + 点击` 一键双窗并排分屏的默认左右比例：`half`（50/50）/ `primaryWide`（60/40）/ `secondaryWide`（40/60） |
-| `StageBar.stagePresets.v1` | JSON `[StagePreset]` | 多舞台场景分组列表；首次升级时自动将旧 `managedApps` 迁移为「默认」舞台 |
+| `StageBar.splitRatio.v1` | `String`（默认 `half`） | `⇧ + 点击` 一键双窗并排分屏默认比例：`half` / `primaryWide` / `secondaryWide` |
+| `StageBar.stagePresets.v1` | JSON `[StagePreset]` | 多舞台场景分组列表（首次升级自动迁移旧 `managedApps`） |
 | `StageBar.activeStageID.v1` | `String`（默认 `default`） | 当前激活的舞台分组 ID |
 | `StageBar.memoryAlertEnabled.v1` | `Bool`（默认 `true`） | 是否开启高内存小人贴边提醒 |
 | `StageBar.memoryAlertThresholdGB.v1` | `Double`（默认 `4.0`） | 高内存小人警戒阈值（单位 GB，范围 `1.0` ~ `16.0`） |
-| `StageBar.agentMCPEnabled.v1` | `Bool`（默认 `true`） | 是否启用本地 Agent 邮局 MCP Server（仅监听 `127.0.0.1`） |
-| `StageBar.agentMCPPort.v1` | `Int`（默认 `18421`） | 本地 Agent 邮局 MCP Server 监听端口（范围 `1024` ~ `65535`） |
-| `StageBar.disabledACPMailAgents.v1` | `[String]`（默认空） | 显式关闭「新建 ACP 会话自动携带本地邮局 MCP」的 ACP 代理 ID 列表 |
+| `StageBar.agentMCPEnabled.v1` | `Bool`（默认 `true`） | 是否启用本地 Agent 协作台 MCP Server（仅监听 `127.0.0.1`） |
+| `StageBar.agentMCPPort.v1` | `Int`（默认 `18421`） | 本地 MCP Server 监听端口（范围 `1024` ~ `65535`） |
+| `StageBar.agentMailViewMode.v1` | `String`（默认 `单封`） | 协作信箱中栏视图模式（展示文案为「动态 / 协作单」，`rawValue` 保持兼容） |
+| `StageBar.collaborationSoundEnabled.v1` | `Bool`（默认 `true`） | Owner 新收件（`Glass`）与 ACP 待审批（`Ping`）系统提示音开关 |
+| `StageBar.disabledACPMailAgents.v1` | `[String]`（默认空） | 显式关闭「新建 ACP 会话自动携带本地 MCP」的 ACP 代理 ID 列表 |
+| `StageBar.desktopMCPEnabled.v1` | `Bool`（默认 `false`） | 实验性只读桌面感知 `/desktop-mcp` 端点总开关 |
 
 > 历史键 `StageBar.showMenuBarStats.v1` 已由 `StageBar.menuBarDisplayMode.v1` 取代。新增设置项请延续 `StageBar.<feature>.v1` 命名规范并统一收口到 `AppStorage`（自定义 ACP CLI 列表等尚未实现的设置项不在上表中）。
 
@@ -424,6 +433,51 @@ Owner 反馈「协作台（任务看板与 Raw Logs）用起来很卡」（2026-
   **这轮改动自己带出来过三处回归，都是同一类：视图出现的时候内容已经到齐，靠 `onChange` 触发的动作不响。** 第一处是功能完整版抓到的：读库挪到后台之后，带着定位请求新开窗口时右栏头一回画出来就同时有了邮件和要滚去的那一封，`onChange(of: scrollTargetMessageID)` 不会为初值响，右栏停在最上面（370 / 2，败的是 D10 的浅色、深色两条）；快速版那 78 条不覆盖这条路，所以做完五个小时之后才发现。另写了一个专门的探针，在改动前后的两份代码上对照：改动前 8 种组合（请求先于窗口 / 窗口先于请求 × 放大 1 倍 / 1.5 倍 × 同一个项目 / 换了项目）全部落到要高亮的那一封，改动后「请求先于窗口」的 4 种全停在最上面；修完 8 种全过。后两处功能完整版 372 条也没查到，是专门的探针抓到的：先是「跟到最下面」探针（没有选中单封时连来 20 封，逐封读右栏结尾；新来的 20 封两个版本都是 20 / 20）的头一项没过——窗口直接开在 Raw Logs 时右栏停在最上面（这条路只有 harness 走）；顺着写了「停在哪」探针（`section-landing.swift`，11 条路在改动前后各读一遍右栏的第一张 / 最后一张卡片在不在），抓到真实 App 走得到的一条：**Raw Logs 切项目落到最上面**（改动前落到最新一封；三次切项目都复现）。原因是读库那几毫秒里上一个主题不在新项目的已加载列表里，`displayedThread` 成了 nil，右栏先空一拍、读完再重建，重建时内容已经到齐——和「取舍」里写的「旧内容先多留一小会儿」并不一致。修法：右栏留一份正在显示的概要（`shownThreadSummary`），读回来之前不拆，标题和邮件一拍换完，时序流一直在、新内容一到照常跟到最下面；头一回出现就带着内容的，由 `onAppear` 补。修完 11 条路里 8 条和改动前逐条一致（切项目 ×3、切协作单 ×2、直接开在 Raw Logs、看板切到 Raw Logs、看板 → Raw Logs → 看板 → 再切回来），另外 3 条是上面说的那个有意的变化。
   量性能的那几轮里有一轮（优化后完整版）被同时跑的功能回归污染了，作废重跑；其余各轮之间没有别的重活。旧的后端套件（Phase 1.5 的 p15、邮局 regress、派发 dispatch、桌面感知 desktop、Phase 1 的 collab）在当前 worktree 编不过：Phase 2 让 `AgentMCPServer*.swift` 依赖 `TaskDispatchStore.swift` / `ACPClient.swift` 里的类型（`TaskDispatchRouting`、`PreparedTaskDispatch`、`ACPJSONRPCID`），套件的文件清单没带——这轮没有重跑它们。它们编译的文件里没有这轮改动的任何一个（逐个看过构建脚本），所以也测不到这轮的改动；变异、回滚脚本同样不含这轮的文件。**没验证的**：滚动（J6 / J7）在离屏窗口里滚不出真实的内容变化；带动画的第一次 `scrollTo` 在离屏窗口里不推进，看落点只能看 0.18 秒后的校正之后；`Intervene` 菜单；真机 Retina / ProMotion 下的观感、中文输入法下的打字；按钮动作里的同步写库在争用时的表现。最终代码（08:18 的构建）上的整套确认：构建 0 / 0、签名与严格校验通过、配色扫描只命中 `Theme.swift`；三个专门的探针——「带定位请求新开窗口」8 种组合全过（13 / 0）、「跟到最下面」点开就在最下面 + 连来 20 封 20 / 20（16 / 0）、「停在哪」11 条路（见上）；离屏功能快速版 78 / 0、完整版 372 / 0；性能快速检查 37 / 0；性能完整版优化后 39 过 / 2 败（同两条已知）、优化前 34 过 / 7 败；慢的时段完整版前后各一轮就是上面那张表（08:39 / 08:44）。中间有一组的数不能用：右栏改成不拆掉重建之后切项目又照常跟到最下面了，可那是带动画滚过去的，「Raw Logs 切项目」从 122 变成 237 ms（07:43 / 07:48 那一组）——对照实验找到原因（见「取舍」里「整条主题换了时直接落到最新一封」），改成直接落过去之后才是上表的 122。
   **工单之外记一笔（没动它，建议单开一张单）**：正在跑的 `/Applications/StageBar.app` 是 12-10 21:29 的构建（不含这轮改动），开了 12 小时，footprint 5.9 GB（`footprint`：全是 `MALLOC_SMALL`）、常驻约 1 GB，系统交换区用了 2.8 GB；平均占四分之一个核（3 秒的采样里主线程基本闲着，活着的栈都是 SwiftUI / Observation 的）。离屏在改动前 / 后的代码上各打了 600 拍心跳（窗口开着 300 拍、关掉之后 300 拍），footprint 每拍只动几 KB（噪声之内）——每拍重算不是这个漏的原因；来源没查。
+
+### 2.24 Phase 2 / 3 统一任务调度、协作台一键重置、P0 / P1 安全加固与 Agent 协议抽象（`AgentProtocol.swift` + `AgentImplementations.swift` + `TaskDispatchStore.swift` + `HeadlessACPRunner.swift` + `GUIDispatcher.swift` + `AgentMCPServer+Collaboration.swift`）
+
+- **数据库版本 `PRAGMA user_version = 4`**：
+  - `2 → 3` 事务迁移新增 `task_dispatches` 表（记录每次派发的 `dispatch_id`、`project_id`、`task_id`、`role`、`agent_id`、`channel_type`、`cwd`、`acp_session_id`、`permission_policy`、`reused_session`、`status`、`base_task_version`、`timeout_seconds`、`child_pid`、`last_tool_call`、`error_message`）。
+  - `3 → 4` 事务迁移为 `agents` 表新增 `verified_at` 与 `verification_summary` 两列，并做一次幂等 `role_bindings → project_roles` 回填；自 v4 起 `project_roles` 成为角色绑定的唯一真相源（彻底移除 `role_bindings` 双写及基于 `agent_name` / `sessions.bundle_id` 的隐式假绑定），每次升级前均通过 `VACUUM INTO` 生成 `0600` 快照。
+- **13 个本地 MCP 工具（`/mcp`）**：在原 6 个邮局工具 + Phase 1 的 4 个协作工具基础上新增 `dispatch_task`、`cancel_dispatch` 与 `verify_agent`：
+  - **统一 `Agent` 协议抽象与 `AgentRegistry`（`AgentProtocol.swift` + `AgentImplementations.swift`）**：抽象顶层 `Agent`（`verifyConnectivity` / `dispatch` / `cancel` / `shutdown`）及 `ACPAgent`（`ACPDefaultImplementation`）、`GUIAgent`（`GUIDefaultImplementation`）子协议；`TaskDispatchRouter` 改为基于 `AgentRegistry` 多态分流，消除 `.gui` / `.acp` 硬编码分支。
+  - **连通性自检与 `verify_agent`（第 13 个工具）**：ACP 执行真实 `initialize` 握手，GUI 执行只读自检（安装状态、辅助功能权限、窗口树可读、聊天输入框定位、Hook / MCP 接入，默认绝不抢前台焦点），输出分项 `checks` 清单并将 `verified:*` / `cap:*` 能力标签持久化回 `agents.capabilities_json`（保留用户自定义无前缀标签，一次验证、跨项目复用）。StageBar 启动发现完成后自动对已运行且已授 AX 权限的 GUI App 静默跑一次只读自检。
+  - **ACP 无头通道与 `ACPWorkspaceView` 统一会话池（`HeadlessACPRunner.swift` + `ACPClient.swift` + `Views/ACPWorkspaceView.swift`）**：全流程运行在独立串行 `runnerQueue`，不占主线程、不抢焦点；按 `(project_id, role, agent_id)` + 规范化 `cwd` 维护会话池并自动注入 `stagebar-mail` MCP；后台派发的 ACP 会话实时挂载至 `ACPWorkspaceView` 标签栏（带「任务 · 角色名」徽标），流式展示思考过程、文本输出、工具调用、工作目录与 RAM/CPU 占用，支持手动停止、补发后续指令，并直接复用 `permissionCard`（允许一次 / 拒绝）承接权限审批闭环；支持握手期（`connecting`）即时取消与空闲会话 TTL 定期回收（默认 300 秒）。
+  - **GUI 独占租约调度通道（Phase 3，`GUIDispatcher.swift` + `AgentMailDispatchService.dispatchAutomated`）**：多个 `GUIDefaultImplementation` 共享全局串行 FIFO 独占租约队列与 `MailDispatchFocusLease`；在持有租约期间按适配器能力执行按需打开项目目录（`auto_open_project`，默认 `false`）、新建对话快捷键（`new_session`）、输入框守卫与单行指令粘贴校验，投递并还原剪贴板后立即落为 `completed` 并释放租约。
+  - **统一 Agent Pool 角色选型 UI（`Views/AgentPoolPickerView.swift` + `TaskBoardColumns.swift` + `AgentMailWindowView.swift` + `AgentCollaborationOverviewView.swift`）**：彻底收口早期「未绑定应用 · 关联…」壳子，统一通过 `AgentPoolRoleControl` / `AgentPoolMenuItems` 从全局 `agents` 池选择 ACP 或 GUI 物理 Agent；任务看板左栏提供项目角色配置弹窗与 Agent Pool 行内自检详情弹窗。
+  - **异步 `/mcp` 路由**：`deferredCollaborationMCPWork(for:)` 同时覆盖单条与 **JSON-RPC Batch** 中包含 `dispatch_task` / `cancel_dispatch` / `verify_agent` 的请求，通过 `AsyncBatchRunner` 全程脱离 `serverQueue` 执行且不使用 `DispatchSemaphore`，避免子进程反连 `/mcp` 死锁。
+- **协作台一键重置（`AgentCollaborationStore.resetCollaborationData` + `StageStore.resetCollaborationData`）**：
+  - 异步在后台队列先调用 `headlessACPRunner.shutdownAll()` 与 `guiDispatcher.shutdownAll()` 终止全部活跃子进程与排队派发，不阻塞主线程；
+  - 对非空库**强制**先生成 `VACUUM INTO` 快照（`0600` 权限），若快照生成失败直接抛出 `reset_backup_failed` 并中止重置，绝不裸删数据；
+  - `NSAlert` 默认按钮为「取消」（回车不会误触发重置），「确认重置」为破坏性次按钮，并说明后续会话调用 `register_session` 会自动重建项目；重置成功 Toast 展示快照保存路径。
+- **P0 本地免鉴权护栏（保持 `127.0.0.1` 零配置免 Bearer Token）**：
+  - **禁止终端类自动派发**：`.terminal` 画像（Terminal / iTerm2 / Warp / Ghostty）关闭 `supportsOpenProjectDirectory`，并在 `GUIDispatcher.dispatch`（`unsupported_channel`）与 `AgentMailDispatchService.dispatchAutomated`（`.terminalAutoDispatchBlocked`）双层拦截，防止向终端窗口自动粘贴并模拟回车；`dispatch_task` 的 `auto_open_project` 默认值收紧为 `false`。
+  - **禁止静默 `auto_all`**：`dispatch_task`（MCP 入口与 `prepareTaskDispatch` 存储层双层校验）拒绝 `permission_policy: "auto_all"` 并返回 `permission_policy_forbidden`，仅允许 `auto_safe` 与 `ask_human`。
+  - **`command_path` 校验（`AgentCommandPathGuard`）**：在 `configure_project` 写入与 `HeadlessCommandResolver.resolve` 拉起前双重校验，要求绝对路径、无 `..`/控制字符，并拒绝直接或经符号链接指向通用 Shell / 解释器 / 高危系统工具（`sh`、`bash`、`zsh`、`python3`、`osascript`、`env`、`sudo` 等），违规返回 `invalid_command_path`。
+  - **HTTP DNS 重绑定与浏览器跨站防护**：`AgentMCPServer.rejection(for:)` 在原有 `Origin`、严格回环 `Host`（`127.0.0.1[:port]` / `localhost[:port]`）与 `application/json` 校验基础上，进一步拒绝携带浏览器 Fetch Metadata（`Sec-Fetch-Site`）及非回环 `Referer` 的请求。
+
+### 2.25 纯 ACP 执行池、多 Owner 端口溯源、角色模板、单 Agent 权限策略与三合一协作台（`PRAGMA user_version = 5 ~ 9`）
+
+在 Phase 2 / 3 实战验证后，StageBar 将执行端架构全面收敛为**「桌面指挥端（Owner App） + 100% 纯 ACP 无头执行池（Worker Pool）」**，彻底移除了早期依赖无障碍模拟粘贴与外部 Hook 的脆弱 GUI Worker 调度代码（`GUIDispatcher.swift`、`AgentMailDispatchService.swift`、`AgentHookInstaller.swift`、`AgentSignalMonitor.swift` 等），并完成了 `user_version 5 → 9` 的五轮平滑增量升级：
+
+- **SQLite `PRAGMA user_version` `5 → 9` 迁移链路**（均在单事务内执行，升级前自动 `VACUUM INTO` 生成 `0600` 备份快照）：
+  - **`v5`**：`agents` 表新增 `command_args_json` 列，支持持久化自定义 / 桥接 ACP CLI 的完整启动参数数组。
+  - **`v6`**：新增全局角色分工模板表 `role_templates`（预置默认「反重力开发 `developer` + Claude Code 审查测试 `reviewer`」模板），支持跨项目一键套用与默认模板切换。
+  - **`v7`**：`projects` 表新增 `owner_bundle_id` 列，自动归档旧 `gui:*` 执行端记录并清理历史终态任务僵尸未读，将 `Agent Pool` 100% 收敛为纯 ACP CLI。
+  - **`v8`**：`task_dispatches` 表新增 `execution_log` 与 `stderr_tail` 两列，按时间戳持久化无头 ACP 工具调用轨迹（含 `toolMetaByCallID` 增量标题缓存）与标准错误尾部，并在任务看板顶部渲染可展开的常驻执行诊断横幅 `TaskBoardDispatchBanner`。
+  - **`v9`**：`agents` 表新增 `permission_policy` 列（空串表示跟随全局默认策略），支持在设置页或 Agent Pool 中为单个 ACP Agent 独立指定 `ask_human` / `auto_safe` / `auto_all`（`⚡ 免审批`），切换后对运行中与新建会话零重启即时生效。
+- **基于 `libproc` 端口溯源的多项目多 Owner App 自动识别（`OwnerAppResolver.swift`）**：
+  - 当外部桌面 AI 客户端（如 Antigravity、ZCode、Gemini、MiniMax Code）向 `127.0.0.1:18421/mcp` 发起请求时，服务端读取客户端回环源端口，通过 Darwin `proc_pidfdinfo(..., PROC_PIDFDSOCKETINFO, ...)` 与 `proc_pidpath` 确定性溯源到最外层宿主 `.app` Bundle ID（自动过滤 StageBar 自身派生的无头 ACP 子进程，辅以 MCP `clientInfo.name` 兜底），自动绑定至 `projects.owner_bundle_id`。
+  - 支持多项目由不同 Owner App 并行指挥：后台 ACP 角色发回 `owner` 的邮件精准汇总到对应项目的 Owner App 图标右上角红点（并触发 `Glass` 系统提示音）；Owner 调用 `check_inbox` 拉取收件箱时自动将 `unread → read` 消除红点，彻底告别前台高频轮询定时器。
+- **17 个 `/mcp` 工具与一句话编排启动**：
+  - 在既有 13 个工具之上新增 4 个编排工具：`start_project_roles`（按项目配置拉起/复用 ACP 角色会话，支持指定模型与首轮提示词）、`list_agent_models`（实时探测 ACP Agent 支持的模型清单与默认模型）、`manage_role_templates`（全局角色分工模板增删改查与默认设置）、`start_stagebar_mode`（配合 MCP Prompt `stagebar_owner_mode`，一句话返回 Owner 编排规范、当前项目态势与默认角色模板）。
+  - `dispatch_task` 默认 `timeout_seconds = 0`（不设固定墙钟硬杀，依靠流式心跳与滑动无活性看门狗守护）；无头会话空闲保活延长至 30 分钟（`1800s`），并在单轮结束且任务已流转至下一个依赖齐备的 ACP 角色时由 `nextAutoHandoffRole` 在后台自动接力唤醒下一棒。
+- **精细化 `auto_safe` 权限护栏（`HeadlessPermissionEvaluator`）**：
+  - 在严格校验工作区 symlink 边界的基础上，放行 `/tmp` 与 `$TMPDIR` 安全临时目录读写及标准 `.app/Contents/MacOS/` 二进制调用（支撑无头 Chrome CDP 自动化回归测试）；
+  - `stripCatFileHeredocPayloads` 对闭合、无管道的 `cat > <target> <<'EOF' ... EOF` 写文件命令仅校验头部目标路径与 `EOF` 之后的拼接命令，剥离脚本字面量正文，避免 JS/Python 注释中的 `//` 被误判为越界根路径。
+- **统一三合一协作台窗口与运行态精简侧边栏**：
+  - 原独立 ACP 窗口合并进统一的「AI 协作台」单窗口（`任务看板` / `ACP 会话` / `协作信箱` 三胶囊居中毛玻璃顶栏），窗口自动贴合 `remainingWorkspaceRect()` 并随停靠栏伸缩；遇到待审批会话（`Ping` 提示音 + 橙色徽章）点击即可自动跳转定位。
+  - 停靠栏 `ACP 工作台` 子项仅展示运行中、待审批或异常的活跃会话（空闲自动隐藏）：`232px` 列表态展示项目名 + 角色胶囊 + 状态与内存；`58px` 精简态采用非惰性 `VStack` 与独立模式视图 ID 渲染紧凑卡片与角色短角标（`DEV` / `REV` / `QA` / `!`）。
 
 ---
 

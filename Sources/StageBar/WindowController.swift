@@ -277,11 +277,27 @@ final class WindowController {
         }
     }
 
+    /// 判断某个窗口当前是否已经贴合在旧的 `workspaceRect` 上（容忍部分应用最小标题栏/网格取整造成的 ~28pt 偏差）。
+    nonisolated static func isApproximatelyFitted(_ windowFrame: NSRect, to workspaceRect: NSRect, tolerance: CGFloat = 28) -> Bool {
+        abs(windowFrame.minX - workspaceRect.minX) <= tolerance &&
+        abs(windowFrame.minY - workspaceRect.minY) <= tolerance &&
+        abs(windowFrame.width - workspaceRect.width) <= tolerance &&
+        abs(windowFrame.height - workspaceRect.height) <= tolerance
+    }
+
     /// Fits all managed apps currently visible on the active Space into `workspaceRect` so none overlap StageBar.
-    static func fitAllVisibleManagedApps(_ managedApps: [ManagedApp], to workspaceRect: NSRect) {
+    static func fitAllVisibleManagedApps(_ managedApps: [ManagedApp], prioritizing frontmostBundleID: String? = nil, to workspaceRect: NSRect) {
         guard isAccessibilityTrusted() else { return }
         let onScreenPids = normalWindowPIDs(options: [.optionOnScreenOnly, .excludeDesktopElements], requireOnScreenFlag: true)
-        for app in managedApps {
+        let orderedApps: [ManagedApp]
+        if let frontmostBundleID {
+            orderedApps = managedApps.sorted {
+                ($0.bundleIdentifier == frontmostBundleID ? 0 : 1) < ($1.bundleIdentifier == frontmostBundleID ? 0 : 1)
+            }
+        } else {
+            orderedApps = managedApps
+        }
+        for app in orderedApps {
             let instances = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleIdentifier)
             guard !instances.isEmpty else { continue }
             let pids = Set(instances.map(\.processIdentifier))
@@ -647,19 +663,46 @@ final class WindowController {
         var position = CGPoint(x: quartzRect.origin.x, y: quartzRect.origin.y)
         var size = CGSize(width: quartzRect.size.width, height: quartzRect.size.height)
 
-        // Proven macOS sequence: Size -> Position -> Size.
-        // Shrinking Size first prevents WindowServer from clamping Position back to x=0 on full-width windows.
-        if let sizeVal = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+        var currentPos = position
+        var posRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef) == .success,
+           let posVal = posRef,
+           CFGetTypeID(posVal) == AXValueGetTypeID() {
+            AXValueGetValue(posVal as! AXValue, .cgPoint, &currentPos)
         }
-        if let posVal = AXValueCreate(.cgPoint, &position) {
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
-        }
-        if let sizeVal = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
-        }
-        if let posVal = AXValueCreate(.cgPoint, &position) {
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+
+        // 方向感知的 AX 尺寸/位置写入顺序（彻底消除 Electron / Chromium 与 WindowServer 双向边界夹紧）：
+        // - 向左或向上扩展（如列表 232px → 精简 58px，x: 244 → 70 且宽度变大）：必须先移 Position 再扩 Size，
+        //   否则在 x=244 原地放大宽度会因超出屏幕右缘被夹紧在旧宽度；
+        // - 向右或向下收缩（如精简 58px → 列表 232px，x: 70 → 244 且宽度变小）：必须先缩 Size 再移 Position，
+        //   否则带着旧宽度右移会被 WindowServer 弹回左侧。
+        let movesLeftOrUp = (position.x < currentPos.x - 0.5) || (position.y < currentPos.y - 0.5)
+        if movesLeftOrUp {
+            if let posVal = AXValueCreate(.cgPoint, &position) {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+            }
+            if let sizeVal = AXValueCreate(.cgSize, &size) {
+                AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+            }
+            if let posVal = AXValueCreate(.cgPoint, &position) {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+            }
+            if let sizeVal = AXValueCreate(.cgSize, &size) {
+                AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+            }
+        } else {
+            if let sizeVal = AXValueCreate(.cgSize, &size) {
+                AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+            }
+            if let posVal = AXValueCreate(.cgPoint, &position) {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+            }
+            if let sizeVal = AXValueCreate(.cgSize, &size) {
+                AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+            }
+            if let posVal = AXValueCreate(.cgPoint, &position) {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+            }
         }
     }
 

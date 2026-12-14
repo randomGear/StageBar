@@ -181,6 +181,8 @@ struct AgentMailWindowView: View {
                 AgentMailTopBar(
                     mcpStatus: feed.mcpStatus,
                     totalUnread: feed.totalUnread,
+                    acpSessionCount: feed.acpSessionCount,
+                    acpApprovalCount: feed.acpApprovalCount,
                     hasProjects: !feed.projects.isEmpty,
                     toast: toast,
                     mode: $windowMode,
@@ -190,11 +192,24 @@ struct AgentMailWindowView: View {
                     onReset: { confirmAndResetCollaborationData() },
                     onCopyConfig: { preset in
                         copyConfig(preset)
+                    },
+                    onCopyOwnerPrompt: {
+                        let proj = selectedProject?.project
+                        let prompt = store.ownerOrchestratorPrompt(project: proj?.displayName, rootPath: proj?.rootPath)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(prompt, forType: .string)
+                        toast.show("已复制 Owner 固定提示词")
+                    },
+                    onOpenSettings: {
+                        store.openAICollaborationSettings()
                     }
                 )
                 Divider().opacity(0.22)
 
-                if feed.projects.isEmpty {
+                if windowMode == .acp {
+                    // 整合后的单窗口 ACP 会话视图（左栏项目树 → 多实例，右栏完整 TUI 会话流 + 权限策略 + 模型切换）
+                    ACPWorkspaceView(store: store, isEmbeddedInCollabWindow: true)
+                } else if feed.projects.isEmpty {
                     AgentMailEmptyStateView(
                         port: feed.mcpPort,
                         status: feed.mcpStatus,
@@ -203,7 +218,7 @@ struct AgentMailWindowView: View {
                         onCopyStdio: { copyConfig(.genericStdio) }
                     )
                 } else if windowMode == .board {
-                    // 执行驱动的任务看板：信箱里的状态照常在后台同步着，切回去不用重新加载
+                    // 执行驱动的任务看板：信箱与 ACP 实例照常在后台运行，秒切不重建
                     TaskBoardView(
                         store: store,
                         feed: feed,
@@ -223,9 +238,23 @@ struct AgentMailWindowView: View {
             store.refreshAgentMailSnapshot()
             syncSelectionAndMessages()
             reloadMiddleList()
+            if let requestedMode = feed.pendingWindowMode {
+                windowMode = requestedMode
+                store.pendingMailWindowMode = nil
+            }
             // 窗口刚建出来时定位请求可能已经发布：onAppear 与 onChange 两条路总有一条会接住
             if let focus = feed.pendingFocus {
                 applyFocus(focus)
+            }
+            store.setActiveCollabWindowMode(windowMode)
+        }
+        .onChange(of: windowMode) { _, newMode in
+            store.setActiveCollabWindowMode(newMode)
+        }
+        .onChange(of: feed.pendingWindowMode) { _, requestedMode in
+            if let requestedMode {
+                windowMode = requestedMode
+                store.pendingMailWindowMode = nil
             }
         }
         .onChange(of: feed.pendingFocus) { _, focus in
@@ -312,7 +341,7 @@ struct AgentMailWindowView: View {
                 selectedProject: selectedProject,
                 focusedRole: focusedRole,
                 roleFilter: roleFilter,
-                bindingCandidates: store.mailBindingCandidates,
+                agents: feed.agents,
                 appName: { store.mailAppName(forBundleID: $0) },
                 // 已经在停靠栏里的应用直接用它的路径取图标，不依赖 LaunchServices 按 Bundle ID 能查到
                 appPath: { feed.managedAppPaths[$0] },
@@ -344,8 +373,8 @@ struct AgentMailWindowView: View {
                         store.activateApp(forMailRole: summary)
                     }
                 },
-                onBindRole: { role, bundleID in
-                    bindRole(role, toBundleID: bundleID)
+                onAssignAgent: { role, agentID in
+                    assignRole(role, toAgentID: agentID)
                 },
                 onCopyProjectID: { id in
                     copyToPasteboard(id, toast: "已复制项目 ID：\(id)")
@@ -368,20 +397,17 @@ struct AgentMailWindowView: View {
                 onDispatchRole: { role, mode in
                     dispatchRole(role, mode: mode)
                 },
-                onChooseRoleWindow: { role in
-                    Task { @MainActor in
-                        await store.chooseMailRoleWindowAndReport(projectID: selectedProject?.id ?? "", role: role)
-                    }
-                },
-                onClearRoleWindow: { role in
+                onClearRoleUnread: { role in
                     guard let project = selectedProject else { return }
-                    store.clearMailRoleWindowHint(projectID: project.id, role: role)
-                    toast.show("已清除 \(role) 的匹配窗口，回到按项目名自动匹配")
-                },
-                onDiagnoseRoleApp: { role in
-                    Task { @MainActor in
-                        await store.diagnoseMailRoleApp(projectID: selectedProject?.id ?? "", role: role)
+                    let cleared = (try? store.markAllRoleUnreadDone(projectID: project.id, role: role)) ?? 0
+                    if cleared > 0 {
+                        toast.show("已清除 \(role) 的 \(cleared) 条待收件动态")
                     }
+                },
+                ownerCandidates: store.ownerAppCandidates,
+                onSelectProjectOwnerApp: { bundleID in
+                    guard let project = selectedProject else { return }
+                    store.setProjectOwnerApp(projectID: project.id, bundleID: bundleID)
                 }
             )
             .frame(width: 236)
@@ -724,16 +750,15 @@ struct AgentMailWindowView: View {
         }
     }
 
-    private func bindRole(_ role: String, toBundleID bundleID: String?) {
+    private func assignRole(_ role: String, toAgentID agentID: String?) {
         guard let project = selectedProject else { return }
         do {
-            try store.setMailRoleBinding(projectID: project.id, role: role, bundleID: bundleID)
-            if let bundleID {
-                toast.show("已把 \(role) 关联到 \(store.mailAppName(forBundleID: bundleID) ?? bundleID)")
-            } else if bundleID == nil {
-                toast.show("\(role) 已恢复自动关联")
+            try store.assignRoleAgent(projectID: project.id, role: role, agentID: agentID)
+            if let agentID {
+                let name = feed.agents.first(where: { $0.agentID == agentID })?.displayName ?? agentID
+                toast.show("已为 \(role) 分配物理 Agent：\(name)")
             } else {
-                toast.show("已取消 \(role) 的关联")
+                toast.show("已取消 \(role) 的 Agent 分配")
             }
         } catch {
             toast.show(error.localizedDescription)
@@ -1035,12 +1060,21 @@ struct AgentMailWindowView: View {
         guard !trimmed.isEmpty else { return }
         do {
             let created = try store.createMailProject(name: trimmed, rootPath: rootPath)
+            let appliedTemplate = try? store.applyRoleTemplate(
+                project: created.displayName,
+                rootPath: rootPath.isEmpty ? nil : rootPath,
+                templateID: "default"
+            )
             showNewProjectSheet = false
             store.refreshAgentMailSnapshot {
                 selectedProjectID = created.id
                 isComposingNewThread = true
             }
-            toast.show("已创建项目：\(created.displayName)")
+            if appliedTemplate != nil {
+                toast.show("已创建项目：\(created.displayName)（已自动套用默认角色模板）")
+            } else {
+                toast.show("已创建项目：\(created.displayName)")
+            }
         } catch {
             toast.show(error.localizedDescription)
         }
@@ -1066,11 +1100,12 @@ struct AgentMailWindowView: View {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "重置协作台数据？"
-        alert.informativeText = "仅清空 StageBar 内的所有项目、虚拟角色、任务、执行历史与协作单数据（保留物理 Agent 池，并自动留存重置前快照），不会删除本地代码目录。"
+        alert.informativeText = "仅清空 StageBar 内的所有项目、虚拟角色、任务、执行历史与协作单数据（保留物理 Agent 池，并自动留存重置前快照），不会删除本地代码目录。\n\n提示：后续如有 Agent 调用 register_session，会自动重新创建对应项目。"
+        // 默认按钮放「取消」，防止用户误按回车直接触发清空
+        alert.addButton(withTitle: "取消")
         let confirmButton = alert.addButton(withTitle: "确认重置")
         confirmButton.hasDestructiveAction = true
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
 
         store.resetCollaborationData { result in
             switch result {
@@ -1092,9 +1127,15 @@ struct AgentMailWindowView: View {
                 focusedRole = nil
                 isComposingNewThread = false
                 boardSearch.text = ""
-                toast.show("已重置协作台（清空 \(summary.deletedProjects) 个项目，保留 \(summary.preservedAgents) 个 Agent）")
+                if let snap = summary.snapshotURL {
+                    let displayPath = (snap.path as NSString).abbreviatingWithTildeInPath
+                    toast.show("已重置协作台（快照已存至 \(displayPath)）")
+                } else {
+                    toast.show("已重置协作台（清空 \(summary.deletedProjects) 个项目，保留 \(summary.preservedAgents) 个 Agent）")
+                }
             case .failure(let error):
-                toast.show("重置失败：\(error.localizedDescription)")
+                let msg = (error as? AgentCollaborationError)?.message ?? error.localizedDescription
+                toast.show("重置失败：\(msg)")
             }
         }
     }
@@ -1123,9 +1164,11 @@ private struct AgentMailTopBar: View, Equatable {
     /// 状态胶囊和待处理数是值：外面那层只在它们变了的时候才重算到这里。
     let mcpStatus: AgentMCPServerStatus
     let totalUnread: Int
+    let acpSessionCount: Int
+    let acpApprovalCount: Int
     let hasProjects: Bool
     @ObservedObject var toast: CollabToast
-    /// 看板还是 Raw Logs：决定中间显示哪一组控件，以及切换按钮的文字。
+    /// 任务看板 / ACP 会话 / 协作信箱。
     @Binding var mode: MailWindowMode
     /// 搜索框自己观察它，敲字时只有搜索框重算。
     let search: TaskBoardSearchModel
@@ -1133,6 +1176,8 @@ private struct AgentMailTopBar: View, Equatable {
     let onNewProject: () -> Void
     let onReset: () -> Void
     let onCopyConfig: (AgentMCPClientPreset) -> Void
+    let onCopyOwnerPrompt: () -> Void
+    let onOpenSettings: () -> Void
 
     private var statusColor: Color {
         switch mcpStatus {
@@ -1143,35 +1188,32 @@ private struct AgentMailTopBar: View, Equatable {
         }
     }
 
+    private var compactStatusLabel: String {
+        switch mcpStatus {
+        case .running(let port): return "MCP :\(port)"
+        case .starting: return "MCP 启动中"
+        case .stopped: return "MCP 已停"
+        case .failed: return "MCP 异常"
+        }
+    }
+
     var body: some View {
         let _ = CollabPerf.note(.topBarBody)
-        HStack(spacing: 10) {
-            Spacer().frame(width: 66)
+        HStack(spacing: 8) {
+            Spacer().frame(width: 72)
 
             HStack(spacing: 7) {
-                Image(systemName: "tray.full.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                StageBarBrandMark(size: 16)
                 Text("协作台")
                     .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
 
-                if totalUnread > 0 {
-                    Text("\(totalUnread) 待处理")
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.onAccent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentFill(0.9))
-                        .clipShape(Capsule())
-                }
+                compactStatusCapsule
             }
 
-            if mode == .board {
-                leaderMCPCapsule
-                TaskBoardSearchField(search: search)
-            } else {
-                statusCapsule
-            }
+            Spacer(minLength: 8)
+
+            modeToggleButton
 
             Spacer(minLength: 8)
 
@@ -1183,39 +1225,21 @@ private struct AgentMailTopBar: View, Equatable {
                     .padding(.vertical, 3)
                     .background(Color.statusGreen.opacity(0.14))
                     .clipShape(Capsule())
+                    .lineLimit(1)
                     .transition(.opacity)
             }
 
-            modeToggleButton
-            Menu {
-                ForEach(AgentMCPClientPreset.allCases) { preset in
-                    Button("复制 \(preset.rawValue) 配置") {
-                        onCopyConfig(preset)
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 10.5))
-                    Text("MCP 配置")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.primary.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+            if mode == .board {
+                TaskBoardSearchField(search: search)
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
 
             Button(action: onNewProject) {
                 Image(systemName: "folder.badge.plus")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 26, height: 24)
-                    .background(Color.primary.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .background(Color.primary.opacity(0.07))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .buttonStyle(.plain)
             .help("新建协作项目")
@@ -1225,104 +1249,129 @@ private struct AgentMailTopBar: View, Equatable {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 26, height: 24)
-                    .background(Color.primary.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .background(Color.primary.opacity(0.07))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .buttonStyle(.plain)
             .help("刷新项目与协作动态")
 
-            Button(action: onReset) {
-                Image(systemName: "arrow.counterclockwise")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(hasProjects ? Color.statusRed : Color.secondary.opacity(0.5))
+            Menu {
+                Button("复制 Owner 启动提示词", action: onCopyOwnerPrompt)
+                Menu("复制客户端 MCP 配置") {
+                    ForEach(AgentMCPClientPreset.allCases) { preset in
+                        Button("复制 \(preset.rawValue) 配置") {
+                            onCopyConfig(preset)
+                        }
+                    }
+                }
+                Divider()
+                Button("AI 协作与 Agent Pool 设置…", action: onOpenSettings)
+                Divider()
+                Button("重置协作台数据…", role: .destructive, action: onReset)
+                    .disabled(!hasProjects)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
                     .frame(width: 26, height: 24)
-                    .background(hasProjects ? Color.statusRed.opacity(0.10) : Color.primary.opacity(0.05))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .background(Color.primary.opacity(0.07))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-            .buttonStyle(.plain)
-            .disabled(!hasProjects)
-            .help("重置协作台（清空所有项目、任务与协作单，不删除本地代码目录）")
-            .accessibilityLabel("重置协作台")
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("更多协作台操作（MCP 配置 / Agent Pool 设置 / 重置数据）")
             .padding(.trailing, 12)
         }
-        .frame(height: 44)
-        .background(Color.contrastInk(0.18))
+        .frame(height: 46)
+        .background(Color.contrastInk(0.14))
     }
 
     static func == (lhs: AgentMailTopBar, rhs: AgentMailTopBar) -> Bool {
         lhs.mcpStatus == rhs.mcpStatus && lhs.totalUnread == rhs.totalUnread
+            && lhs.acpSessionCount == rhs.acpSessionCount && lhs.acpApprovalCount == rhs.acpApprovalCount
             && lhs.hasProjects == rhs.hasProjects && lhs.mode == rhs.mode
             && lhs.toast === rhs.toast && lhs.search === rhs.search
     }
 
-    /// Raw Logs 里的服务状态胶囊（地址和端口）。
-    private var statusCapsule: some View {
-        HStack(spacing: 5) {
+    private var compactStatusCapsule: some View {
+        HStack(spacing: 4.5) {
             Circle()
                 .fill(statusColor)
-                .frame(width: 6.5, height: 6.5)
-            Text(mcpStatus.shortLabel)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Color.primary.opacity(0.06))
-        .clipShape(Capsule())
-    }
-
-    /// 看板里的状态胶囊：leader Agent 是通过本地 MCP 服务驱动任务的，所以写「Leader MCP · …」。
-    private var leaderMCPCapsule: some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 6.5, height: 6.5)
-            Text(leaderMCPLabel)
+                .frame(width: 6, height: 6)
+            Text(compactStatusLabel)
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 7.5)
+        .padding(.vertical, 3)
         .background(Color.primary.opacity(0.06))
         .clipShape(Capsule())
-        .help("leader Agent 的指令通道：本地 MCP 服务\(mcpStatus.shortLabel)")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Leader MCP：\(leaderMCPLabel)")
+        .help("本地协作台 MCP 服务：\(mcpStatus.shortLabel)")
     }
 
-    private var leaderMCPLabel: String {
-        switch mcpStatus {
-        case .running: return "Leader MCP · Connected"
-        case .starting: return "Leader MCP · Connecting"
-        case .stopped: return "Leader MCP · Offline"
-        case .failed: return "Leader MCP · Error"
-        }
-    }
-
-    /// 看板 ↔ Raw Logs 的切换按钮：文字写的是点了之后去的那一屏。
+    /// 统一协作台三视图切换器：任务看板 | ACP 会话（带实时运行中计数与待审批提示） | 协作信箱（带待收件角标）。
     private var modeToggleButton: some View {
-        let showsBoard = mode == .board
+        HStack(spacing: 3) {
+            topModeTab(.board, title: "任务看板", icon: "square.grid.2x2")
+            topModeTab(
+                .acp,
+                title: acpSessionCount > 0 ? "ACP 会话 · \(acpSessionCount)" : "ACP 会话",
+                icon: "terminal.fill",
+                badgeText: acpApprovalCount > 0 ? "待审批 \(acpApprovalCount)" : nil,
+                badgeColor: Color.statusOrange
+            )
+            topModeTab(
+                .rawLogs,
+                title: "协作信箱",
+                icon: "tray.full.fill",
+                badgeText: totalUnread > 0 ? "\(totalUnread)" : nil,
+                badgeColor: Color.statusRed
+            )
+        }
+        .padding(3)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+        )
+    }
+
+    private func topModeTab(
+        _ target: MailWindowMode,
+        title: String,
+        icon: String,
+        badgeText: String? = nil,
+        badgeColor: Color = Color.statusOrange
+    ) -> some View {
+        let isSelected = mode == target
         return Button {
-            mode = showsBoard ? .rawLogs : .board
+            mode = target
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: showsBoard ? "list.bullet.rectangle" : "square.grid.2x2")
-                    .font(.system(size: 10))
-                Text(showsBoard ? "Raw Logs" : "任务看板")
-                    .font(.system(size: 11, weight: .medium))
+            HStack(spacing: 4.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                if let badgeText {
+                    Text(badgeText)
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.unreadBadgeText)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(badgeColor, in: Capsule())
+                }
             }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 8)
+            .foregroundStyle(isSelected ? Color.onAccent : .primary)
+            .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(Color.primary.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .background(
+                isSelected ? Color.accentFill(0.94) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(showsBoard ? "切到 Raw Logs：原来的信箱（协作单、邮件、回复）" : "回到任务看板")
-        .accessibilityLabel(showsBoard ? "Raw Logs" : "任务看板")
     }
 }
 
@@ -1336,10 +1385,10 @@ private struct TaskBoardSearchField: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 9.5))
                 .foregroundStyle(.secondary)
-            TextField("搜索任务、阶段、负责人", text: $search.text)
+            TextField("搜索任务…", text: $search.text)
                 .textFieldStyle(.plain)
                 .font(.system(size: 11))
-                .frame(width: 170)
+                .frame(width: 132)
                 .accessibilityLabel("搜索任务")
             if !search.text.isEmpty {
                 Button {
@@ -1370,8 +1419,8 @@ private struct AgentMailSidebarColumn: View, Equatable {
     let focusedRole: String?
     /// 中栏正按哪个角色筛选；nil 是「全部角色」。
     let roleFilter: MailRoleFilter?
-    /// 可以把角色关联到的 App。
-    let bindingCandidates: [MailBindingCandidate]
+    /// 全局物理 Agent 池（统一选型用）。
+    let agents: [AgentRecord]
     /// Bundle ID → 应用名；找不到时原样显示 Bundle ID。
     let appName: (String) -> String?
     /// Bundle ID → 受管应用在停靠栏里的路径（取图标用），没有就按 Bundle ID 找。
@@ -1383,19 +1432,17 @@ private struct AgentMailSidebarColumn: View, Equatable {
     let onComposeToRole: (String) -> Void
     let onShowRoleInbox: (String) -> Void
     let onActivateRoleApp: (String) -> Void
-    /// `nil` 恢复自动，`""` 取消关联，其余为改绑到这个 Bundle ID。
-    let onBindRole: (String, String?) -> Void
+    /// 从统一 Agent Pool 为角色分配或取消物理 Agent（`nil` = 取消分配）。
+    let onAssignAgent: (String, String?) -> Void
     let onCopyProjectID: (String) -> Void
     let onCopyProjectPrompt: () -> Void
     let onCopyRolePrompt: (String) -> Void
     let onCopyMCPConfig: (AgentMCPClientPreset) -> Void
-    /// 右键「去处理 N 封待处理」。
+    /// 右键「去收件 / 去处理」。
     var onDispatchRole: ((String, MailDispatchMode) -> Void)? = nil
-    /// 「指定匹配窗口…」。
-    var onChooseRoleWindow: ((String) -> Void)? = nil
-    var onClearRoleWindow: ((String) -> Void)? = nil
-    /// 「探测关联 App 的窗口元素」。
-    var onDiagnoseRoleApp: ((String) -> Void)? = nil
+    var onClearRoleUnread: ((String) -> Void)? = nil
+    var ownerCandidates: [MailBindingCandidate] = []
+    var onSelectProjectOwnerApp: ((String?) -> Void)? = nil
 
     /// 角色列表内容的高度（由列表内容的 `GeometryReader` 量出来）。
     @State private var roleListContentHeight: CGFloat = 0
@@ -1539,19 +1586,19 @@ private struct AgentMailSidebarColumn: View, Equatable {
                                 role: role,
                                 isFocused: role.role == focusedRole,
                                 isFiltered: roleFilter?.role == role.role,
-                                bindingCandidates: bindingCandidates,
+                                agents: agents,
                                 appName: appName,
                                 appPath: appPath,
                                 onToggleFilter: { onToggleRoleFilter(role.role) },
                                 onCompose: { onComposeToRole(role.role) },
                                 onShowInbox: { onShowRoleInbox(role.role) },
                                 onActivateApp: { onActivateRoleApp(role.role) },
-                                onBind: { onBindRole(role.role, $0) },
+                                onAssignAgent: { onAssignAgent(role.role, $0) },
                                 onCopyPrompt: { onCopyRolePrompt(role.role) },
                                 onDispatch: onDispatchRole.map { handle in { mode in handle(role.role, mode) } },
-                                onChooseWindow: onChooseRoleWindow,
-                                onClearWindow: onClearRoleWindow,
-                                onDiagnose: onDiagnoseRoleApp
+                                onClearUnread: onClearRoleUnread.map { handle in { handle(role.role) } },
+                                ownerCandidates: role.role == "owner" ? ownerCandidates : [],
+                                onSelectOwnerApp: role.role == "owner" ? onSelectProjectOwnerApp : nil
                             )
                         }
                     }
@@ -1635,7 +1682,7 @@ private struct AgentMailSidebarColumn: View, Equatable {
 
     static func == (lhs: AgentMailSidebarColumn, rhs: AgentMailSidebarColumn) -> Bool {
         lhs.projects == rhs.projects && lhs.selectedProject == rhs.selectedProject && lhs.focusedRole == rhs.focusedRole
-            && lhs.roleFilter == rhs.roleFilter && lhs.bindingCandidates == rhs.bindingCandidates
+            && lhs.roleFilter == rhs.roleFilter && lhs.agents == rhs.agents
     }
 }
 
@@ -1656,19 +1703,21 @@ private struct MailRoleRow: View, Equatable {
     let isFocused: Bool
     /// 中栏正按这个角色筛选。
     let isFiltered: Bool
-    let bindingCandidates: [MailBindingCandidate]
+    let agents: [AgentRecord]
     let appName: (String) -> String?
     let appPath: (String) -> String?
     let onToggleFilter: () -> Void
     let onCompose: () -> Void
     let onShowInbox: () -> Void
     let onActivateApp: () -> Void
-    let onBind: (String?) -> Void
+    let onAssignAgent: (String?) -> Void
     let onCopyPrompt: () -> Void
     var onDispatch: ((MailDispatchMode) -> Void)? = nil
-    var onChooseWindow: ((String) -> Void)? = nil
-    var onClearWindow: ((String) -> Void)? = nil
-    var onDiagnose: ((String) -> Void)? = nil
+    var onClearUnread: (() -> Void)? = nil
+    var ownerCandidates: [MailBindingCandidate] = []
+    var onSelectOwnerApp: ((String?) -> Void)? = nil
+
+    private var isOwnerRole: Bool { role.role == "owner" }
 
     private var isHighlighted: Bool {
         isFocused || isFiltered
@@ -1713,19 +1762,30 @@ private struct MailRoleRow: View, Equatable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("点击只看与 \(role.role) 相关的协作，再点一次恢复全部；右键可以发起协作、查看交给它的协作、关联 App")
+            .help("点击只看与 \(role.role) 相关的协作，再点一次恢复全部；右键可收件、发起协作或切换分配")
 
-            // 左内边距比上面少 2pt：无边框菜单自己会留一点，这样图标的左边缘和上两行对齐（实测 17.0pt 对 17.3pt）
-            MailRoleBindingControl(
-                role: role,
-                candidates: bindingCandidates,
-                appName: appName,
-                appPath: appPath,
-                onBind: onBind
-            )
-            .padding(.horizontal, 7)
-            .padding(.bottom, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if isOwnerRole {
+                OwnerAppRoleControl(
+                    ownerBundleID: role.bundleID,
+                    candidates: ownerCandidates,
+                    appName: appName,
+                    appPath: appPath,
+                    onSelectOwnerApp: { onSelectOwnerApp?($0) }
+                )
+                .padding(.horizontal, 7)
+                .padding(.bottom, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                AgentPoolRoleControl(
+                    role: role,
+                    agents: agents,
+                    appPath: appPath,
+                    onAssignAgent: onAssignAgent
+                )
+                .padding(.horizontal, 7)
+                .padding(.bottom, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .background(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -1743,41 +1803,44 @@ private struct MailRoleRow: View, Equatable {
             Divider()
             Button("向 \(role.role) 发起协作…", action: onCompose)
             Button("查看交给 \(role.role) 的协作", action: onShowInbox)
-            if role.bundleID != nil {
-                Button("切到关联的 App", action: onActivateApp)
+            if isOwnerRole, role.bundleID != nil {
+                Button("切到指挥端（Owner App）", action: onActivateApp)
             }
             Divider()
-            Menu("关联到 App") {
-                MailRoleBindingMenuItems(role: role, candidates: bindingCandidates, onBind: onBind)
+            if isOwnerRole {
+                Menu("指定该项目的指挥端（Owner App）") {
+                    OwnerAppMenuItems(
+                        selectedBundleID: role.bundleID,
+                        candidates: ownerCandidates,
+                        onSelect: { onSelectOwnerApp?($0) }
+                    )
+                }
+            } else {
+                Menu("分配 ACP Agent") {
+                    AgentPoolMenuItems(selectedAgentID: role.agentID, agents: agents, onSelect: onAssignAgent)
+                }
             }
             Divider()
             Button("复制 \(role.role) 的接入提示词", action: onCopyPrompt)
-            if role.unreadCount > 0, let onDispatch {
+            if role.unreadCount > 0 {
                 Divider()
-                Menu("去处理 \(role.unreadCount) 条待处理动态") {
-                    MailDispatchMenuItems(onDispatch: onDispatch)
+                if let onDispatch {
+                    Menu(isOwnerRole ? "去收件（\(role.unreadCount) 条待收件）" : "发入 ACP 会话（\(role.unreadCount) 条）") {
+                        MailDispatchMenuItems(isOwner: isOwnerRole, onDispatch: onDispatch)
+                    }
                 }
-            }
-            if role.bundleID != nil {
-                Divider()
-                if let onChooseWindow {
-                    Button(role.windowTitleHint.isEmpty ? "指定匹配窗口…" : "更改匹配窗口…") { onChooseWindow(role.role) }
-                }
-                if !role.windowTitleHint.isEmpty, let onClearWindow {
-                    Button("清除匹配窗口（\(role.windowTitleHint)）") { onClearWindow(role.role) }
-                }
-                if let onDiagnose {
-                    Button("探测关联 App 的窗口元素（复制诊断）") { onDiagnose(role.role) }
+                if let onClearUnread {
+                    Button("清除 \(role.unreadCount) 条待处理未读", action: onClearUnread)
                 }
             }
         }
     }
 
     /// `appName` / `appPath` 传进来的是「这一行要显示的值」而不是动作（图标和名字按这个角色自己的 Bundle ID 取），
-    /// 所以各取一次来比；比候选列表里的每一个太慢，而那个只有装了 / 卸了应用才会变。
+    /// 所以各取一次来比。
     static func == (lhs: MailRoleRow, rhs: MailRoleRow) -> Bool {
         guard lhs.role == rhs.role, lhs.isFocused == rhs.isFocused, lhs.isFiltered == rhs.isFiltered,
-              lhs.bindingCandidates == rhs.bindingCandidates else { return false }
+              lhs.agents == rhs.agents else { return false }
         let bundleID = lhs.role.bundleID ?? ""
         return lhs.appName(bundleID) == rhs.appName(bundleID) && lhs.appPath(bundleID) == rhs.appPath(bundleID)
     }

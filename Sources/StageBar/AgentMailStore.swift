@@ -129,11 +129,12 @@ final class AgentMailStore: @unchecked Sendable {
     private func createSchemaLocked() throws {
         let schemaSQL = """
         CREATE TABLE IF NOT EXISTS projects (
-            id           TEXT PRIMARY KEY,
-            display_name TEXT NOT NULL,
-            root_path    TEXT,
-            created_at   INTEGER NOT NULL,
-            updated_at   INTEGER NOT NULL
+            id              TEXT PRIMARY KEY,
+            display_name    TEXT NOT NULL,
+            root_path       TEXT,
+            created_at      INTEGER NOT NULL,
+            updated_at      INTEGER NOT NULL,
+            owner_bundle_id TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS sessions (
@@ -192,9 +193,12 @@ final class AgentMailStore: @unchecked Sendable {
                 FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
             );
         """)
-        // 加列之前建的库：补上 window_title_hint（放在最后，和新建的库列序一致）
+        // 加列之前建的库：补上 window_title_hint 与 projects.owner_bundle_id
         if try !tableHasColumnLocked(table: "role_bindings", column: "window_title_hint") {
             try execLocked("ALTER TABLE role_bindings ADD COLUMN window_title_hint TEXT NOT NULL DEFAULT '';")
+        }
+        if try !tableHasColumnLocked(table: "projects", column: "owner_bundle_id") {
+            try execLocked("ALTER TABLE projects ADD COLUMN owner_bundle_id TEXT NOT NULL DEFAULT '';")
         }
 
         let infoStmt = try prepareLocked("PRAGMA table_info(messages);")
@@ -267,12 +271,16 @@ final class AgentMailStore: @unchecked Sendable {
         let result: MailRegisterSessionResult = try queue.sync {
             try inTransactionLocked {
                 try pruneStaleSessionsLocked(now: now)
-                let project = try ensureProjectLocked(
+                var project = try ensureProjectLocked(
                     id: normProject.id,
                     displayName: normProject.displayName,
                     rootPath: cleanCWD,
                     now: now
                 )
+                if role == "owner", let bid = cleanBundleID, !bid.isEmpty, bid != (Bundle.main.bundleIdentifier ?? "com.stagebar.app") {
+                    try updateProjectOwnerBundleLocked(projectID: project.id, bundleID: bid, now: now)
+                    project.ownerBundleID = bid
+                }
 
                 let upsertSQL = """
                 INSERT INTO sessions (session_id, project_id, role, agent_name, bundle_id, cwd, status, last_seen_at)
@@ -430,13 +438,14 @@ final class AgentMailStore: @unchecked Sendable {
                     isNewThread = true
                 }
 
+                let isSelfMail = (fromRole == toRole)
                 let messageID = UUID().uuidString.lowercased()
                 let insertMsgSQL = """
                 INSERT INTO messages (
                     message_id, thread_id, project_id, from_role, from_session_id,
                     to_role, to_session_id, subject, body, body_preview, attachments_json,
                     status, created_at, read_at, done_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, NULL, NULL);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """
                 let mStmt = try prepareLocked(insertMsgSQL)
                 defer { sqlite3_finalize(mStmt) }
@@ -451,7 +460,15 @@ final class AgentMailStore: @unchecked Sendable {
                 bindText(mStmt, 9, body)
                 bindText(mStmt, 10, String(MailMessage.condensedBody(body).prefix(AgentMailLimits.bodyPreview)))
                 bindOptionalText(mStmt, 11, attachmentsJSON)
-                sqlite3_bind_int64(mStmt, 12, now)
+                bindText(mStmt, 12, isSelfMail ? MailMessageStatus.done.rawValue : MailMessageStatus.unread.rawValue)
+                sqlite3_bind_int64(mStmt, 13, now)
+                if isSelfMail {
+                    sqlite3_bind_int64(mStmt, 14, now)
+                    sqlite3_bind_int64(mStmt, 15, now)
+                } else {
+                    sqlite3_bind_null(mStmt, 14)
+                    sqlite3_bind_null(mStmt, 15)
+                }
                 try stepDoneLocked(mStmt)
 
                 if let sid = cleanFromSessionID {
@@ -492,7 +509,8 @@ final class AgentMailStore: @unchecked Sendable {
         project rawProject: String,
         role rawRole: String,
         unreadOnly: Bool = true,
-        limit: Int = 20
+        limit: Int = 20,
+        markReadOnFetch: Bool = true
     ) throws -> MailInboxResult {
         guard let normProject = AgentMailNormalizer.normalizeProject(rawProject) else {
             throw AgentMailError.invalidArgument("project 不能为空")
@@ -503,10 +521,63 @@ final class AgentMailStore: @unchecked Sendable {
         try Self.checkLength(normProject.displayName, limit: AgentMailLimits.project, name: "project")
         try Self.checkLength(role, limit: AgentMailLimits.role, name: "role")
         let clampedLimit = max(1, min(200, limit))
+        let now = AgentMailNormalizer.currentTimestampMs()
 
-        return try queue.sync {
-            try fetchInboxLocked(projectID: normProject.id, role: role, unreadOnly: unreadOnly, limit: clampedLimit)
+        let (result, markedCount): (MailInboxResult, Int) = try queue.sync {
+            try inTransactionLocked {
+                let fetched = try fetchInboxLocked(projectID: normProject.id, role: role, unreadOnly: unreadOnly, limit: clampedLimit)
+                guard markReadOnFetch else { return (fetched, 0) }
+                let unreadIDs = fetched.messages.filter { $0.status == .unread }.map(\.messageID)
+                guard !unreadIDs.isEmpty else { return (fetched, 0) }
+                let updateStmt = try prepareLocked("""
+                    UPDATE messages
+                    SET status = 'read',
+                        read_at = COALESCE(read_at, ?)
+                    WHERE message_id = ? AND status = 'unread';
+                    """)
+                defer { sqlite3_finalize(updateStmt) }
+                var changed = 0
+                for mid in unreadIDs {
+                    sqlite3_reset(updateStmt)
+                    sqlite3_clear_bindings(updateStmt)
+                    sqlite3_bind_int64(updateStmt, 1, now)
+                    bindText(updateStmt, 2, mid)
+                    try stepDoneLocked(updateStmt)
+                    changed += Int(sqlite3_changes(db))
+                }
+                return (fetched, changed)
+            }
         }
+        if markedCount > 0 {
+            notifyChange()
+        }
+        return result
+    }
+
+    /// 设置或清除项目的指挥端（Owner App）Bundle ID（传空串或 nil 表示清除）。
+    func setProjectOwnerApp(project rawProject: String, bundleID rawBundleID: String?) throws {
+        guard let norm = AgentMailNormalizer.normalizeProject(rawProject) else {
+            throw AgentMailError.invalidArgument("project 不能为空")
+        }
+        let cleaned = rawBundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        try Self.checkLength(cleaned, limit: AgentMailLimits.bundleID, name: "bundle_id")
+        let now = AgentMailNormalizer.currentTimestampMs()
+        try queue.sync {
+            try inTransactionLocked {
+                _ = try ensureProjectLocked(id: norm.id, displayName: norm.displayName, rootPath: nil, now: now)
+                try updateProjectOwnerBundleLocked(projectID: norm.id, bundleID: cleaned, now: now)
+            }
+        }
+        notifyChange()
+    }
+
+    func updateProjectOwnerBundleLocked(projectID: String, bundleID: String, now: Int64) throws {
+        let stmt = try prepareLocked("UPDATE projects SET owner_bundle_id = ?, updated_at = ? WHERE id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, bundleID)
+        sqlite3_bind_int64(stmt, 2, now)
+        bindText(stmt, 3, projectID)
+        try stepDoneLocked(stmt)
     }
 
     func readThread(
@@ -689,7 +760,8 @@ final class AgentMailStore: @unchecked Sendable {
             let summaries = try projects.map { project in
                 try buildProjectSummaryLocked(project: project, threadLimit: 100, collaborationCounts: true)
             }
-            let totalUnread = summaries.reduce(0) { $0 + $1.unreadCount }
+            // 顶层红点仅汇总各项目面向 Owner 的待收件数量（Worker 后台自动交棒，不再向人类顶栏刷噪音红点）
+            let totalUnread = summaries.reduce(0) { $0 + $1.ownerUnreadCount }
             let unreadByBundle = try fetchUnreadCountByBundleIDLocked()
             return MailOverviewSnapshot(
                 projects: summaries,
@@ -839,8 +911,7 @@ final class AgentMailStore: @unchecked Sendable {
         }
     }
 
-    /// 把某个项目下的角色关联到 App（手动绑定，优先于会话上报与自动推断）。
-    /// `bundleID` 是具体的 Bundle ID = 绑定；nil = 删掉手动绑定、恢复自动；空串 = 明确取消关联、也不要自动推断。
+    /// 将项目下的角色绑定到指定桌面 App（直接落入 `project_roles` 单一真相源，不再写入遗留 `role_bindings` 表）。
     func setRoleBinding(projectID rawProjectID: String, role rawRole: String, bundleID rawBundleID: String?) throws {
         let projectID = rawProjectID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !projectID.isEmpty else {
@@ -858,41 +929,13 @@ final class AgentMailStore: @unchecked Sendable {
                 guard try fetchProjectLocked(id: projectID) != nil else {
                     throw AgentMailError.projectNotFound(projectID)
                 }
-                if let bundleID {
-                    // 空串也照常写入：留一行占位，表示「用户明确不要关联」。
-                    // 换成别的 App 时把「指定匹配窗口」清掉（那个关键字是针对原来那个 App 的）；还是同一个 App 就留着。
-                    let stmt = try prepareLocked("""
-                        INSERT INTO role_bindings (project_id, role, bundle_id, updated_at)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(project_id, role) DO UPDATE SET
-                            window_title_hint = CASE WHEN role_bindings.bundle_id = excluded.bundle_id
-                                                     THEN role_bindings.window_title_hint ELSE '' END,
-                            bundle_id  = excluded.bundle_id,
-                            updated_at = excluded.updated_at;
-                        """)
-                    defer { sqlite3_finalize(stmt) }
-                    bindText(stmt, 1, projectID)
-                    bindText(stmt, 2, role)
-                    bindText(stmt, 3, bundleID)
-                    sqlite3_bind_int64(stmt, 4, now)
-                    try stepDoneLocked(stmt)
-                } else {
-                    let stmt = try prepareLocked("DELETE FROM role_bindings WHERE project_id = ? AND role = ?;")
-                    defer { sqlite3_finalize(stmt) }
-                    bindText(stmt, 1, projectID)
-                    bindText(stmt, 2, role)
-                    try stepDoneLocked(stmt)
-                }
-                // 「去处理」这边的绑定变了，协作框架里的角色映射在同一个事务里跟上
-                try syncProjectRoleFromBindingLocked(projectID: projectID, role: role, now: now)
+                try assignGUIBundleToProjectRoleLocked(projectID: projectID, role: role, bundleID: bundleID, now: now)
             }
         }
         notifyChange()
     }
 
-    /// 给角色指定「匹配窗口」的关键字（「去处理」在关联 App 里按它挑窗口）；空串 = 清除，回到按项目名自动匹配。
-    /// 关键字是针对某个 App 的：角色已经是手动绑定的就只改关键字；角色靠会话上报关联的，把它当前关联的 App 固定成手动绑定。
-    /// 角色没有关联任何 App 时报错——先关联再指定窗口。
+    /// 给角色指定「匹配窗口」的关键字（仅对绑定了 GUI Agent 的角色生效，直接写入 `project_roles.window_title_hint`）。
     func setRoleWindowHint(projectID rawProjectID: String, role rawRole: String, hint rawHint: String) throws {
         let projectID = rawProjectID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !projectID.isEmpty else {
@@ -901,7 +944,6 @@ final class AgentMailStore: @unchecked Sendable {
         guard let role = AgentMailNormalizer.normalizeRole(rawRole) else {
             throw AgentMailError.invalidArgument("role 不能为空")
         }
-        // 窗口标题是单行的：换行压成空格
         let hint = rawHint
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
@@ -914,46 +956,7 @@ final class AgentMailStore: @unchecked Sendable {
                 guard try fetchProjectLocked(id: projectID) != nil else {
                     throw AgentMailError.projectNotFound(projectID)
                 }
-                let existing = try prepareLocked("SELECT bundle_id FROM role_bindings WHERE project_id = ? AND role = ?;")
-                defer { sqlite3_finalize(existing) }
-                bindText(existing, 1, projectID)
-                bindText(existing, 2, role)
-                var pinnedBundleID: String?
-                if sqlite3_step(existing) == SQLITE_ROW {
-                    pinnedBundleID = columnText(existing, 0)
-                } else {
-                    // 没有手动绑定：取会话上报的那个 App
-                    let session = try prepareLocked("""
-                        SELECT bundle_id FROM sessions
-                        WHERE project_id = ? AND role = ? AND bundle_id IS NOT NULL AND bundle_id != '' AND status != 'closed'
-                        ORDER BY last_seen_at DESC LIMIT 1;
-                        """)
-                    defer { sqlite3_finalize(session) }
-                    bindText(session, 1, projectID)
-                    bindText(session, 2, role)
-                    if sqlite3_step(session) == SQLITE_ROW {
-                        pinnedBundleID = columnText(session, 0)
-                    }
-                }
-                guard let bundleID = pinnedBundleID, !bundleID.isEmpty else {
-                    throw AgentMailError.invalidArgument("这个角色没有关联 App，先关联再指定窗口")
-                }
-                let stmt = try prepareLocked("""
-                    INSERT INTO role_bindings (project_id, role, bundle_id, updated_at, window_title_hint)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(project_id, role) DO UPDATE SET
-                        updated_at        = excluded.updated_at,
-                        window_title_hint = excluded.window_title_hint;
-                    """)
-                defer { sqlite3_finalize(stmt) }
-                bindText(stmt, 1, projectID)
-                bindText(stmt, 2, role)
-                bindText(stmt, 3, bundleID)
-                sqlite3_bind_int64(stmt, 4, now)
-                bindText(stmt, 5, hint)
-                try stepDoneLocked(stmt)
-                // 关键字和固定下来的绑定，在同一个事务里同步到协作框架的角色映射
-                try syncProjectRoleFromBindingLocked(projectID: projectID, role: role, now: now)
+                try setProjectRoleWindowHintLocked(projectID: projectID, role: role, hint: hint, now: now)
             }
         }
         notifyChange()
@@ -1048,6 +1051,69 @@ final class AgentMailStore: @unchecked Sendable {
         notifyChange()
     }
 
+    /// 将指定 `(project_id, to_role)` 下所有 `status = 'unread'` 的消息批量标为 `'done'`（人工一键清除角色未读兜底）。
+    @discardableResult
+    func markAllRoleUnreadDone(projectID rawProjectID: String, role rawRole: String) throws -> Int {
+        let projectID = rawProjectID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !projectID.isEmpty else {
+            throw AgentMailError.invalidArgument("project_id 不能为空")
+        }
+        guard let role = AgentMailNormalizer.normalizeRole(rawRole) else {
+            throw AgentMailError.invalidArgument("role 不能为空")
+        }
+        let now = AgentMailNormalizer.currentTimestampMs()
+
+        let changed: Int = try queue.sync {
+            try inTransactionLocked {
+                let affectedStmt = try prepareLocked("""
+                    SELECT DISTINCT thread_id FROM messages
+                    WHERE project_id = ? AND to_role = ? AND status = 'unread';
+                    """)
+                defer { sqlite3_finalize(affectedStmt) }
+                bindText(affectedStmt, 1, projectID)
+                bindText(affectedStmt, 2, role)
+                var affectedThreads: [String] = []
+                while sqlite3_step(affectedStmt) == SQLITE_ROW {
+                    affectedThreads.append(columnText(affectedStmt, 0))
+                }
+                guard !affectedThreads.isEmpty else { return 0 }
+
+                let sql = """
+                UPDATE messages
+                SET status = 'done',
+                    read_at = COALESCE(read_at, ?),
+                    done_at = COALESCE(done_at, ?)
+                WHERE project_id = ? AND to_role = ? AND status = 'unread';
+                """
+                let stmt = try prepareLocked(sql)
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_int64(stmt, 1, now)
+                sqlite3_bind_int64(stmt, 2, now)
+                bindText(stmt, 3, projectID)
+                bindText(stmt, 4, role)
+                try stepDoneLocked(stmt)
+                let count = Int(sqlite3_changes(db))
+
+                if count > 0 {
+                    let touchStmt = try prepareLocked("UPDATE threads SET updated_at = ? WHERE thread_id = ?;")
+                    defer { sqlite3_finalize(touchStmt) }
+                    for tid in affectedThreads {
+                        sqlite3_reset(touchStmt)
+                        sqlite3_clear_bindings(touchStmt)
+                        sqlite3_bind_int64(touchStmt, 1, now)
+                        bindText(touchStmt, 2, tid)
+                        try stepDoneLocked(touchStmt)
+                    }
+                }
+                return count
+            }
+        }
+        if changed > 0 {
+            notifyChange()
+        }
+        return changed
+    }
+
     func deleteProject(projectID rawProjectID: String) throws {
         let projectID = rawProjectID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !projectID.isEmpty else { return }
@@ -1107,7 +1173,7 @@ final class AgentMailStore: @unchecked Sendable {
     }
 
     func fetchProjectLocked(id: String) throws -> MailProject? {
-        let sql = "SELECT id, display_name, root_path, created_at, updated_at FROM projects WHERE id = ?;"
+        let sql = "SELECT id, display_name, root_path, created_at, updated_at, owner_bundle_id FROM projects WHERE id = ?;"
         let stmt = try prepareLocked(sql)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, id)
@@ -1116,13 +1182,14 @@ final class AgentMailStore: @unchecked Sendable {
             id: columnText(stmt, 0),
             displayName: columnText(stmt, 1),
             rootPath: columnOptionalText(stmt, 2),
+            ownerBundleID: columnText(stmt, 5),
             createdAt: sqlite3_column_int64(stmt, 3),
             updatedAt: sqlite3_column_int64(stmt, 4)
         )
     }
 
     private func fetchAllProjectsLocked() throws -> [MailProject] {
-        let sql = "SELECT id, display_name, root_path, created_at, updated_at FROM projects ORDER BY updated_at DESC, created_at DESC;"
+        let sql = "SELECT id, display_name, root_path, created_at, updated_at, owner_bundle_id FROM projects ORDER BY updated_at DESC, created_at DESC;"
         let stmt = try prepareLocked(sql)
         defer { sqlite3_finalize(stmt) }
         var projects: [MailProject] = []
@@ -1131,6 +1198,7 @@ final class AgentMailStore: @unchecked Sendable {
                 id: columnText(stmt, 0),
                 displayName: columnText(stmt, 1),
                 rootPath: columnOptionalText(stmt, 2),
+                ownerBundleID: columnText(stmt, 5),
                 createdAt: sqlite3_column_int64(stmt, 3),
                 updatedAt: sqlite3_column_int64(stmt, 4)
             ))
@@ -1294,7 +1362,7 @@ final class AgentMailStore: @unchecked Sendable {
         return Int(sqlite3_column_int64(stmt, 0))
     }
 
-    private func threadCompletionStatsLocked(threadID: String) throws -> (unread: Int, notDone: Int) {
+    func threadCompletionStatsLocked(threadID: String) throws -> (unread: Int, notDone: Int) {
         let sql = """
         SELECT
             SUM(CASE WHEN status = 'unread' THEN 1 ELSE 0 END),
@@ -1308,23 +1376,25 @@ final class AgentMailStore: @unchecked Sendable {
         return (Int(sqlite3_column_int64(stmt, 0)), Int(sqlite3_column_int64(stmt, 1)))
     }
 
-    /// 一个项目里的全部角色：会话、手动绑定、发过的信、收过的信，四处出现过的都算。
-    /// 只靠会话（或只靠未读）拼角色的话，没调过 `register_session` 的角色（直接用 check_inbox / send_mail 的那种）
-    /// 一旦把未读清完就会从左栏消失。
+    /// 一个项目里的全部角色：`project_roles` 配置（物理 Agent 绑定唯一真相源）、会话、发过的信、收过的信。
+    /// 未在 `project_roles` 里显式分配物理 Agent 的角色直接显示未分配，不再依据 `sessions.bundle_id` 或 `agent_name` 做假绑定。
     private func fetchRoleSummariesLocked(projectID: String) throws -> [MailRoleSummary] {
         let nowMs = AgentMailNormalizer.currentTimestampMs()
         struct RoleBucket {
             var latestAgentName: String?
             var bundleID: String?
-            var manualBundleID: String?
             var latestSessionID: String?
             var status: MailSessionStatus
             var lastSeenAt: Int64
             var sessionCount: Int = 0
             var unreadCount: Int = 0
             var windowTitleHint: String = ""
+            var agentID: String? = nil
+            var agentDisplayName: String? = nil
+            var agentChannelType: AgentChannelType? = nil
+            var agentVerified: Bool = false
 
-            static let placeholder = RoleBucket(latestAgentName: nil, bundleID: nil, manualBundleID: nil, latestSessionID: nil, status: .idle, lastSeenAt: 0)
+            static let placeholder = RoleBucket(latestAgentName: nil, bundleID: nil, latestSessionID: nil, status: .idle, lastSeenAt: 0)
         }
         var buckets: [String: RoleBucket] = [:]
 
@@ -1345,11 +1415,10 @@ final class AgentMailStore: @unchecked Sendable {
             }
         }
 
-        // 2. 会话（按 last_seen_at 倒序）：元数据取最新一次续期的那个会话。
-        //    会话入库时只会写成 active，活跃与否在这里按最近一次续期折算。
+        // 2. 会话（按 last_seen_at 倒序）：仅取活跃度与心跳，不再用会话上报的 bundle_id 冒充绑定。
         do {
             let sql = """
-            SELECT session_id, role, agent_name, bundle_id, status, last_seen_at
+            SELECT session_id, role, agent_name, status, last_seen_at
             FROM sessions
             WHERE project_id = ?
             ORDER BY last_seen_at DESC, role COLLATE NOCASE ASC;
@@ -1361,14 +1430,12 @@ final class AgentMailStore: @unchecked Sendable {
                 let sid = columnText(stmt, 0)
                 let role = columnText(stmt, 1)
                 let agentName = columnOptionalText(stmt, 2)
-                let bundleID = columnOptionalText(stmt, 3)
-                let storedStatus = MailSessionStatus(rawValue: columnText(stmt, 4)) ?? .active
-                let lastSeen = sqlite3_column_int64(stmt, 5)
+                let storedStatus = MailSessionStatus(rawValue: columnText(stmt, 3)) ?? .active
+                let lastSeen = sqlite3_column_int64(stmt, 4)
 
                 var bucket = buckets[role] ?? .placeholder
                 bucket.sessionCount += 1
                 if bucket.latestAgentName == nil, let agentName { bucket.latestAgentName = agentName }
-                if bucket.bundleID == nil, let bundleID { bucket.bundleID = bundleID }
                 if bucket.latestSessionID == nil {
                     bucket.latestSessionID = sid
                     bucket.status = Self.displayedSessionStatus(stored: storedStatus, lastSeenAt: lastSeen, nowMs: nowMs)
@@ -1378,8 +1445,7 @@ final class AgentMailStore: @unchecked Sendable {
             }
         }
 
-        // 3. 发过或收过信的角色：没注册过会话的（owner、直接用 check_inbox / send_mail 的 Agent）也在这里出现。
-        //    它们没有心跳，拿最近一封信的时间当「最近活跃」。
+        // 3. 发过或收过信的角色
         do {
             let sql = """
             SELECT role, MAX(at) FROM (
@@ -1401,30 +1467,55 @@ final class AgentMailStore: @unchecked Sendable {
             }
         }
 
-        // 4. 手动绑定：它自己也是角色的来源；优先于会话上报，空串表示用户明确不要关联。
+        // 4. `project_roles` 关联 `agents`（角色物理 Agent 绑定的唯一真相源）
         do {
-            let sql = "SELECT role, bundle_id, window_title_hint FROM role_bindings WHERE project_id = ?;"
+            let sql = """
+            SELECT pr.role, pr.agent_id, pr.window_title_hint,
+                   a.display_name, a.channel_type, a.bundle_id, a.verified_at, a.capabilities_json
+            FROM project_roles pr
+            LEFT JOIN agents a ON a.agent_id = pr.agent_id
+            WHERE pr.project_id = ?;
+            """
             let stmt = try prepareLocked(sql)
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, 1, projectID)
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let role = columnText(stmt, 0)
-                let manual = columnText(stmt, 1)
+                let agentID = columnOptionalText(stmt, 1)
+                let hint = columnText(stmt, 2)
+                let agentName = columnOptionalText(stmt, 3)
+                let channelRaw = columnOptionalText(stmt, 4)
+                let agentBundle = columnOptionalText(stmt, 5) ?? ""
+                let hasVerifiedAt = sqlite3_column_type(stmt, 6) != SQLITE_NULL
+                let capsJSON = columnOptionalText(stmt, 7) ?? "[]"
+
                 var bucket = buckets[role] ?? .placeholder
-                bucket.manualBundleID = manual
-                bucket.bundleID = manual.isEmpty ? nil : manual
-                bucket.windowTitleHint = columnText(stmt, 2)
+                bucket.windowTitleHint = hint
+                if let agentID, !agentID.isEmpty {
+                    let channel = channelRaw.flatMap(AgentChannelType.init(rawValue:))
+                    bucket.agentID = agentID
+                    bucket.agentDisplayName = agentName ?? agentID
+                    bucket.agentChannelType = channel
+                    bucket.agentVerified = hasVerifiedAt || capsJSON.contains("\"verified:")
+                    if channel == .gui, !agentBundle.isEmpty {
+                        bucket.bundleID = agentBundle
+                    }
+                }
                 buckets[role] = bucket
             }
         }
 
-        return buckets.map { role, bucket in
-            let bindingSource: MailRoleBindingSource
-            if let manual = bucket.manualBundleID {
-                bindingSource = manual.isEmpty ? .none : .manual
-            } else {
-                bindingSource = bucket.bundleID == nil ? .none : .session
+        // 5. `owner` 指挥角色的关联桌面应用直接来自 `projects.owner_bundle_id`（支持多项目多 Owner App）
+        if let project = try fetchProjectLocked(id: projectID) {
+            var ownerBucket = buckets["owner"] ?? .placeholder
+            if !project.ownerBundleID.isEmpty {
+                ownerBucket.bundleID = project.ownerBundleID
             }
+            buckets["owner"] = ownerBucket
+        }
+
+        return buckets.map { role, bucket in
+            let isAssigned = (bucket.agentID != nil) || (role == "owner" && bucket.bundleID != nil)
             return MailRoleSummary(
                 projectID: projectID,
                 role: role,
@@ -1435,9 +1526,13 @@ final class AgentMailStore: @unchecked Sendable {
                 lastSeenAt: bucket.lastSeenAt,
                 unreadCount: bucket.unreadCount,
                 sessionCount: bucket.sessionCount,
-                bindingSource: bindingSource,
-                manualBundleID: bucket.manualBundleID,
-                windowTitleHint: bucket.windowTitleHint
+                bindingSource: isAssigned ? .manual : .none,
+                manualBundleID: bucket.bundleID,
+                windowTitleHint: bucket.windowTitleHint,
+                agentID: bucket.agentID,
+                agentDisplayName: bucket.agentDisplayName,
+                agentChannelType: bucket.agentChannelType,
+                agentVerified: bucket.agentVerified
             )
         }
         .sorted { lhs, rhs in
@@ -1592,28 +1687,17 @@ final class AgentMailStore: @unchecked Sendable {
         return summary
     }
 
-    /// 各 App 的未读数：一封未读算到「收件角色最终关联的那个 App」头上。
-    /// 手动绑定优先于会话上报；手动绑定存空串的角色明确不要关联，不往任何 App 上算。
-    /// （按 `agent_name` 的自动推断在 `StageStore` 里补，它要看本机装了哪些应用。）
+    /// 各停靠栏桌面 App 的待收件红点：仅统计面向 `owner`（`to_role = 'owner'`）且未收件（`status = 'unread'`）的消息，
+    /// 按每个项目各自识别/绑定的 `projects.owner_bundle_id` 汇总（原生支持多项目对应不同 Owner App）。
     private func fetchUnreadCountByBundleIDLocked() throws -> [String: Int] {
         let sql = """
-        SELECT bundle, COUNT(DISTINCT message_id)
-        FROM (
-            SELECT
-                m.message_id,
-                CASE WHEN b.bundle_id IS NOT NULL THEN b.bundle_id ELSE s.bundle_id END AS bundle
-            FROM messages m
-            LEFT JOIN role_bindings b
-              ON b.project_id = m.project_id AND b.role = m.to_role
-            LEFT JOIN sessions s
-              ON s.project_id = m.project_id AND s.role = m.to_role
-             AND s.bundle_id IS NOT NULL
-             AND s.bundle_id != ''
-             AND s.status != 'closed'
-            WHERE m.status = 'unread'
-        )
-        WHERE bundle IS NOT NULL AND bundle != ''
-        GROUP BY bundle;
+        SELECT p.owner_bundle_id, COUNT(DISTINCT m.message_id)
+        FROM messages m
+        JOIN projects p ON p.id = m.project_id
+        WHERE m.to_role = 'owner'
+          AND m.status = 'unread'
+          AND p.owner_bundle_id != ''
+        GROUP BY p.owner_bundle_id;
         """
         let stmt = try prepareLocked(sql)
         defer { sqlite3_finalize(stmt) }

@@ -302,8 +302,16 @@ final class AgentMCPServer: @unchecked Sendable {
     let bridgeScriptURL: URL?
     /// `/desktop-mcp`（默认 nil：这条路等同于开关关闭，回 403）。
     let desktopMCP: DesktopMCPService?
-    /// Phase 2 无头任务派发路由器（`dispatch_task` / `cancel_dispatch`）。默认 nil。
+    /// Phase 2/3 统一任务派发路由器（`dispatch_task` / `cancel_dispatch`）。默认 nil。
     let dispatchRouter: (any TaskDispatchRouting)?
+    /// 统一物理 Agent 注册表（供 `verify_agent` 连通性验证使用；未显式传入时自动从 `TaskDispatchRouter` 获取）。
+    let agentRegistry: AgentRegistry?
+    /// 启动项目角色实例回调（供 `start_project_roles` 工具在主线程拉起项目 ACP 会话或桌面应用）。默认 nil。
+    let projectRoleStarter: (@Sendable (StartProjectRolesRequest, @escaping @Sendable (Result<StartProjectRolesResult, Error>) -> Void) -> Void)?
+
+    var resolvedAgentRegistry: AgentRegistry? {
+        agentRegistry ?? (dispatchRouter as? TaskDispatchRouter)?.registry
+    }
     /// 异步请求在连接上最多等多久。比 `DesktopMCPService.requestTimeout` 留出余量：服务自己先超时回 504，
     /// 这里只是执行体压根不回调时的兜底。
     var deferredRequestTimeout: TimeInterval = 30
@@ -314,6 +322,9 @@ final class AgentMCPServer: @unchecked Sendable {
     private let stateLock = NSLock()
     private var listener: NWListener?
     private var activeConnections: [ObjectIdentifier: ConnectionHandler] = [:]
+    /// 当前正在 `serverQueue` 上处理的 HTTP 连接客户端端口与握手客户端标识（供 `OwnerAppResolver` 精准识别宿主桌面软件）。
+    private var currentCallerClientPort: UInt16?
+    private var lastClientInfoByPort: [UInt16: String] = [:]
     private var _status: AgentMCPServerStatus = .stopped
     private var _boundPort: Int = AgentMCPServer.defaultPort
     private var _onStatusChanged: (@Sendable (AgentMCPServerStatus) -> Void)?
@@ -347,12 +358,16 @@ final class AgentMCPServer: @unchecked Sendable {
         mailStore: AgentMailStore,
         bridgeScriptURL: URL? = AgentMCPServer.defaultBridgeScriptURL,
         desktopMCP: DesktopMCPService? = nil,
-        dispatchRouter: (any TaskDispatchRouting)? = nil
+        dispatchRouter: (any TaskDispatchRouting)? = nil,
+        agentRegistry: AgentRegistry? = nil,
+        projectRoleStarter: (@Sendable (StartProjectRolesRequest, @escaping @Sendable (Result<StartProjectRolesResult, Error>) -> Void) -> Void)? = nil
     ) {
         self.mailStore = mailStore
         self.bridgeScriptURL = bridgeScriptURL
         self.desktopMCP = desktopMCP
         self.dispatchRouter = dispatchRouter
+        self.agentRegistry = agentRegistry
+        self.projectRoleStarter = projectRoleStarter
         serverQueue.setSpecific(key: serverQueueKey, value: true)
     }
 
@@ -481,6 +496,12 @@ final class AgentMCPServer: @unchecked Sendable {
     }
 
     private func acceptConnectionLocked(_ connection: NWConnection) {
+        let remotePort: UInt16? = {
+            if case .hostPort(_, let port) = connection.endpoint {
+                return port.rawValue
+            }
+            return nil
+        }()
         let handler = ConnectionHandler(
             connection: connection,
             queue: serverQueue,
@@ -488,6 +509,8 @@ final class AgentMCPServer: @unchecked Sendable {
                 guard let self else {
                     return HTTPResponse.empty(503, reason: "Service Unavailable", keepAlive: false)
                 }
+                self.currentCallerClientPort = remotePort
+                defer { self.currentCallerClientPort = nil }
                 return self.handleHTTPRequest(request)
             },
             deferredRequest: { [weak self] request in
@@ -496,11 +519,26 @@ final class AgentMCPServer: @unchecked Sendable {
             },
             deferredTimeout: deferredRequestTimeout,
             onClose: { [weak self] id in
+                if let remotePort {
+                    self?.lastClientInfoByPort.removeValue(forKey: remotePort)
+                }
                 self?.activeConnections.removeValue(forKey: id)
             }
         )
         activeConnections[handler.id] = handler
         handler.start()
+    }
+
+    /// 按当前 MCP HTTP 连接端口与进程树反查调用方的桌面宿主应用 Bundle ID（StageBar 自身拉起的 ACP 子进程自动排除返回 nil）。
+    func resolveCurrentCallerOwnerBundleID(explicitBundleID: String? = nil) -> String? {
+        let serverPort = boundPort > 0 ? UInt16(boundPort) : nil
+        let clientName = currentCallerClientPort.flatMap { lastClientInfoByPort[$0] }
+        return OwnerAppResolver.resolveOwnerBundleID(
+            clientPort: currentCallerClientPort,
+            serverPort: serverPort,
+            explicitBundleID: explicitBundleID,
+            clientInfoName: clientName
+        )
     }
 
     /// 客户端发完了（半关闭）之后能不能马上关连接：待发送的响应都发完了，而且没有在途的异步请求。
@@ -577,13 +615,20 @@ final class AgentMCPServer: @unchecked Sendable {
 
     /// 哪些请求一律不受理。MCP 的 Streamable HTTP 规范要求服务端**必须**校验 `Origin`，只绑回环地址并不够：
     ///
-    /// - 带 `Origin` 的请求来自网页。浏览器对 `text/plain` 这类「简单请求」不发预检，任何网页都能把一条
-    ///   `send_mail` 直接送到本机端口——Agent 会照着收件箱里的内容行事，这等于一条现成的指令注入通道；
+    /// - 带 `Origin` 或浏览器 Fetch Metadata（`Sec-Fetch-Site`）的请求来自网页。浏览器对 `text/plain` 这类「简单请求」
+    ///   不发预检，任何网页都能把一条 `send_mail` / `dispatch_task` 直接送到本机端口——这等于一条现成的指令注入通道；
+    /// - 带非回环 `Referer` 的请求同样来自外部网页；
     /// - `Host` 不是本机回环：DNS 重绑定之后，网页把本机服务当成自己的同源资源，连响应都能读走；
     /// - `POST /mcp`、`POST /desktop-mcp` 不是 `application/json`：MCP 客户端和桥接脚本都发 JSON，别的内容类型没有理由放进来。
     static func rejection(for request: HTTPRequest) -> (statusCode: Int, reasonPhrase: String, message: String)? {
         if request.headers["origin"] != nil {
             return (403, "Forbidden", "Rejected: requests carrying an Origin header (web pages) are not allowed")
+        }
+        if request.headers["sec-fetch-site"] != nil {
+            return (403, "Forbidden", "Rejected: browser Fetch Metadata header (Sec-Fetch-Site) is not allowed")
+        }
+        if let referer = request.headers["referer"], !isLoopbackReferer(referer) {
+            return (403, "Forbidden", "Rejected: non-loopback Referer header is not allowed")
         }
         guard let host = request.headers["host"], isLoopbackHost(host) else {
             return (403, "Forbidden", "Rejected: Host header must be 127.0.0.1 or localhost")
@@ -594,6 +639,22 @@ final class AgentMCPServer: @unchecked Sendable {
             return (415, "Unsupported Media Type", "Rejected: Content-Type must be application/json")
         }
         return nil
+    }
+
+    /// 仅当 `Referer` 指向 `http(s)://127.0.0.1[:port]/...` 或 `http(s)://localhost[:port]/...`（且不含 userinfo）时视为本机回环。
+    static func isLoopbackReferer(_ header: String) -> Bool {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil,
+              components.password == nil,
+              let host = components.host?.lowercased(),
+              host == "127.0.0.1" || host == "localhost" else {
+            return false
+        }
+        return true
     }
 
     /// `Host` 只认 `127.0.0.1` 或 `localhost`（可带端口，不区分大小写）。
@@ -689,7 +750,7 @@ final class AgentMCPServer: @unchecked Sendable {
         return .single(requestDict)
     }
 
-    private func processJSONRPCObject(_ obj: [String: Any]) -> [String: Any]? {
+    func processJSONRPCObject(_ obj: [String: Any]) -> [String: Any]? {
         let hasID = obj.keys.contains("id")
         let idValue: Any = obj["id"] ?? NSNull()
 
@@ -706,13 +767,22 @@ final class AgentMCPServer: @unchecked Sendable {
 
         switch method {
         case "initialize":
+            if let port = currentCallerClientPort,
+               let clientInfo = params["clientInfo"] as? [String: Any],
+               let clientName = (clientInfo["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !clientName.isEmpty {
+                lastClientInfoByPort[port] = clientName
+            }
             let requestedVersion = params["protocolVersion"] as? String
             let negotiatedVersion = (requestedVersion == "2024-11-05") ? "2024-11-05" : "2025-03-26"
-            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.9.0"
+            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.0"
             let result: [String: Any] = [
                 "protocolVersion": negotiatedVersion,
                 "capabilities": [
                     "tools": [
+                        "listChanged": false
+                    ],
+                    "prompts": [
                         "listChanged": false
                     ]
                 ],
@@ -723,7 +793,11 @@ final class AgentMCPServer: @unchecked Sendable {
                 "instructions": "StageBar 本地多项目共享时序邮局。先调用 register_session(project, role) 注册角色并获取未读邮件；用 send_mail 跨角色或给 self 发信；用 check_inbox / read_thread 查收并读取完整时序（返回的是最新的若干封，truncated 为真表示还有更早的邮件）；处理完成后用 ack_mail(message_id, status, project, role) 标记已读或结单——只有收件角色能确认自己的邮件。"
                     + "多 Agent 协作：list_agents 查可用的 Agent，configure_project 配置项目角色并绑定 Agent（互斥角色不能是同一个 Agent / 同一个模型），"
                     + "update_task 建任务和推进 / 打回 / 改派 / 上报测试 / 结单（带 expected_version 防止覆盖别人的改动；打回或流转次数到上限会自动熔断成 needs_human），"
-                    + "query_tasks 看板和查时间线；dispatch_task / cancel_dispatch 可后台无头派发与取消 ACP 子 Agent 执行任务；任务联动邮件发进任务关联的协作单。"
+                    + "query_tasks 看板和查时间线；verify_agent 验证物理 Agent 连通性并写入能力标签；list_agent_models 探测 ACP Agent 真实可用的模型与模式列表；manage_role_templates 管理全局角色协作模板（支持设为默认模板、从现有项目存为模板，并在 configure_project / start_project_roles 中一键套用）；start_project_roles 一键启动项目下各角色的 ACP 实例或桌面应用（未配置角色的项目会自动按默认模板初始化）；dispatch_task / cancel_dispatch 可统一派发与取消 ACP/GUI Agent 执行任务；任务联动邮件发进任务关联的协作单。"
+                    + "【Owner 协调者规范（当用户说「启动 StageBar 模式」或让你担任项目 Owner 时，先调用 start_stagebar_mode 工具获取完整提示词与现状）】"
+                    + "1) 默认角色：未配角色的新项目先查 manage_role_templates(action: \"list\") 并默认套用 template: \"default\"；"
+                    + "2) 先确认再执行：新建/改动分工、拆单首次派发，以及遇到 needs_human / 待审批 / 高风险操作时，先向用户简明确认；"
+                    + "3) 事件驱动收件（禁止前台定时轮询）：派发后台任务后不要设置任何 Timer / schedule 轮询；等待 StageBar 在 Owner 应用图标亮起待收件红点后，由用户发起「收件」或下达新指令时再调 check_inbox(project, role: \"owner\") 与 query_tasks(project) 推进下一跳并 ack_mail(status: \"done\")。"
             ]
             return Self.jsonRPCResult(id: idValue, result: result)
 
@@ -736,6 +810,37 @@ final class AgentMCPServer: @unchecked Sendable {
 
         case "tools/list":
             return Self.jsonRPCResult(id: idValue, result: ["tools": Self.toolDefinitions])
+
+        case "prompts/list":
+            return Self.jsonRPCResult(id: idValue, result: ["prompts": Self.promptDefinitions])
+
+        case "prompts/get":
+            guard let name = params["name"] as? String else {
+                return Self.jsonRPCError(id: idValue, code: -32602, message: "Invalid params: missing prompt name")
+            }
+            guard name == Self.ownerOrchestratorPromptName else {
+                return Self.jsonRPCError(id: idValue, code: -32602, message: "Unknown prompt: \(name)")
+            }
+            let args = params["arguments"] as? [String: Any] ?? [:]
+            let project = (args["project"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rootPath = (args["root_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let promptText = Self.renderOwnerOrchestratorPrompt(
+                mailStore: mailStore,
+                project: (project?.isEmpty == false) ? project : nil,
+                rootPath: (rootPath?.isEmpty == false) ? rootPath : nil
+            )
+            return Self.jsonRPCResult(id: idValue, result: [
+                "description": "StageBar 项目 Owner 协调者固定提示词（默认角色模板 + 关键动作先确认 + 事件驱动按需收件闭环）",
+                "messages": [
+                    [
+                        "role": "user",
+                        "content": [
+                            "type": "text",
+                            "text": promptText
+                        ]
+                    ]
+                ]
+            ])
 
         case "tools/call":
             guard let toolName = params["name"] as? String, !toolName.isEmpty else {
@@ -772,13 +877,13 @@ final class AgentMCPServer: @unchecked Sendable {
                 payload = try handleAckMail(arguments)
             case "list_project_status":
                 payload = try handleListProjectStatus(arguments)
-            case "list_agents", "configure_project", "update_task", "query_tasks", "dispatch_task", "cancel_dispatch":
+            case "list_agents", "configure_project", "update_task", "query_tasks", "dispatch_task", "cancel_dispatch", "verify_agent", "start_project_roles", "list_agent_models", "manage_role_templates", "start_stagebar_mode":
                 // 协作框架的工具自己把业务错误转成结构化的 isError 结果
                 return handleCollaborationTool(name: name, arguments: arguments)
             default:
                 return Self.toolErrorResult(
                     "未知工具：\(name)。可用工具：register_session, send_mail, check_inbox, read_thread, ack_mail, "
-                        + "list_project_status, list_agents, configure_project, update_task, query_tasks, dispatch_task, cancel_dispatch"
+                        + "list_project_status, list_agents, configure_project, update_task, query_tasks, dispatch_task, cancel_dispatch, verify_agent, start_project_roles, list_agent_models, manage_role_templates, start_stagebar_mode"
                 )
             }
 
@@ -799,15 +904,21 @@ final class AgentMCPServer: @unchecked Sendable {
         let role = try requiredString("role", in: args)
         let sessionID = optionalString("session_id", in: args)
         let agentName = optionalString("agent_name", in: args)
-        let bundleID = optionalString("bundle_id", in: args)
+        let rawBundleID = optionalString("bundle_id", in: args)
         let cwd = optionalString("cwd", in: args)
+        let effectiveBundleID: String? = {
+            if role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "owner" {
+                return resolveCurrentCallerOwnerBundleID(explicitBundleID: rawBundleID) ?? rawBundleID
+            }
+            return rawBundleID
+        }()
 
         let res = try mailStore.registerSession(
             project: project,
             role: role,
             sessionID: sessionID,
             agentName: agentName,
-            bundleID: bundleID,
+            bundleID: effectiveBundleID,
             cwd: cwd
         )
 
@@ -815,6 +926,7 @@ final class AgentMCPServer: @unchecked Sendable {
             "session_id": res.session.sessionID,
             "project_id": res.project.id,
             "project_display_name": res.project.displayName,
+            "owner_bundle_id": res.project.ownerBundleID,
             "role": res.session.role,
             "status": res.session.status.rawValue,
             "last_seen_at": res.session.lastSeenAt,
@@ -1571,5 +1683,79 @@ final class AgentMCPServer: @unchecked Sendable {
             connection.cancel()
             onClose(id)
         }
+    }
+
+    // MARK: - MCP Prompts（Owner 协调者固定提示词）
+
+    static let ownerOrchestratorPromptName = "owner_orchestrator"
+
+    static let promptDefinitions: [[String: Any]] = [
+        [
+            "name": ownerOrchestratorPromptName,
+            "description": "StageBar 项目 Owner（总协调者）固定提示词：自动带入当前全局默认角色模板、关键动作先向用户确认、以及事件驱动按需收件闭环（无前台定时轮询）。",
+            "arguments": [
+                [
+                    "name": "project",
+                    "description": "可选，项目名称或标识（如 StageBar）",
+                    "required": false
+                ],
+                [
+                    "name": "root_path",
+                    "description": "可选，项目本地根目录路径",
+                    "required": false
+                ]
+            ]
+        ]
+    ]
+
+    /// 生成 Owner 固定提示词正文：动态读取 SQLite 中当前的默认角色模板，确保永远与最新模板配置保持同步。
+    static func renderOwnerOrchestratorPrompt(
+        mailStore: AgentMailStore?,
+        project: String? = nil,
+        rootPath: String? = nil
+    ) -> String {
+        let projectLabel = project.map { "「\($0)」" } ?? "（待用户指定项目）"
+        let rootLine = rootPath.map { "\n- 项目根目录：`\($0)`" } ?? ""
+
+        let defaultTemplateBlock: String = {
+            if let template = try? mailStore?.fetchRoleTemplate(idOrDefault: "default") {
+                let roleLines = template.roles.map { spec -> String in
+                    let agentText = spec.agentID ?? "人工 / 未绑定"
+                    let exclText = spec.exclusiveWith.isEmpty ? "" : "，互斥：\(spec.exclusiveWith.joined(separator: ", "))"
+                    let modelText = spec.modelID.map { "，模型：\($0)" } ?? ""
+                    return "  - `\(spec.role)` → `\(agentText)`（`\(spec.permissionMode.rawValue)`\(exclText)\(modelText)）：\(spec.responsibility)"
+                }.joined(separator: "\n")
+                return "当前全局默认模板：`\(template.displayName)`（`\(template.templateID)`）\n\(roleLines)"
+            }
+            return """
+                当前默认推荐分工（可用 `manage_role_templates(action: "list")` 查看最新模板）：
+                  - `developer` → `acp:antigravity-acp`（`write_exclusive`，互斥：`reviewer`）
+                  - `reviewer` → `acp:claude-code-acp`（`read_only`，互斥：`developer`）
+                  - `owner` → 协调者（`read_only`）
+                """
+        }()
+
+        return """
+        你是 StageBar 项目\(projectLabel)的 **Owner（总协调者）**，负责需求拆解、按默认角色模板配置与调度子 Agent、盯进度与验收结单。除非用户明确要求，一般不直接手改业务代码，而是通过 `stagebar-mail` MCP 编排全流程。\(rootLine)
+
+        ## 1. 默认角色与项目初始化
+        - 开始前先调用 `register_session(project, role: "owner")`、`list_project_status` 与 `manage_role_templates(action: "list")` 核对项目现状与默认模板。
+        - \(defaultTemplateBlock)
+        - 若项目尚未配置角色，默认使用 `configure_project(project, root_path, template: "default")` 或 `start_project_roles(project, template: "default")` 套用默认模板；如需调整模型先调 `list_agent_models` 查询真实可用模型。
+
+        ## 2. 关键动作先向用户确认（确认护栏）
+        以下动作执行前必须先给出简明方案并**等待用户确认**后再执行：
+        1. 新建或修改项目的角色分工、绑定 Agent 或默认模型；
+        2. 拆解任务清单并首次调用 `dispatch_task` 派发给子 Agent；
+        3. 遇到 `needs_human`（超时 / 熔断 / 越权拦截）、权限待审批、或高风险破坏性变更时的人工拍板。
+
+        ## 3. 事件驱动按需收件与闭环推进（严禁前台定时轮询）
+        - **不要设置任何客户端定时轮询（`schedule` / `cron` / `sleep`）**！派发后台 ACP 任务后立即结束当前回合保持安静，由 StageBar 在 Owner 应用图标与协作浮层上展示待收件红点提醒用户。
+        - 当用户告知「收件」「查下收件箱」「看下进度」或点击 StageBar「去收件」触发时，立即调用 `check_inbox(project, role: "owner")` 与 `query_tasks(project)`：
+          1. 先调用 `read_thread` 读完整上下文；
+          2. 推进下一跳：`developer` 完成实现并推进到 `review` → 调用 `dispatch_task` 派发 `reviewer` 独立审查测试；`reviewer` 打回 → 派发 `developer` 返工；`reviewer` 审查测试通过 → 汇总变更与验证结论，请用户确认结单（`update_task(action: "close", to_stage: "done")`）；
+          3. 对已处理的邮件调用 `ack_mail(message_id, status: "done", project, role: "owner")`。
+        - 若发现任务处于 `needs_human`（超时 / 熔断 / 越权拦截），立即读取事件原因向用户汇报并等待人工决策。
+        """
     }
 }

@@ -1,17 +1,56 @@
 import Darwin
 import Foundation
 
-/// 管理外部桌面 AI 工具的本地邮局（MCP）配置写入、端口同步与无痕移除。
+/// 支持一键写入本地 `stagebar-mail` MCP 配置的指挥端（Owner）桌面应用。
+enum SupportedAgentKind: String, CaseIterable, Identifiable, Codable, Sendable {
+    case antigravity
+    case zcode
+    case gemini
+    case minimaxCode
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .antigravity: return "Antigravity"
+        case .zcode: return "ZCode"
+        case .gemini: return "Gemini"
+        case .minimaxCode: return "MiniMax Code"
+        }
+    }
+
+    /// 应用可能使用的 Bundle ID；第一个是主标识。
+    var bundleIDs: [String] {
+        switch self {
+        case .antigravity: return ["com.google.antigravity"]
+        case .zcode: return ["dev.zcode.app"]
+        case .gemini: return ["com.google.GeminiMacOS"]
+        case .minimaxCode: return ["com.minimax.agent.cn", "com.minimax.agent"]
+        }
+    }
+
+    var primaryBundleID: String { bundleIDs[0] }
+
+    static func matching(bundleID: String) -> SupportedAgentKind? {
+        allCases.first { $0.bundleIDs.contains(bundleID) }
+    }
+}
+
+/// 管理外部指挥端（Owner）桌面 AI 工具的本地邮局（MCP）配置写入、端口同步与无痕移除。
 ///
-/// 与 `AgentHookInstaller` 遵守完全相同的安全红线：
+/// 安全红线：
 /// - 只合并、不覆盖：保留用户原有的全部字段与其他 MCP Server，仅维护 `stagebar-mail` 一项；
-/// - 改前先备份 `<原路径>.stagebar.bak`（已有备份不覆盖，与 Hook 共享同一份原始备份）；
+/// - 改前先备份 `<原路径>.stagebar.bak`（已有备份不覆盖）；
 /// - 文件含非法 JSON 或容器类型不符时直接拒绝，绝不写入；
 /// - 0 字节 / 纯空白文件视为空 JSON 对象（例如 Antigravity 默认创建的 0 字节 `mcp_config.json`）；
 /// - 原子临时文件 + `rename` 替换；卸载时连同 StageBar 自建的空容器一并收回。
 enum AgentMCPConfigInstaller {
     static let serverKey = AgentMCPServer.serverKey
-    static let backupSuffix = AgentHookInstaller.backupSuffix
+    static let backupSuffix = ".stagebar.bak"
+
+    static func defaultStageBarDirectory() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".stagebar", isDirectory: true)
+    }
 
     struct SetupState: Equatable, Sendable {
         var configFileURL: URL?
@@ -80,7 +119,7 @@ enum AgentMCPConfigInstaller {
     /// - Gemini / Antigravity：已从官方文档与本地磁盘核对 `~/.gemini/config/mcp_config.json` 的 `mcpServers`。
     static func supportsAutoInstall(for kind: SupportedAgentKind) -> Bool {
         switch kind {
-        case .zcode, .minimaxCode, .gemini:
+        case .zcode, .antigravity, .minimaxCode, .gemini:
             return true
         }
     }
@@ -91,7 +130,7 @@ enum AgentMCPConfigInstaller {
             return ".zcode/cli/config.json"
         case .minimaxCode:
             return ".minimax/mcp.json"
-        case .gemini:
+        case .gemini, .antigravity:
             return ".gemini/config/mcp_config.json"
         }
     }
@@ -141,7 +180,7 @@ enum AgentMCPConfigInstaller {
         case .minimaxCode:
             // MiniMax Code 的 ~/.minimax/mcp.json（assertStoredMcpServerConfig）：支持 http / streamable-http + url + enabled
             return ["type": "http", "url": url, "enabled": true]
-        case .gemini:
+        case .gemini, .antigravity:
             // Antigravity 官方 mcp_config.json 规范：Streamable HTTP 使用 url
             return ["url": url]
         }
@@ -188,7 +227,7 @@ enum AgentMCPConfigInstaller {
         for kind: SupportedAgentKind,
         port: Int,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        stageBarDirectory: URL = AgentHookInstaller.defaultStageBarDirectory()
+        stageBarDirectory: URL = defaultStageBarDirectory()
     ) throws -> InstallationSummary {
         guard supportsAutoInstall(for: kind), let config = configURL(for: kind, homeDirectory: homeDirectory) else {
             throw InstallerError.unsupportedAutoInstall(kind)
@@ -210,10 +249,7 @@ enum AgentMCPConfigInstaller {
         let desired = desiredEntry(for: kind, port: port)
         let changed = try mergeServerEntry(kind, desired: desired, into: root, record: &record, file: config)
 
-        let inheritedStageBarCreated = AgentHookInstaller.didCreateConfigFile(
-            at: config, for: kind, stageBarDirectory: stageBarDirectory
-        )
-        let stageBarOwnsFile = record.createdFile || !fileExisted || inheritedStageBarCreated
+        let stageBarOwnsFile = record.createdFile || !fileExisted
         if changed || !fileExisted || wasEmptyFile {
             if fileExisted && !wasEmptyFile && !stageBarOwnsFile {
                 try backupOnce(original: config)
@@ -240,7 +276,7 @@ enum AgentMCPConfigInstaller {
     static func uninstall(
         for kind: SupportedAgentKind,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        stageBarDirectory: URL = AgentHookInstaller.defaultStageBarDirectory()
+        stageBarDirectory: URL = defaultStageBarDirectory()
     ) throws -> RemovalSummary {
         guard supportsAutoInstall(for: kind), let config = configURL(for: kind, homeDirectory: homeDirectory) else {
             throw InstallerError.unsupportedAutoInstall(kind)
@@ -285,7 +321,7 @@ enum AgentMCPConfigInstaller {
                 }
             }
 
-        case .gemini, .minimaxCode:
+        case .gemini, .antigravity, .minimaxCode:
             if let servers = root["mcpServers"] as? NSMutableDictionary {
                 if servers[serverKey] != nil {
                     servers.removeObject(forKey: serverKey)
@@ -339,7 +375,7 @@ enum AgentMCPConfigInstaller {
     static func syncPortIfInstalledWithReport(
         port: Int,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        stageBarDirectory: URL = AgentHookInstaller.defaultStageBarDirectory()
+        stageBarDirectory: URL = defaultStageBarDirectory()
     ) -> PortSyncReport {
         var report = PortSyncReport()
         let targetURL = AgentMCPServer.endpointURL(port: port)
@@ -367,7 +403,7 @@ enum AgentMCPConfigInstaller {
     static func syncPortIfInstalled(
         port: Int,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        stageBarDirectory: URL = AgentHookInstaller.defaultStageBarDirectory()
+        stageBarDirectory: URL = defaultStageBarDirectory()
     ) -> [SupportedAgentKind] {
         syncPortIfInstalledWithReport(port: port, homeDirectory: homeDirectory, stageBarDirectory: stageBarDirectory).updated
     }
@@ -380,7 +416,7 @@ enum AgentMCPConfigInstaller {
             guard let mcp = root["mcp"] as? NSDictionary,
                   let servers = mcp["servers"] as? NSDictionary else { return nil }
             return servers[serverKey] as? NSDictionary
-        case .gemini, .minimaxCode:
+        case .gemini, .antigravity, .minimaxCode:
             guard let servers = root["mcpServers"] as? NSDictionary else { return nil }
             return servers[serverKey] as? NSDictionary
         }
@@ -398,7 +434,7 @@ enum AgentMCPConfigInstaller {
         case .zcode:
             let mcp = try childObject(of: root, key: "mcp", path: "mcp", record: &record, file: file)
             servers = try childObject(of: mcp, key: "servers", path: "mcp.servers", record: &record, file: file)
-        case .gemini, .minimaxCode:
+        case .gemini, .antigravity, .minimaxCode:
             servers = try childObject(of: root, key: "mcpServers", path: "mcpServers", record: &record, file: file)
         }
 
@@ -523,7 +559,7 @@ enum AgentMCPConfigInstaller {
     static func didCreateConfigFile(
         at config: URL,
         for kind: SupportedAgentKind,
-        stageBarDirectory: URL = AgentHookInstaller.defaultStageBarDirectory()
+        stageBarDirectory: URL = defaultStageBarDirectory()
     ) -> Bool {
         guard let record = loadStates(stageBarDirectory: stageBarDirectory)[kind.rawValue] else { return false }
         return record.createdFile && record.configPath == config.path

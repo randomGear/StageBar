@@ -56,15 +56,20 @@ struct AgentMailMiddleColumn: View, Equatable {
                 Spacer(minLength: 6)
 
                 Button(action: onNewThread) {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.onAccent)
-                        .frame(width: 26, height: 24)
-                        .background(Color.accentFill(0.9))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("发起")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.onAccent)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(Color.accentFill(0.92))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("发起协作")
+                .help("发起新的协作单")
             }
             .padding(.horizontal, 10)
             .padding(.top, 9)
@@ -104,6 +109,7 @@ struct AgentMailMiddleColumn: View, Equatable {
                 )
             }
         }
+        .background(Color.primary.opacity(0.016))
     }
 
     /// 状态筛选与角色筛选胶囊。一行放得下就挨着放；角色名长、放不下时胶囊单独占一行（分段控件压不小，硬挤会把胶囊顶出中栏）。
@@ -456,90 +462,6 @@ struct MailAllRolesRow: View {
         }
         .buttonStyle(.plain)
         .help("显示项目里的全部动态。点下面的某个角色，可以只看与它相关的")
-    }
-}
-
-// MARK: - 角色与 App 的关联
-
-/// 「关联到 App」菜单的内容：候选应用（当前生效的打勾）、取消关联、恢复自动。
-/// 角色行里的行内入口和右键子菜单共用这一份。
-struct MailRoleBindingMenuItems: View {
-    let role: MailRoleSummary
-    let candidates: [MailBindingCandidate]
-    let onBind: (String?) -> Void
-
-    var body: some View {
-        if candidates.isEmpty {
-            Text("本机没有可关联的应用")
-        }
-        ForEach(candidates) { candidate in
-            Button {
-                onBind(candidate.bundleID)
-            } label: {
-                if role.bundleID == candidate.bundleID {
-                    Label(candidate.name, systemImage: "checkmark")
-                } else {
-                    Text(candidate.name)
-                }
-            }
-        }
-        if role.bindingSource != .none {
-            Divider()
-            Button("取消关联") { onBind("") }
-        }
-        // 做过手动决定（绑定了，或明确不要关联）的，才可以恢复成自动
-        if role.manualBundleID != nil {
-            Button("恢复自动（按会话上报或 Agent 名）") { onBind(nil) }
-        }
-    }
-}
-
-/// 角色行最下面那一行：已关联时写应用名（自动推断的注明「自动关联」），没关联时是一个柔和的入口，不再是橙色告警。
-/// 点开就是「关联到 App」的菜单。
-struct MailRoleBindingControl: View {
-    let role: MailRoleSummary
-    let candidates: [MailBindingCandidate]
-    /// Bundle ID → 应用名；找不到时原样显示 Bundle ID。
-    let appName: (String) -> String?
-    /// 受管应用在停靠栏里的路径（取图标用），没有就按 Bundle ID 找。
-    let appPath: (String) -> String?
-    let onBind: (String?) -> Void
-
-    @State private var isHovered = false
-
-    var body: some View {
-        Menu {
-            MailRoleBindingMenuItems(role: role, candidates: candidates, onBind: onBind)
-        } label: {
-            // macOS 的无边框菜单会把 label 里的「Image + Text」拍平成原生按钮的「图片 + 标题」：图片按原始尺寸、标题按系统字号画，
-            // 挂在它们上面的字号 / 颜色全都不管用（挂在外层 HStack 上也一样）。所以要整行做成一个 Text、图标当行内图片，
-            // 字号和颜色直接挂在 Text 上。
-            labelText
-                .font(.system(size: 9))
-                .foregroundStyle(role.bundleID == nil && isHovered ? Color.accentColor : Color.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .onHover { isHovered = $0 }
-        .help(helpText)
-    }
-
-    private var labelText: Text {
-        if let bundleID = role.bundleID {
-            let icon = MailAppIcon.inlineIcon(bundleID: bundleID, appPath: appPath(bundleID), edge: 11)
-            return Text("\(Image(nsImage: icon)) \(role.bindingSource.label) \(appName(bundleID) ?? bundleID)")
-        }
-        return Text("\(Image(systemName: "link.badge.plus")) 未绑定应用 · 关联…")
-    }
-
-    private var helpText: String {
-        if let bundleID = role.bundleID {
-            return "已关联 \(bundleID)。点开可以改绑或取消关联"
-        }
-        return "关联后，交给这个角色的待处理动态会在停靠栏对应应用图标右上角显示红角标，点击角色也可以直接切到那个窗口"
     }
 }
 

@@ -78,7 +78,7 @@ enum HeadlessPermissionEvaluator {
     ) -> Decision {
         let title = ((toolCall["title"] as? String) ?? (toolCall["name"] as? String) ?? "未知操作")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let allowOption = selectAllowOption(from: options)
+        let allowOption = selectAllowOption(from: options, preferAlways: policy == .autoAll)
 
         switch policy {
         case .askHuman:
@@ -106,8 +106,8 @@ enum HeadlessPermissionEvaluator {
         }
     }
 
-    /// 严格挑选放行选项：优先 `allow_once`，其次任意 `allow`，绝不误选 `reject*` / `deny*`。
-    static func selectAllowOption(from options: [ACPPermissionOption]) -> ACPPermissionOption? {
+    /// 严格挑选放行选项：默认优先 `allow_once`（`preferAlways` 为真即 `auto_all` 全自动模式时优先 `allow_always`，减少后续重复询问），绝不误选 `reject*` / `deny*`。
+    static func selectAllowOption(from options: [ACPPermissionOption], preferAlways: Bool = false) -> ACPPermissionOption? {
         func isAllow(_ opt: ACPPermissionOption) -> Bool {
             let k = opt.kind.lowercased()
             let id = opt.optionId.lowercased()
@@ -117,10 +117,147 @@ enum HeadlessPermissionEvaluator {
             return k.contains("allow") || id.contains("allow") || id == "approve" || id == "yes"
         }
         let allowed = options.filter(isAllow)
+        if preferAlways,
+           let always = allowed.first(where: { $0.kind.lowercased().contains("always") || $0.optionId.lowercased().contains("always") }) {
+            return always
+        }
         if let once = allowed.first(where: { $0.kind.lowercased().contains("once") || $0.optionId.lowercased().contains("once") }) {
             return once
         }
         return allowed.first
+    }
+
+    /// 判断路径在解析全部符号链接后是否严格位于系统安全临时目录（无头测试 / Chrome CDP / Swift 模块缓存常读写 `/tmp` 与 `$TMPDIR`）。
+    static func isTemporaryScratchPath(_ rawPath: String) -> Bool {
+        let expanded = (rawPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+        return ACPWorkspaceFileAccess.isAllowedTemporaryPath(expanded)
+    }
+
+    /// 判断路径是否为标准系统工具、包管理器 CLI 或 `.app/Contents/MacOS/` 下的应用程序可执行二进制。
+    static func isAllowedExecutableToolPath(_ candidatePath: String) -> Bool {
+        let home = NSHomeDirectory()
+        let allowedPrefixes = [
+            "/bin/", "/usr/bin/", "/usr/sbin/", "/sbin/", "/usr/local/bin/",
+            "/opt/homebrew/",
+            "/Applications/Xcode.app/",
+            home + "/.local/bin/",
+            home + "/.bun/bin/",
+            home + "/.cargo/bin/",
+            home + "/.nvm/versions/node/"
+        ]
+        if allowedPrefixes.contains(where: { candidatePath.hasPrefix($0) }) {
+            return true
+        }
+        // 允许调用标准应用包内的可执行程序（如无头 Chrome `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`），
+        // 但不放行对 `/Applications` 根目录的任意文件访问。
+        if (candidatePath.hasPrefix("/Applications/") || candidatePath.hasPrefix("/System/Applications/")),
+           candidatePath.contains(".app/Contents/MacOS/"),
+           !candidatePath.contains("..") {
+            return true
+        }
+        return false
+    }
+
+    /// 引号与反斜杠转义感知的轻量 Shell 分词器：保留 `"..."` / `'...'` 内带空格的完整路径（如 `"/Applications/Google Chrome.app/..."`），
+    /// 并在未加引号的空白或 shell 控制操作符（`;`、`|`、`&`、`(`、`)`、`<`、`>`）处切分。
+    static func tokenizeShellWords(_ command: String) -> [String] {
+        var words: [String] = []
+        var current = ""
+        var hasTokenChar = false
+        var inSingleQuote = false
+        var inDoubleQuote = false
+        var iterator = command.makeIterator()
+
+        func flush() {
+            if hasTokenChar && !current.isEmpty {
+                words.append(current)
+            }
+            current.removeAll(keepingCapacity: true)
+            hasTokenChar = false
+        }
+
+        while let ch = iterator.next() {
+            if inSingleQuote {
+                if ch == "'" {
+                    inSingleQuote = false
+                } else {
+                    current.append(ch)
+                    hasTokenChar = true
+                }
+                continue
+            }
+            if inDoubleQuote {
+                if ch == "\"" {
+                    inDoubleQuote = false
+                } else if ch == "\\" {
+                    if let escaped = iterator.next() {
+                        current.append(escaped)
+                        hasTokenChar = true
+                    }
+                } else {
+                    current.append(ch)
+                    hasTokenChar = true
+                }
+                continue
+            }
+
+            if ch == "'" {
+                inSingleQuote = true
+                hasTokenChar = true
+            } else if ch == "\"" {
+                inDoubleQuote = true
+                hasTokenChar = true
+            } else if ch == "\\" {
+                if let escaped = iterator.next() {
+                    current.append(escaped)
+                    hasTokenChar = true
+                }
+            } else if ch.isWhitespace || ch == ";" || ch == "|" || ch == "&" || ch == "(" || ch == ")" || ch == "<" || ch == ">" {
+                flush()
+            } else {
+                current.append(ch)
+                hasTokenChar = true
+            }
+        }
+        flush()
+        return words
+    }
+
+    /// 从单个分词结果中提取可能涉及本地文件系统的路径候选（支持直接路径、`--flag=/path`、`ENV=/path` 与 `file:///path`）。
+    private static func extractPathCandidates(fromWord rawWord: String) -> [String] {
+        let word = rawWord.trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+        guard !word.isEmpty else { return [] }
+
+        var valuesToInspect: [String] = [word]
+        if let eqIdx = word.firstIndex(of: "="), eqIdx > word.startIndex {
+            let lhs = word[..<eqIdx]
+            let rhs = String(word[word.index(after: eqIdx)...])
+            let isFlagOrEnv = lhs.hasPrefix("-")
+                || lhs.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" })
+            if isFlagOrEnv && !rhs.isEmpty {
+                valuesToInspect = [rhs]
+            }
+        }
+
+        var candidates: [String] = []
+        for val in valuesToInspect {
+            if val.hasPrefix("file://") {
+                let stripped = URL(string: val)?.path ?? String(val.dropFirst("file://".count))
+                if stripped.hasPrefix("/") {
+                    candidates.append(stripped)
+                }
+                continue
+            }
+            if val.contains("://") { continue }
+            if val.hasPrefix("/") {
+                candidates.append(val)
+            } else if val.hasPrefix("~/") || val == "~" {
+                candidates.append((val as NSString).expandingTildeInPath)
+            } else if val.contains("../") || val == ".." {
+                candidates.append(val)
+            }
+        }
+        return candidates
     }
 
     private static func autoSafeViolation(
@@ -133,22 +270,28 @@ enum HeadlessPermissionEvaluator {
         let lowerName = ((toolCall["name"] as? String) ?? "").lowercased()
         let lowerKind = ((toolCall["kind"] as? String) ?? "").lowercased()
 
-        // 1. 提取所有路径参数并做 symlink-safe 工作区边界校验
+        // 1. 提取所有路径参数并做 symlink-safe 工作区边界校验（放行真实路径位于系统临时目录 /tmp 与 $TMPDIR 的操作）
         let extractedPaths = extractPaths(from: toolCall)
         for path in extractedPaths {
             let expanded = (path as NSString).expandingTildeInPath
+            if isTemporaryScratchPath(expanded) { continue }
             if case .failure(let err) = ACPWorkspaceFileAccess.resolveAllowedURL(for: expanded, within: rootPath) {
                 return "auto_safe 拦截越界路径操作「\(title)」：\(err.localizedDescription)"
             }
         }
 
-        // 2. read_only 角色禁止写/编辑类工具
+        // 2. read_only 角色禁止对项目工作区做写/编辑/删除类工具调用（仅当所有目标路径均位于安全临时目录时允许写临时测试探针）
         if rolePermissionMode == .readOnly {
             let isWriteTool = lowerKind == "edit" || lowerKind == "write" || lowerKind == "delete"
                 || lowerName.contains("write") || lowerName.contains("edit") || lowerName.contains("delete")
                 || lowerTitle.contains("write") || lowerTitle.contains("edit") || lowerTitle.contains("写入") || lowerTitle.contains("删除")
             if isWriteTool {
-                return "auto_safe 拦截只读角色（read_only）的写操作「\(title)」"
+                let allInTemp = !extractedPaths.isEmpty && extractedPaths.allSatisfy { path in
+                    isTemporaryScratchPath((path as NSString).expandingTildeInPath)
+                }
+                if !allInTemp {
+                    return "auto_safe 拦截只读角色（read_only）的写操作「\(title)」"
+                }
             }
         }
 
@@ -197,6 +340,11 @@ enum HeadlessPermissionEvaluator {
             ("security delete-", "钥匙串删除操作")
         ]
         for item in blockedSubstrings where lower.contains(item.pattern) {
+            // 允许无头测试脚本清理自己在 /tmp 下的独立临时子目录（如 `rm -rf /tmp/gs_proto_chrome_123`），且防软链逃逸
+            if (item.pattern == "rm -rf" || item.pattern == "rm -fr"),
+               isStrictlyScopedTempRmCommand(trimmed) {
+                continue
+            }
             return item.label
         }
 
@@ -206,35 +354,186 @@ enum HeadlessPermissionEvaluator {
             return "远程脚本管道执行"
         }
 
-        // 逐 token 检查是否显式引用了工作区外的绝对路径 / 家目录敏感路径 / 越界 `..`
-        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace || $0 == ";" || $0 == "|" || $0 == "&" || $0 == "(" || $0 == ")" })
-        for rawToken in tokens {
-            let token = String(rawToken).trimmingCharacters(in: CharacterSet(charactersIn: "\"'`<>="))
-            guard !token.isEmpty else { continue }
-            // 跳过 URL、常见标志（如 -I/usr/... 之外的普通 flag）
-            if token.contains("://") { continue }
-            let candidatePath: String?
-            if token.hasPrefix("/") {
-                candidatePath = token
-            } else if token.hasPrefix("~/") || token == "~" {
-                candidatePath = (token as NSString).expandingTildeInPath
-            } else if token.contains("../") || token == ".." {
-                candidatePath = token
-            } else {
-                candidatePath = nil
-            }
-            if let candidatePath {
-                // 允许标准系统工具可执行路径本身作为命令（如 /bin/sh、/usr/bin/env、/opt/homebrew/bin/...），
-                // 以及 /dev/null；其余绝对或相对越界路径一律拦截。
+        // 引号感知逐词检查是否显式引用了工作区外的绝对路径 / 家目录敏感路径 / 越界 `..`
+        // 对纯 `cat > <目标文件> <<'EOF' ... EOF` 写文件命令，保留头部重定向目标与 `EOF` 之后的所有命令参与路径校验，
+        // 剥离中间写入文件的源码字面量（避免内联 JS/Python 的 `//` 注释、正则或单引号干扰 Shell 路径分词）。
+        let shellSkeleton = stripCatFileHeredocPayloads(trimmed)
+        let words = tokenizeShellWords(shellSkeleton)
+        for word in words {
+            for candidatePath in extractPathCandidates(fromWord: word) {
                 if candidatePath == "/dev/null" { continue }
-                let allowedToolPrefixes = ["/bin/", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "/Applications/Xcode.app/"]
-                if allowedToolPrefixes.contains(where: { candidatePath.hasPrefix($0) }) { continue }
+                if isTemporaryScratchPath(candidatePath) { continue }
+                if isAllowedExecutableToolPath(candidatePath) { continue }
                 if case .failure = ACPWorkspaceFileAccess.resolveAllowedURL(for: candidatePath, within: rootPath) {
-                    return "引用工作区外路径 \(token)"
+                    return "引用工作区外路径 \(candidatePath)"
                 }
             }
         }
         return nil
+    }
+
+    /// 剥离闭合且带文件重定向 `>`（无管道 `|`）的 `cat ... <<EOF ... EOF` 字面量正文，保留 `cat` 头部的目标路径与 `EOF` 后的后续命令。
+    static func stripCatFileHeredocPayloads(_ command: String) -> String {
+        guard command.contains("<<") else { return command }
+        let rawLines = command.components(separatedBy: "\n").map { line -> String in
+            line.hasSuffix("\r") ? String(line.dropLast()) : line
+        }
+        var keptLines: [String] = []
+        var index = 0
+        while index < rawLines.count {
+            let line = rawLines[index]
+            if let header = parseCatFileHeredocHeader(line) {
+                var closingIndex: Int? = nil
+                var scan = index + 1
+                while scan < rawLines.count {
+                    let candidate = header.stripLeadingTabs
+                        ? String(rawLines[scan].drop(while: { $0 == "\t" }))
+                        : rawLines[scan]
+                    if candidate == header.delimiter {
+                        closingIndex = scan
+                        break
+                    }
+                    scan += 1
+                }
+                guard let endIdx = closingIndex else {
+                    // 未闭合的 heredoc 一律回退完整原文扫描，绝不漏检
+                    return command
+                }
+                keptLines.append(header.sanitizedHeaderLine)
+                index = endIdx + 1
+            } else {
+                keptLines.append(line)
+                index += 1
+            }
+        }
+        return keptLines.joined(separator: "\n")
+    }
+
+    private static func parseCatFileHeredocHeader(
+        _ line: String
+    ) -> (sanitizedHeaderLine: String, delimiter: String, stripLeadingTabs: Bool)? {
+        let chars = Array(line)
+        var inSingle = false
+        var inDouble = false
+        var heredocPos: Int? = nil
+        var lastControlSepPos: Int = -1
+
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if inSingle {
+                if ch == "'" { inSingle = false }
+                i += 1
+                continue
+            }
+            if inDouble {
+                if ch == "\"" {
+                    inDouble = false
+                } else if ch == "\\" {
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if ch == "'" {
+                inSingle = true
+            } else if ch == "\"" {
+                inDouble = true
+            } else if ch == "\\" {
+                i += 2
+                continue
+            } else if ch == ";" || ch == "&" || ch == "|" {
+                lastControlSepPos = i
+            } else if ch == "<", i + 1 < chars.count, chars[i + 1] == "<" {
+                // 排除 `<<<` here-string
+                if i + 2 < chars.count && chars[i + 2] == "<" {
+                    i += 3
+                    continue
+                }
+                heredocPos = i
+                break
+            }
+            i += 1
+        }
+
+        guard let hdPos = heredocPos else { return nil }
+        let segmentBeforeHeredoc = String(chars[(lastControlSepPos + 1)..<hdPos])
+            .trimmingCharacters(in: .whitespaces)
+        let isCatVerb = segmentBeforeHeredoc == "cat"
+            || segmentBeforeHeredoc.hasPrefix("cat ")
+            || segmentBeforeHeredoc.hasPrefix("cat\t")
+            || segmentBeforeHeredoc.hasPrefix("cat>")
+        guard isCatVerb else { return nil }
+
+        var cursor = hdPos + 2
+        var stripLeadingTabs = false
+        if cursor < chars.count && chars[cursor] == "-" {
+            stripLeadingTabs = true
+            cursor += 1
+        }
+        while cursor < chars.count && (chars[cursor] == " " || chars[cursor] == "\t") {
+            cursor += 1
+        }
+        guard cursor < chars.count else { return nil }
+
+        var delimiter = ""
+        if chars[cursor] == "'" || chars[cursor] == "\"" {
+            let quote = chars[cursor]
+            cursor += 1
+            while cursor < chars.count && chars[cursor] != quote {
+                delimiter.append(chars[cursor])
+                cursor += 1
+            }
+            guard cursor < chars.count && chars[cursor] == quote else { return nil }
+            cursor += 1
+        } else {
+            if chars[cursor] == "\\" { cursor += 1 }
+            while cursor < chars.count {
+                let c = chars[cursor]
+                if c.isWhitespace || c == ";" || c == "&" || c == "|" || c == ">" || c == "<" {
+                    break
+                }
+                delimiter.append(c)
+                cursor += 1
+            }
+        }
+        guard !delimiter.isEmpty else { return nil }
+
+        let trailingSuffix = cursor < chars.count ? String(chars[cursor...]) : ""
+        // 禁止 `cat <<EOF | sh` 这类管道喂给解释器的写法被剥离；且必须显式含文件重定向 `>`
+        if trailingSuffix.contains("|") { return nil }
+        guard segmentBeforeHeredoc.contains(">") || trailingSuffix.contains(">") else { return nil }
+
+        let prefixPart = String(chars[0..<hdPos])
+        return (
+            sanitizedHeaderLine: prefixPart + " " + trailingSuffix,
+            delimiter: delimiter,
+            stripLeadingTabs: stripLeadingTabs
+        )
+    }
+
+    /// 仅当命令中每一次 `rm` 的全部非 flag 参数在解析符号链接后都位于 `/private/tmp/<子路径>`（非 `/tmp` 或 `/private/tmp` 根本身且不含 `..`）时返回 true。
+    private static func isStrictlyScopedTempRmCommand(_ command: String) -> Bool {
+        let segments = command.split(whereSeparator: { $0 == ";" || $0 == "&" || $0 == "|" || $0.isNewline })
+        var sawRm = false
+        for seg in segments {
+            let parts = tokenizeShellWords(String(seg))
+            guard let first = parts.first, first == "rm" || first.hasSuffix("/rm") else { continue }
+            sawRm = true
+            let targets = parts.dropFirst().filter { !$0.hasPrefix("-") }
+            guard !targets.isEmpty else { return false }
+            for t in targets {
+                guard !t.contains(".."), isTemporaryScratchPath(t) else { return false }
+                let stdPath = URL(fileURLWithPath: (t as NSString).expandingTildeInPath)
+                    .standardizedFileURL
+                    .path
+                let isSubpathOfTmp = (stdPath.hasPrefix("/tmp/") && stdPath.count > "/tmp/".count)
+                    || (stdPath.hasPrefix("/private/tmp/") && stdPath.count > "/private/tmp/".count)
+                if !isSubpathOfTmp { return false }
+            }
+        }
+        return sawRm
     }
 
     private static func extractPaths(from toolCall: [String: Any]) -> [String] {
@@ -296,22 +595,37 @@ enum HeadlessCommandResolver {
     }
 
     static func resolve(agent: AgentRecord) -> LaunchSpec? {
+        let strippedID: String = agent.agentID.hasPrefix("acp:")
+            ? String(agent.agentID.dropFirst(4))
+            : agent.agentID
+
+        // 若历史记录保存的是 `npx -y @agentclientprotocol/claude-agent-acp` 等桥接命令，而本机现已全局安装原生适配器二进制，
+        // 自动升级为直连原生可执行文件，彻底省去每次 npx 包解析与双层 Node 冷启动耗时。
+        let binaryLeaf = URL(fileURLWithPath: agent.commandPath).lastPathComponent
+        if binaryLeaf == "npx",
+           let spec = ACPDiscovery.knownSpecs.first(where: {
+               $0.id == strippedID || (!$0.adapterPackage.isEmpty && agent.commandArgs.contains($0.adapterPackage))
+           }),
+           let directPath = ACPDiscovery.findExecutable(named: spec.binaryNames),
+           (try? AgentCommandPathGuard.validate(directPath)) != nil {
+            return LaunchSpec(executablePath: directPath, arguments: spec.arguments)
+        }
+
         let path = agent.commandPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty, FileManager.default.isExecutableFile(atPath: path) else {
+        guard !path.isEmpty,
+              (try? AgentCommandPathGuard.validate(path)) != nil,
+              FileManager.default.isExecutableFile(atPath: path) else {
             return nil
         }
-        // `acp:<spec.id>` 优先按 `ACPDiscovery.knownSpecs` 补全参数（如 `agy` → `["acp"]`，`gemini` → `["--acp"]`）
-        let strippedID: String
-        if agent.agentID.hasPrefix("acp:") {
-            strippedID = String(agent.agentID.dropFirst(4))
-        } else {
-            strippedID = agent.agentID
+        // 优先使用 Agent 显式保存的启动参数（例如 npx 桥接或自定义 CLI 参数）
+        if !agent.commandArgs.isEmpty {
+            return LaunchSpec(executablePath: path, arguments: agent.commandArgs)
         }
+        // `acp:<spec.id>` 优先按 `ACPDiscovery.knownSpecs` 补全参数（如 `agy` → `["acp"]`，`gemini` → `["--acp"]`）
         if let spec = ACPDiscovery.knownSpecs.first(where: { $0.id == strippedID }) {
             return LaunchSpec(executablePath: path, arguments: spec.arguments)
         }
-        let binaryName = URL(fileURLWithPath: path).lastPathComponent
-        if let spec = ACPDiscovery.knownSpecs.first(where: { $0.binaryNames.contains(binaryName) }) {
+        if let spec = ACPDiscovery.knownSpecs.first(where: { $0.binaryNames.contains(binaryLeaf) }) {
             return LaunchSpec(executablePath: path, arguments: spec.arguments)
         }
         return LaunchSpec(executablePath: path, arguments: [])
@@ -340,12 +654,14 @@ private final class HeadlessACPSession: @unchecked Sendable {
     let canonicalCWD: String
     let rawCWD: String
     let launchSpec: HeadlessCommandResolver.LaunchSpec
+    let defaultModelID: String
     let mcpServersProvider: @Sendable (_ agentID: String, _ supportsHTTP: Bool) -> [[String: Any]]
     let runnerQueue: DispatchQueue
     let fileIOQueue: DispatchQueue
     let handshakeTimeoutSeconds: TimeInterval
 
     private(set) var state: State = .connecting
+    private(set) var lastIdleAt: Date = Date()
     private(set) var sessionID: String?
     private(set) var supportsHTTPMCP: Bool = false
     private(set) var childPID: pid_t?
@@ -362,10 +678,26 @@ private final class HeadlessACPSession: @unchecked Sendable {
     private var pendingMethodByID: [Int: String] = [:]
     private var handshakeTimeoutWork: DispatchWorkItem?
     private var onReadyCallbacks: [(Result<String, Error>) -> Void] = []
+    private var pendingInteractivePermission: (requestID: ACPJSONRPCID, dispatchID: String?, reason: String, options: [ACPPermissionOption])? = nil
+    /// 按 `toolCallId` 缓存首次 `tool_call` 的真实标题与输入摘要，防止后续增量 `tool_call_update`（省略未变字段）退化为 `"工具调用"`。
+    private var toolMetaByCallID: [String: (title: String, inputDetail: String)] = [:]
+    /// 当前派发回合的滚动执行轨迹（带 `HH:mm:ss` 时间戳），落盘到 `task_dispatches.execution_log` 供事后诊断。
+    private var executionLogLines: [String] = []
 
-    var onTurnFinished: ((_ dispatchID: String, _ error: String?) -> Void)?
+    var pendingPermissionReason: String? { pendingInteractivePermission?.reason }
+
+    var onTurnFinished: ((_ dispatchID: String?, _ error: String?) -> Void)?
     var onPermissionBlocked: ((_ dispatchID: String, _ reason: String) -> Void)?
-    var onToolActivity: ((_ dispatchID: String, _ summary: String) -> Void)?
+    /// 当 UI 窗口（`ACPWorkspaceView`）当前处于前台可见态并接入了交互审批桥接时，返回 `true` 表示由窗口承接权限卡片审批（带审批超时兜底）。
+    var onInteractivePermissionRequest: ((_ dispatchID: String?, _ request: ACPPermissionRequest, _ reason: String) -> Bool)?
+    /// 当挂起的交互权限被用户点击或策略切换消解时触发，以便取消审批超时定时器并刷新活跃时间戳。
+    var onInteractivePermissionResolved: ((_ dispatchID: String?) -> Void)?
+    /// 收到任意有效 JSON-RPC 流式输出或本地工具/文件请求时触发，驱动滑动无活性看门狗续期与节流心跳。
+    var onStreamActivity: ((_ dispatchID: String, _ isStreamingChunk: Bool) -> Void)?
+    var onMessageChunk: ((_ text: String) -> Void)?
+    var onThoughtChunk: ((_ text: String) -> Void)?
+    var onToolCallUpdate: ((_ id: String, _ title: String, _ status: String, _ detail: String) -> Void)?
+    var onToolActivity: ((_ dispatchID: String, _ summary: String?, _ executionLog: String, _ stderrTail: String) -> Void)?
     var onUnexpectedExit: ((_ dispatchID: String?, _ status: Int32, _ stderr: String) -> Void)?
 
     private static let maxStdoutBufferBytes = 8 * 1024 * 1024
@@ -375,6 +707,7 @@ private final class HeadlessACPSession: @unchecked Sendable {
         cwd: String,
         canonicalCWD: String,
         launchSpec: HeadlessCommandResolver.LaunchSpec,
+        defaultModelID: String = "",
         mcpServersProvider: @escaping @Sendable (_ agentID: String, _ supportsHTTP: Bool) -> [[String: Any]],
         runnerQueue: DispatchQueue,
         fileIOQueue: DispatchQueue,
@@ -384,6 +717,7 @@ private final class HeadlessACPSession: @unchecked Sendable {
         self.rawCWD = cwd
         self.canonicalCWD = canonicalCWD
         self.launchSpec = launchSpec
+        self.defaultModelID = defaultModelID.trimmingCharacters(in: .whitespacesAndNewlines)
         self.mcpServersProvider = mcpServersProvider
         self.runnerQueue = runnerQueue
         self.fileIOQueue = fileIOQueue
@@ -400,6 +734,8 @@ private final class HeadlessACPSession: @unchecked Sendable {
         lastStderrSnippet = ""
         stdoutBuffer = Data()
         pendingMethodByID.removeAll()
+        toolMetaByCallID.removeAll()
+        executionLogLines.removeAll()
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: launchSpec.executablePath)
@@ -432,10 +768,15 @@ private final class HeadlessACPSession: @unchecked Sendable {
                 return
             }
             if let text = String(data: chunk, encoding: .utf8) {
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
+                let trimmed = text.trimmingCharacters(in: .newlines)
+                if !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self?.runnerQueue.async { [weak self] in
-                        self?.lastStderrSnippet = String(trimmed.suffix(300))
+                        guard let self else { return }
+                        let combined = self.lastStderrSnippet.isEmpty ? trimmed : (self.lastStderrSnippet + "\n" + trimmed)
+                        self.lastStderrSnippet = String(combined.suffix(TaskDispatchLimits.stderrTailLength))
+                        if let dispatchID = self.activeDispatchID {
+                            self.onToolActivity?(dispatchID, nil, self.currentExecutionLog(), self.lastStderrSnippet)
+                        }
                     }
                 }
             }
@@ -480,12 +821,48 @@ private final class HeadlessACPSession: @unchecked Sendable {
         }
     }
 
+    private static func timestampPrefix() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f.string(from: Date())
+    }
+
+    func appendExecutionLog(_ entry: String) {
+        let clean = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let stamped = "[\(Self.timestampPrefix())] \(clean)"
+        if let last = executionLogLines.last,
+           let lastBody = last.split(separator: " ", maxSplits: 1).dropFirst().first,
+           String(lastBody) == clean {
+            return
+        }
+        executionLogLines.append(stamped)
+        if executionLogLines.count > 160 {
+            executionLogLines.removeFirst(executionLogLines.count - 160)
+        }
+    }
+
+    func currentExecutionLog() -> String {
+        executionLogLines.joined(separator: "\n")
+    }
+
+    func applyLivePermissionPolicy(_ policy: HeadlessPermissionPolicy) {
+        activePermissionPolicy = policy
+        if policy == .autoAll,
+           let pending = pendingInteractivePermission,
+           let allowOpt = HeadlessPermissionEvaluator.selectAllowOption(from: pending.options, preferAlways: true) {
+            appendExecutionLog("✓ 全局切换为跳过所有权限，已自动放行待决审批")
+            resolveInteractivePermission(optionID: allowOpt.optionId)
+        }
+    }
+
     func beginTurn(
         dispatchID: String,
         taskID: String,
         prompt: String,
         permissionPolicy: HeadlessPermissionPolicy,
-        rolePermissionMode: RolePermissionMode
+        rolePermissionMode: RolePermissionMode,
+        reused: Bool = false
     ) {
         guard let sid = sessionID else { return }
         state = .running
@@ -493,6 +870,11 @@ private final class HeadlessACPSession: @unchecked Sendable {
         activeTaskID = taskID
         activePermissionPolicy = permissionPolicy
         activeRolePermissionMode = rolePermissionMode
+        toolMetaByCallID.removeAll()
+        executionLogLines.removeAll()
+        let cmdLeaf = URL(fileURLWithPath: launchSpec.executablePath).lastPathComponent
+        appendExecutionLog("🚀 启动回合 · role=\(key.role) · cmd=\(cmdLeaf) · policy=\(permissionPolicy.rawValue) · reused=\(reused)")
+        onToolActivity?(dispatchID, "启动回合 (\(cmdLeaf))", currentExecutionLog(), lastStderrSnippet)
         let params: [String: Any] = [
             "sessionId": sid,
             "prompt": [
@@ -505,7 +887,95 @@ private final class HeadlessACPSession: @unchecked Sendable {
         sendRequest(method: "session/prompt", params: params)
     }
 
+    func beginFollowUpPrompt(_ prompt: String) -> Bool {
+        guard state == .idle, let sid = sessionID, isProcessAlive else { return false }
+        state = .running
+        activeDispatchID = nil
+        activeTaskID = nil
+        let params: [String: Any] = [
+            "sessionId": sid,
+            "prompt": [
+                [
+                    "type": "text",
+                    "text": prompt
+                ]
+            ]
+        ]
+        sendRequest(method: "session/prompt", params: params)
+        return true
+    }
+
+    func resolveInteractivePermission(optionID: String?) {
+        guard let pending = pendingInteractivePermission else { return }
+        pendingInteractivePermission = nil
+        onInteractivePermissionResolved?(pending.dispatchID)
+        if let optionID {
+            appendExecutionLog("✓ 人工批准权限请求（\(optionID)）")
+            if let dispatchID = pending.dispatchID {
+                onToolActivity?(dispatchID, "已批准权限 (\(optionID))", currentExecutionLog(), lastStderrSnippet)
+            }
+            writeJSON([
+                "jsonrpc": "2.0",
+                "id": pending.requestID.jsonValue,
+                "result": [
+                    "outcome": [
+                        "outcome": "selected",
+                        "optionId": optionID
+                    ]
+                ]
+            ])
+        } else {
+            appendExecutionLog("✕ 人工拒绝权限请求：\(pending.reason)")
+            writeJSON([
+                "jsonrpc": "2.0",
+                "id": pending.requestID.jsonValue,
+                "result": [
+                    "outcome": [
+                        "outcome": "cancelled"
+                    ]
+                ]
+            ])
+            sendCancelNotification()
+            if let dispatchID = pending.dispatchID {
+                onPermissionBlocked?(dispatchID, pending.reason)
+            }
+        }
+    }
+
+    /// 前台交互权限卡片超过审批等待时限时自动回包 `cancelled` + `session/cancel`，供外层转交 `needs_human`。
+    func expireInteractivePermission(timeoutSeconds: Int) -> (dispatchID: String?, reason: String)? {
+        guard let pending = pendingInteractivePermission else { return nil }
+        pendingInteractivePermission = nil
+        let fullReason = "等待人工权限审批超时（\(timeoutSeconds) 秒未处理）：\(pending.reason)"
+        appendExecutionLog("⏱ \(fullReason)")
+        if let dispatchID = pending.dispatchID {
+            onToolActivity?(dispatchID, nil, currentExecutionLog(), lastStderrSnippet)
+        }
+        writeJSON([
+            "jsonrpc": "2.0",
+            "id": pending.requestID.jsonValue,
+            "result": [
+                "outcome": [
+                    "outcome": "cancelled"
+                ]
+            ]
+        ])
+        sendCancelNotification()
+        return (pending.dispatchID, fullReason)
+    }
+
     func sendCancelNotification() {
+        if pendingInteractivePermission != nil {
+            let pending = pendingInteractivePermission
+            pendingInteractivePermission = nil
+            if let pending {
+                writeJSON([
+                    "jsonrpc": "2.0",
+                    "id": pending.requestID.jsonValue,
+                    "result": ["outcome": ["outcome": "cancelled"]]
+                ])
+            }
+        }
         guard let sid = sessionID else { return }
         sendNotification(method: "session/cancel", params: ["sessionId": sid])
     }
@@ -532,6 +1002,7 @@ private final class HeadlessACPSession: @unchecked Sendable {
         childPID = nil
         sessionID = nil
         pendingMethodByID.removeAll()
+        toolMetaByCallID.removeAll()
         stdoutBuffer.removeAll(keepingCapacity: false)
     }
 
@@ -676,14 +1147,24 @@ private final class HeadlessACPSession: @unchecked Sendable {
                     terminate()
                     return
                 }
+                if origMethod == "session/set_model" || origMethod == "session/set_config_option" {
+                    cancelHandshakeTimeout()
+                    headlessACPLogger.warning("headless set_model failed (\(self.defaultModelID)): \(errMsg); falling back to CLI default")
+                    state = .idle
+                    lastIdleAt = Date()
+                    if let sid = sessionID {
+                        resolveReadyCallbacks(.success(sid))
+                    }
+                    return
+                }
                 if origMethod == "session/prompt" {
                     let finishedID = activeDispatchID
                     activeDispatchID = nil
                     activeTaskID = nil
+                    pendingInteractivePermission = nil
                     state = .idle
-                    if let finishedID {
-                        onTurnFinished?(finishedID, errMsg)
-                    }
+                    lastIdleAt = Date()
+                    onTurnFinished?(finishedID, errMsg)
                 }
                 return
             }
@@ -706,7 +1187,28 @@ private final class HeadlessACPSession: @unchecked Sendable {
             cancelHandshakeTimeout()
             if let sid = result["sessionId"] as? String, !sid.isEmpty {
                 sessionID = sid
+                let catalog = ACPDiscovery.parseSessionCapabilities(from: result)
+                if !defaultModelID.isEmpty, defaultModelID != catalog.currentModelID {
+                    armHandshakeTimeout(stage: "set_model")
+                    if catalog.mechanism == .setConfigOption
+                        || (!catalog.availableModels.isEmpty
+                            && !catalog.availableModels.contains(where: { $0.id == defaultModelID })
+                            && catalog.configOptionID != nil) {
+                        sendRequest(method: "session/set_config_option", params: [
+                            "sessionId": sid,
+                            "configId": catalog.configOptionID ?? "model",
+                            "value": defaultModelID
+                        ])
+                    } else {
+                        sendRequest(method: "session/set_model", params: [
+                            "sessionId": sid,
+                            "modelId": defaultModelID
+                        ])
+                    }
+                    return
+                }
                 state = .idle
+                lastIdleAt = Date()
                 resolveReadyCallbacks(.success(sid))
             } else {
                 resolveReadyCallbacks(.failure(AgentCollaborationError(
@@ -716,14 +1218,22 @@ private final class HeadlessACPSession: @unchecked Sendable {
                 terminate()
             }
 
+        case "session/set_model", "session/set_config_option":
+            cancelHandshakeTimeout()
+            state = .idle
+            lastIdleAt = Date()
+            if let sid = sessionID {
+                resolveReadyCallbacks(.success(sid))
+            }
+
         case "session/prompt":
             let finishedID = activeDispatchID
             activeDispatchID = nil
             activeTaskID = nil
+            pendingInteractivePermission = nil
             state = .idle
-            if let finishedID {
-                onTurnFinished?(finishedID, nil)
-            }
+            lastIdleAt = Date()
+            onTurnFinished?(finishedID, nil)
 
         default:
             break
@@ -731,17 +1241,81 @@ private final class HeadlessACPSession: @unchecked Sendable {
     }
 
     private func handleSessionUpdate(params: [String: Any]) {
-        guard let dispatchID = activeDispatchID else { return }
         let update = (params["update"] as? [String: Any]) ?? params
         let kind = (update["sessionUpdate"] as? String) ?? ""
-        guard kind == "tool_call" || kind == "tool_call_update" else { return }
 
-        let title = ((update["title"] as? String) ?? (update["name"] as? String) ?? "工具调用")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let status = ((update["status"] as? String) ?? (kind == "tool_call" ? "in_progress" : "completed"))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let summary = status.isEmpty ? title : "\(title) (\(status))"
-        onToolActivity?(dispatchID, summary)
+        if let dispatchID = activeDispatchID {
+            let isStreamingChunk = (kind == "agent_message_chunk" || kind == "agent_thought_chunk")
+            onStreamActivity?(dispatchID, isStreamingChunk)
+        }
+
+        switch kind {
+        case "agent_message_chunk":
+            if let text = ACPContentParser.extractContentText(from: update["content"]) {
+                onMessageChunk?(text)
+            }
+
+        case "agent_thought_chunk":
+            if let text = ACPContentParser.extractContentText(from: update["content"]) {
+                onThoughtChunk?(text)
+            }
+
+        case "tool_call", "tool_call_update":
+            let callID = (update["toolCallId"] as? String)
+                ?? (update["id"] as? String)
+                ?? UUID().uuidString
+            let rawTitle = ((update["title"] as? String) ?? (update["name"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawDetail = ACPContentParser.extractToolDetail(from: update)
+            let prev = toolMetaByCallID[callID]
+
+            let title: String
+            if !rawTitle.isEmpty {
+                title = rawTitle
+            } else if let cachedTitle = prev?.title, !cachedTitle.isEmpty {
+                title = cachedTitle
+            } else {
+                title = "工具调用"
+            }
+
+            let inputDetail: String
+            if kind == "tool_call", !rawDetail.isEmpty {
+                inputDetail = rawDetail
+            } else if let prevInput = prev?.inputDetail, !prevInput.isEmpty {
+                inputDetail = prevInput
+            } else if (update["rawInput"] != nil || update["arguments"] != nil), !rawDetail.isEmpty {
+                inputDetail = rawDetail
+            } else {
+                inputDetail = ""
+            }
+
+            if toolMetaByCallID.count > 500 { toolMetaByCallID.removeAll() }
+            toolMetaByCallID[callID] = (title: title == "工具调用" ? "" : title, inputDetail: inputDetail)
+
+            let status = ((update["status"] as? String) ?? (kind == "tool_call" ? "in_progress" : "completed"))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = rawDetail.isEmpty ? inputDetail : rawDetail
+            onToolCallUpdate?(callID, title, status, detail)
+            if let dispatchID = activeDispatchID {
+                let displayTitle: String
+                if title != "工具调用", !title.contains(" "), !inputDetail.isEmpty,
+                   let firstLine = inputDetail
+                       .split(whereSeparator: \.isNewline)
+                       .map({ $0.trimmingCharacters(in: .whitespaces) })
+                       .first(where: { !$0.isEmpty }) {
+                    let clipped = firstLine.count > 72 ? String(firstLine.prefix(72)) + "…" : firstLine
+                    displayTitle = "\(title): \(clipped)"
+                } else {
+                    displayTitle = title
+                }
+                let summary = status.isEmpty ? displayTitle : "\(displayTitle) (\(status))"
+                appendExecutionLog("🔧 \(summary)")
+                onToolActivity?(dispatchID, summary, currentExecutionLog(), lastStderrSnippet)
+            }
+
+        default:
+            break
+        }
     }
 
     private func handleAgentRequest(method: String, id: ACPJSONRPCID, params: [String: Any]) {
@@ -771,6 +1345,13 @@ private final class HeadlessACPSession: @unchecked Sendable {
             )
             switch decision {
             case .allow(let optionID):
+                let permTitle = ((toolCall["title"] as? String) ?? (toolCall["name"] as? String) ?? "权限请求")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                appendExecutionLog("✓ 自动放行权限：\(permTitle) [\(activePermissionPolicy.rawValue)]")
+                if let dispatchID = activeDispatchID {
+                    onStreamActivity?(dispatchID, false)
+                    onToolActivity?(dispatchID, nil, currentExecutionLog(), lastStderrSnippet)
+                }
                 writeJSON([
                     "jsonrpc": "2.0",
                     "id": id.jsonValue,
@@ -782,6 +1363,26 @@ private final class HeadlessACPSession: @unchecked Sendable {
                     ]
                 ])
             case .block(let reason):
+                let permTitle = ((toolCall["title"] as? String) ?? (toolCall["name"] as? String) ?? "请求执行操作")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let permDetail = ACPContentParser.extractToolDetail(from: toolCall)
+                let permReq = ACPPermissionRequest(
+                    rawRequestID: id,
+                    title: permTitle,
+                    detail: permDetail.isEmpty ? reason : "\(permDetail)\n(\(reason))",
+                    options: options
+                )
+                if let handler = onInteractivePermissionRequest,
+                   handler(activeDispatchID, permReq, reason) {
+                    // 交由 `ACPWorkspaceView` 的权限审批卡片承接，等待用户点击允许/拒绝，同时把等待原因实时落库避免静默黑盒
+                    pendingInteractivePermission = (requestID: id, dispatchID: activeDispatchID, reason: reason, options: options)
+                    appendExecutionLog("🟠 等待人工审批：\(permTitle)（\(reason)）")
+                    if let dispatchID = activeDispatchID {
+                        onToolActivity?(dispatchID, "🟠 待审批：\(permTitle)", currentExecutionLog(), lastStderrSnippet)
+                    }
+                    return
+                }
+                appendExecutionLog("⛔ 权限拦截：\(permTitle)（\(reason)）")
                 writeJSON([
                     "jsonrpc": "2.0",
                     "id": id.jsonValue,
@@ -798,6 +1399,9 @@ private final class HeadlessACPSession: @unchecked Sendable {
             }
 
         case "fs/read_text_file":
+            if let dispatchID = activeDispatchID {
+                onStreamActivity?(dispatchID, false)
+            }
             let path = (params["path"] as? String) ?? ""
             let cwd = rawCWD
             let activeProc = process
@@ -841,6 +1445,9 @@ private final class HeadlessACPSession: @unchecked Sendable {
                 }
                 return
             }
+            if let dispatchID = activeDispatchID {
+                onStreamActivity?(dispatchID, false)
+            }
             fileIOQueue.async { [weak self] in
                 let result = ACPWorkspaceFileAccess.writeTextFile(path: path, content: content, workingDirectory: cwd)
                 self?.runnerQueue.async { [weak self] in
@@ -879,14 +1486,62 @@ struct HeadlessResourceUsage: Equatable, Sendable {
     var cpuPercent: Double
 }
 
+/// 后台派发的 ACP 会话向 `ACPWorkspaceView` 实时同步的流式事件（Sendable，可在任意线程回调后切主线程更新 UI）。
+enum HeadlessACPStreamEvent: Sendable {
+    case sessionReady(
+        tabID: String,
+        agentID: String,
+        agentDisplayName: String,
+        commandPath: String,
+        arguments: [String],
+        role: String,
+        projectName: String,
+        taskID: String,
+        taskTitle: String,
+        cwd: String,
+        childPID: pid_t?,
+        acpSessionID: String,
+        supportsHTTPMCP: Bool
+    )
+    case turnStarted(tabID: String, dispatchID: String?, prompt: String, taskTitle: String)
+    case messageChunk(tabID: String, text: String)
+    case thoughtChunk(tabID: String, text: String)
+    case toolCall(tabID: String, id: String, title: String, status: String, detail: String)
+    case permissionRequested(tabID: String, dispatchID: String?, request: ACPPermissionRequest, reason: String)
+    case turnFinished(tabID: String, dispatchID: String?, error: String?)
+    case sessionExited(tabID: String, status: Int32, stderr: String)
+}
+
 final class HeadlessACPRunner: @unchecked Sendable {
     private struct ActiveDispatchContext {
         let prepared: PreparedTaskDispatch
         let session: HeadlessACPSession
-        var timeoutWork: DispatchWorkItem?
+        let idleTimeoutSeconds: TimeInterval
+        let maxDurationSeconds: TimeInterval
+        let startedUptime: TimeInterval
+        var lastActivityUptime: TimeInterval
+        var lastHeartbeatPersistedUptime: TimeInterval
+        var idleWatchdogWork: DispatchWorkItem?
+        var maxDurationWork: DispatchWorkItem?
+        var approvalTimeoutWork: DispatchWorkItem?
         var cancelWork: DispatchWorkItem?
         var cancelledByUser: Bool = false
         var blockedByPermission: Bool = false
+
+        mutating func cancelWatchdogTimers() {
+            idleWatchdogWork?.cancel()
+            idleWatchdogWork = nil
+            maxDurationWork?.cancel()
+            maxDurationWork = nil
+            approvalTimeoutWork?.cancel()
+            approvalTimeoutWork = nil
+        }
+
+        mutating func cancelAllTimers() {
+            cancelWatchdogTimers()
+            cancelWork?.cancel()
+            cancelWork = nil
+        }
     }
 
     let mailStore: AgentMailStore
@@ -895,17 +1550,41 @@ final class HeadlessACPRunner: @unchecked Sendable {
     private let directoryExists: @Sendable (String) -> Bool
     private let handshakeTimeoutSeconds: TimeInterval
     private let cancelGraceSeconds: TimeInterval
-    /// 测试用：若非 nil，用此秒数覆盖 `request.timeoutSeconds` 以便快速验证超时兜底。
+    /// 空闲会话最大存活时长（秒，默认 1800 秒；`<= 0` 表示不自动回收）。
+    private let idleSessionTTLSeconds: TimeInterval
+    /// 测试用：若非 nil，用此秒数覆盖 `request.timeoutSeconds`（无活性静默超时）以便快速验证超时兜底。
     private let timeoutOverrideSeconds: TimeInterval?
+    /// 测试用：若非 nil，用此秒数覆盖 `request.maxDurationSeconds`（总运行时长硬上限）。
+    private let maxDurationOverrideSeconds: TimeInterval?
+    /// 前台 `ACPWorkspaceView` 展示交互式权限卡片时的最长等待秒数（默认 60 秒；超时未点自动取消并转 `needs_human`）。
+    private let interactiveApprovalTimeoutSeconds: TimeInterval
+    /// 持续收到流式思考/回复 chunk 时刷新 `task_dispatches.updated_at` 的节流间隔（默认 15 秒）。
+    private let heartbeatPersistIntervalSeconds: TimeInterval
+    /// 单调时钟读取器（默认 `ProcessInfo.processInfo.systemUptime`，支持测试注入）。
+    private let nowProvider: @Sendable () -> TimeInterval
 
     private let runnerQueue = DispatchQueue(label: "com.stagebar.headless.acp.runner", qos: .userInitiated)
     private let fileIOQueue = DispatchQueue(label: "com.stagebar.headless.acp.fileio", qos: .userInitiated)
     private let statsLock = NSLock()
 
+    /// 由 `StageStore` 注入：实时将后台派发 ACP 会话挂载并流式同步到 `ACPWorkspaceView`。
+    var onStreamEvent: (@Sendable (HeadlessACPStreamEvent) -> Void)?
+    /// 实时判断当前是否可在前台 `ACPWorkspaceView` 展示交互审批卡片（后台无窗口时返回 `false`，立即取消并秒转 `needs_human`）。
+    /// 未设置时回退读取 `enableInteractivePermissionBridge` 以兼容既有调用。
+    var canPresentInteractivePermission: (@Sendable () -> Bool)?
+    /// 兼容旧开关：当未注入 `canPresentInteractivePermission` 时作为后备布尔值。
+    var enableInteractivePermissionBridge: Bool = false
+
     /// 按 `(project_id, role, agent_id)` 维护会话池，同一 key 下可并行多个会话（`multi_session`）。
     private var sessionPool: [HeadlessSessionKey: [HeadlessACPSession]] = [:]
+    /// 处于握手阶段（`initialize` / `session/new`）的派发：`dispatch_id → HeadlessACPSession`。
+    private var connectingDispatches: [String: HeadlessACPSession] = [:]
+    /// 在握手阶段已被 `cancel_dispatch` 取消的 `dispatch_id`，防止握手完成后仍启动回合。
+    private var cancelledConnectingIDs: Set<String> = []
     /// 当前运行中的派发：`dispatch_id → ActiveDispatchContext`。
     private var activeDispatches: [String: ActiveDispatchContext] = [:]
+    /// 空闲会话定期回收定时器（仅在 `sessionPool` 非空且 `idleSessionTTLSeconds > 0` 时启用）。
+    private var idleReapTimer: DispatchSourceTimer?
     /// 最新进程树采样：`pid → (memoryBytes, cpuPercent)`。
     private var resourceByPID: [pid_t: HeadlessResourceUsage] = [:]
     /// 供 `activeChildPIDs()` 线程安全读取的存活 PID 快照。
@@ -923,7 +1602,12 @@ final class HeadlessACPRunner: @unchecked Sendable {
         },
         handshakeTimeoutSeconds: TimeInterval = 15,
         cancelGraceSeconds: TimeInterval = 2.5,
-        timeoutOverrideSeconds: TimeInterval? = nil
+        idleSessionTTLSeconds: TimeInterval = 1800,
+        timeoutOverrideSeconds: TimeInterval? = nil,
+        maxDurationOverrideSeconds: TimeInterval? = nil,
+        interactiveApprovalTimeoutSeconds: TimeInterval = 60,
+        heartbeatPersistIntervalSeconds: TimeInterval = 15,
+        nowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.mailStore = mailStore
         self.mcpServersProvider = mcpServersProvider
@@ -931,7 +1615,12 @@ final class HeadlessACPRunner: @unchecked Sendable {
         self.directoryExists = directoryExists
         self.handshakeTimeoutSeconds = handshakeTimeoutSeconds
         self.cancelGraceSeconds = cancelGraceSeconds
+        self.idleSessionTTLSeconds = idleSessionTTLSeconds
         self.timeoutOverrideSeconds = timeoutOverrideSeconds
+        self.maxDurationOverrideSeconds = maxDurationOverrideSeconds
+        self.interactiveApprovalTimeoutSeconds = interactiveApprovalTimeoutSeconds
+        self.heartbeatPersistIntervalSeconds = heartbeatPersistIntervalSeconds
+        self.nowProvider = nowProvider
     }
 
     deinit {
@@ -992,12 +1681,116 @@ final class HeadlessACPRunner: @unchecked Sendable {
         return resourceByPID[pid]
     }
 
+    /// 当前会话池中仍被跟踪的会话数量（供测试与诊断使用）。
+    func activeSessionCount() -> Int {
+        runnerQueue.sync {
+            sessionPool.values.reduce(0) { $0 + $1.count }
+        }
+    }
+
+    /// 立即执行一次空闲会话 TTL 回收（供测试确定性触发）。
+    func reapIdleSessionsNow() {
+        runnerQueue.sync {
+            reapIdleSessionsLocked(now: Date())
+        }
+    }
+
+    /// 当用户在偏好设置切换全局或单个 Agent 的 ACP 权限策略时，实时同步给匹配的存活无头会话，立即放行正挂起的审批。
+    func applyPermissionPolicy(
+        _ policy: HeadlessPermissionPolicy,
+        forAgentID targetAgentID: String? = nil,
+        excludingAgentIDs: Set<String> = []
+    ) {
+        runnerQueue.async { [weak self] in
+            guard let self else { return }
+            for (key, list) in self.sessionPool {
+                if let targetAgentID, key.agentID != targetAgentID { continue }
+                if excludingAgentIDs.contains(key.agentID) { continue }
+                for session in list {
+                    session.applyLivePermissionPolicy(policy)
+                }
+            }
+        }
+    }
+
+    /// 供 `ACPWorkspaceView` 在已挂载的派发会话标签里向同一存活 ACP 子进程补发后续指令。
+    func sendInteractiveFollowUp(tabID: String, prompt: String) {
+        runnerQueue.async { [weak self] in
+            guard let self, let session = self.findSessionLocked(id: tabID) else { return }
+            _ = session.beginFollowUpPrompt(prompt)
+        }
+    }
+
+    /// 供 `ACPWorkspaceView` 点击「停止」时取消该派发会话当前回合。
+    func cancelInteractiveSession(tabID: String) {
+        runnerQueue.async { [weak self] in
+            guard let self, let session = self.findSessionLocked(id: tabID) else { return }
+            if let dispatchID = session.activeDispatchID, let ctx = self.activeDispatches[dispatchID] {
+                self.cancelLocked(
+                    TaskCancelDispatchRequest(
+                        project: ctx.prepared.project.id,
+                        taskID: ctx.prepared.task.taskID,
+                        dispatchID: dispatchID,
+                        reason: "用户在 ACP 工作区手动停止"
+                    )
+                ) { _ in }
+            } else {
+                session.sendCancelNotification()
+            }
+        }
+    }
+
+    /// 供 `ACPWorkspaceView` 的 `permissionCard` 点击「允许一次」/「拒绝」后把审批结果发回子进程。
+    func respondToInteractivePermission(tabID: String, optionID: String?) {
+        runnerQueue.async { [weak self] in
+            guard let self, let session = self.findSessionLocked(id: tabID) else { return }
+            session.resolveInteractivePermission(optionID: optionID)
+        }
+    }
+
+    /// 供 `ACPWorkspaceView` 手动关闭/断开一个派发会话标签。
+    func disconnectInteractiveSession(tabID: String) {
+        runnerQueue.async { [weak self] in
+            guard let self, let session = self.findSessionLocked(id: tabID) else { return }
+            if let dispatchID = session.activeDispatchID, var ctx = self.activeDispatches.removeValue(forKey: dispatchID) {
+                ctx.cancelAllTimers()
+                _ = try? self.mailStore.finishTaskDispatch(
+                    dispatchID: dispatchID,
+                    status: .cancelled,
+                    errorMessage: "用户在 ACP 工作区手动断开会话"
+                )
+            }
+            session.terminate()
+            self.removeSessionLocked(session)
+            self.onStreamEvent?(.sessionExited(tabID: tabID, status: 0, stderr: ""))
+        }
+    }
+
+    private func findSessionLocked(id: String) -> HeadlessACPSession? {
+        for (_, list) in sessionPool {
+            if let found = list.first(where: { $0.id == id }) {
+                return found
+            }
+        }
+        return nil
+    }
+
     /// 应用退出或测试结束时同步终止所有后台 ACP 子进程。
     func shutdownAll() {
         runnerQueue.sync {
-            for (_, ctx) in activeDispatches {
-                ctx.timeoutWork?.cancel()
-                ctx.cancelWork?.cancel()
+            idleReapTimer?.cancel()
+            idleReapTimer = nil
+            for (dispatchID, _) in connectingDispatches {
+                cancelledConnectingIDs.insert(dispatchID)
+                _ = try? mailStore.finishTaskDispatch(
+                    dispatchID: dispatchID,
+                    status: .cancelled,
+                    errorMessage: "StageBar 退出，握手中的无头会话已终止"
+                )
+            }
+            connectingDispatches.removeAll()
+            for (_, var ctx) in activeDispatches {
+                ctx.cancelAllTimers()
                 _ = try? mailStore.finishTaskDispatch(
                     dispatchID: ctx.prepared.dispatch.dispatchID,
                     status: .cancelled,
@@ -1011,6 +1804,7 @@ final class HeadlessACPRunner: @unchecked Sendable {
                 }
             }
             sessionPool.removeAll()
+            cancelledConnectingIDs.removeAll()
             refreshPIDSnapshotLocked()
         }
     }
@@ -1088,6 +1882,7 @@ final class HeadlessACPRunner: @unchecked Sendable {
             cwd: prepared.dispatch.cwd,
             canonicalCWD: canonicalCWD,
             launchSpec: launchSpec,
+            defaultModelID: prepared.agent.modelID,
             mcpServersProvider: mcpServersProvider,
             runnerQueue: runnerQueue,
             fileIOQueue: fileIOQueue,
@@ -1095,10 +1890,22 @@ final class HeadlessACPRunner: @unchecked Sendable {
         )
         wireSessionCallbacksLocked(session)
         sessionPool[key, default: []].append(session)
+        connectingDispatches[dispatchID] = session
+        syncIdleReapTimerLocked()
 
         session.start { [weak self, weak session] result in
             guard let self, let session else {
                 completion(.failure(AgentCollaborationError(code: "agent_unavailable", message: "无头会话已释放")))
+                return
+            }
+            self.connectingDispatches.removeValue(forKey: dispatchID)
+            if self.cancelledConnectingIDs.remove(dispatchID) != nil {
+                session.terminate()
+                self.removeSessionLocked(session)
+                completion(.failure(AgentCollaborationError(
+                    code: "dispatch_cancelled",
+                    message: "任务派发在握手阶段已被取消"
+                )))
                 return
             }
             self.refreshPIDSnapshotLocked()
@@ -1139,26 +1946,61 @@ final class HeadlessACPRunner: @unchecked Sendable {
             childPID: session.childPID
         )
 
-        let timeoutSecs = timeoutOverrideSeconds ?? TimeInterval(prepared.dispatch.timeoutSeconds)
-        let timeoutWork = DispatchWorkItem { [weak self] in
-            self?.handleDispatchTimeoutLocked(dispatchID: dispatchID)
-        }
-        runnerQueue.asyncAfter(deadline: .now() + timeoutSecs, execute: timeoutWork)
+        let now = nowProvider()
+        let idleSecs = timeoutOverrideSeconds ?? TimeInterval(prepared.dispatch.timeoutSeconds)
+        let maxDurSecs = maxDurationOverrideSeconds ?? TimeInterval(prepared.maxDurationSeconds)
 
-        activeDispatches[dispatchID] = ActiveDispatchContext(
+        var ctx = ActiveDispatchContext(
             prepared: prepared,
             session: session,
-            timeoutWork: timeoutWork
+            idleTimeoutSeconds: idleSecs,
+            maxDurationSeconds: maxDurSecs,
+            startedUptime: now,
+            lastActivityUptime: now,
+            lastHeartbeatPersistedUptime: now
         )
+        if idleSecs > 0 {
+            ctx.idleWatchdogWork = makeIdleWatchdogWork(dispatchID: dispatchID, delay: idleSecs)
+        }
+        if maxDurSecs > 0 {
+            let maxWork = DispatchWorkItem { [weak self] in
+                self?.handleDispatchTimeoutLocked(dispatchID: dispatchID, isMaxDuration: true)
+            }
+            ctx.maxDurationWork = maxWork
+            runnerQueue.asyncAfter(deadline: .now() + maxDurSecs, execute: maxWork)
+        }
+        activeDispatches[dispatchID] = ctx
         refreshPIDSnapshotLocked()
 
         let prompt = HeadlessPromptComposer.compose(prepared: prepared)
+        onStreamEvent?(.sessionReady(
+            tabID: session.id,
+            agentID: prepared.agent.agentID,
+            agentDisplayName: prepared.agent.displayName,
+            commandPath: session.launchSpec.executablePath,
+            arguments: session.launchSpec.arguments,
+            role: prepared.dispatch.role,
+            projectName: prepared.project.displayName,
+            taskID: prepared.task.taskID,
+            taskTitle: prepared.task.title,
+            cwd: prepared.dispatch.cwd,
+            childPID: session.childPID,
+            acpSessionID: sessionID,
+            supportsHTTPMCP: session.supportsHTTPMCP
+        ))
+        onStreamEvent?(.turnStarted(
+            tabID: session.id,
+            dispatchID: dispatchID,
+            prompt: prompt,
+            taskTitle: prepared.task.title
+        ))
         session.beginTurn(
             dispatchID: dispatchID,
             taskID: prepared.task.taskID,
             prompt: prompt,
             permissionPolicy: prepared.dispatch.permissionPolicy,
-            rolePermissionMode: prepared.roleRecord.permissionMode
+            rolePermissionMode: prepared.roleRecord.permissionMode,
+            reused: reused
         )
 
         let result = TaskDispatchResult(
@@ -1194,10 +2036,14 @@ final class HeadlessACPRunner: @unchecked Sendable {
         let reason = request.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalReason = reason.isEmpty ? "已通过 cancel_dispatch 取消" : String(reason.prefix(TaskDispatchLimits.reasonLength))
 
-        if var ctx = activeDispatches[running.dispatchID] {
+        if let connectingSession = connectingDispatches.removeValue(forKey: running.dispatchID) {
+            // 握手阶段收到取消：先标记再立即终止，确保握手回调绝不启动 session/prompt 回合
+            cancelledConnectingIDs.insert(running.dispatchID)
+            connectingSession.terminate()
+            removeSessionLocked(connectingSession)
+        } else if var ctx = activeDispatches[running.dispatchID] {
             ctx.cancelledByUser = true
-            ctx.timeoutWork?.cancel()
-            ctx.timeoutWork = nil
+            ctx.cancelWatchdogTimers()
             ctx.session.sendCancelNotification()
 
             // 若子进程未在宽限期内响应 session/cancel，强杀并移除会话
@@ -1238,47 +2084,114 @@ final class HeadlessACPRunner: @unchecked Sendable {
     // MARK: - 会话回调（回合结束 / 权限拦截 / 崩溃 / 超时 / 活动流）
 
     private func wireSessionCallbacksLocked(_ session: HeadlessACPSession) {
-        session.onToolActivity = { [weak self] dispatchID, summary in
+        let tabID = session.id
+
+        session.onMessageChunk = { [weak self] text in
+            self?.onStreamEvent?(.messageChunk(tabID: tabID, text: text))
+        }
+
+        session.onThoughtChunk = { [weak self] text in
+            self?.onStreamEvent?(.thoughtChunk(tabID: tabID, text: text))
+        }
+
+        session.onToolCallUpdate = { [weak self] id, title, status, detail in
+            self?.onStreamEvent?(.toolCall(tabID: tabID, id: id, title: title, status: status, detail: detail))
+        }
+
+        session.onStreamActivity = { [weak self] dispatchID, isStreamingChunk in
+            guard let self, var ctx = self.activeDispatches[dispatchID] else { return }
+            let now = self.nowProvider()
+            ctx.lastActivityUptime = now
+            let shouldPersistHeartbeat = isStreamingChunk
+                && self.heartbeatPersistIntervalSeconds > 0
+                && (now - ctx.lastHeartbeatPersistedUptime >= self.heartbeatPersistIntervalSeconds)
+            if shouldPersistHeartbeat || !isStreamingChunk {
+                ctx.lastHeartbeatPersistedUptime = now
+            }
+            self.activeDispatches[dispatchID] = ctx
+            if shouldPersistHeartbeat {
+                _ = try? self.mailStore.touchTaskDispatchHeartbeat(
+                    dispatchID: dispatchID,
+                    fallbackSummary: "🧠 模型流式推理中..."
+                )
+            }
+        }
+
+        session.onInteractivePermissionRequest = { [weak self, weak session] dispatchID, request, reason in
+            guard let self else { return false }
+            let canPresent = self.canPresentInteractivePermission?() ?? self.enableInteractivePermissionBridge
+            guard canPresent, let stream = self.onStreamEvent else {
+                return false
+            }
+            stream(.permissionRequested(tabID: tabID, dispatchID: dispatchID, request: request, reason: reason))
+
+            if self.interactiveApprovalTimeoutSeconds > 0 {
+                let timeoutSecs = self.interactiveApprovalTimeoutSeconds
+                let displaySecs = max(1, Int(timeoutSecs.rounded()))
+                let work = DispatchWorkItem { [weak self, weak session] in
+                    guard let self, let session else { return }
+                    guard let expired = session.expireInteractivePermission(timeoutSeconds: displaySecs) else { return }
+                    self.onStreamEvent?(.turnFinished(tabID: tabID, dispatchID: expired.dispatchID, error: expired.reason))
+                    if let activeID = expired.dispatchID {
+                        self.handlePermissionBlockedLocked(dispatchID: activeID, reason: expired.reason)
+                    }
+                }
+                if let dispatchID, var ctx = self.activeDispatches[dispatchID] {
+                    ctx.approvalTimeoutWork?.cancel()
+                    ctx.approvalTimeoutWork = work
+                    self.activeDispatches[dispatchID] = ctx
+                }
+                self.runnerQueue.asyncAfter(deadline: .now() + timeoutSecs, execute: work)
+            }
+            return true
+        }
+
+        session.onInteractivePermissionResolved = { [weak self] dispatchID in
+            guard let self, let dispatchID, var ctx = self.activeDispatches[dispatchID] else { return }
+            ctx.approvalTimeoutWork?.cancel()
+            ctx.approvalTimeoutWork = nil
+            ctx.lastActivityUptime = self.nowProvider()
+            self.activeDispatches[dispatchID] = ctx
+        }
+
+        session.onToolActivity = { [weak self] dispatchID, summary, execLog, stderrTail in
             guard let self else { return }
-            _ = try? self.mailStore.updateTaskDispatchActivity(dispatchID: dispatchID, lastToolCall: summary)
+            _ = try? self.mailStore.updateTaskDispatchActivity(
+                dispatchID: dispatchID,
+                lastToolCall: summary,
+                executionLog: execLog,
+                stderrTail: stderrTail
+            )
         }
 
         session.onPermissionBlocked = { [weak self] dispatchID, reason in
-            guard let self, var ctx = self.activeDispatches[dispatchID] else { return }
-            guard !ctx.cancelledByUser, !ctx.blockedByPermission else { return }
-            ctx.blockedByPermission = true
-            ctx.timeoutWork?.cancel()
-            ctx.timeoutWork = nil
-            self.activeDispatches[dispatchID] = ctx
-            do {
-                _ = try self.mailStore.escalateTaskForBlockedPermission(
-                    projectID: ctx.prepared.project.id,
-                    taskID: ctx.prepared.task.taskID,
-                    dispatchID: dispatchID,
-                    role: ctx.prepared.dispatch.role,
-                    reason: reason
-                )
-            } catch {
-                headlessACPLogger.error("escalateTaskForBlockedPermission failed: \(error.localizedDescription)")
-            }
-            // 给子进程一个短暂机会结束当前回合；若卡住则终止该会话
-            let sess = ctx.session
-            self.runnerQueue.asyncAfter(deadline: .now() + self.cancelGraceSeconds) { [weak self, weak sess] in
-                guard let self, let sess else { return }
-                if sess.state == .running || sess.activeDispatchID == dispatchID {
-                    sess.terminate()
-                    self.removeSessionLocked(sess)
-                }
-                self.activeDispatches.removeValue(forKey: dispatchID)
-                self.refreshPIDSnapshotLocked()
-            }
+            self?.handlePermissionBlockedLocked(dispatchID: dispatchID, reason: reason)
         }
 
-        session.onTurnFinished = { [weak self] dispatchID, rpcError in
-            guard let self, let ctx = self.activeDispatches.removeValue(forKey: dispatchID) else { return }
-            ctx.timeoutWork?.cancel()
-            ctx.cancelWork?.cancel()
+        session.onTurnFinished = { [weak self, weak session] dispatchID, rpcError in
+            guard let self else { return }
+            self.onStreamEvent?(.turnFinished(tabID: tabID, dispatchID: dispatchID, error: rpcError))
+            guard let dispatchID, var ctx = self.activeDispatches.removeValue(forKey: dispatchID) else {
+                self.refreshPIDSnapshotLocked()
+                return
+            }
+            ctx.cancelAllTimers()
             defer { self.refreshPIDSnapshotLocked() }
+
+            if let session {
+                if let rpcError, !rpcError.isEmpty {
+                    session.appendExecutionLog("❌ 回合返回错误：\(rpcError)")
+                } else {
+                    session.appendExecutionLog("✅ 回合结束")
+                }
+                _ = try? self.mailStore.updateTaskDispatchActivity(
+                    dispatchID: dispatchID,
+                    lastToolCall: nil,
+                    executionLog: session.currentExecutionLog(),
+                    stderrTail: session.lastStderrSnippet,
+                    requireRunning: false
+                )
+            }
 
             if ctx.cancelledByUser || ctx.blockedByPermission {
                 return
@@ -1294,7 +2207,7 @@ final class HeadlessACPRunner: @unchecked Sendable {
                 statusIfUpdated = .completed
             }
             do {
-                _ = try self.mailStore.finalizeTaskDispatchWithFallback(
+                let escalated = try self.mailStore.finalizeTaskDispatchWithFallback(
                     projectID: ctx.prepared.project.id,
                     taskID: ctx.prepared.task.taskID,
                     dispatchID: dispatchID,
@@ -1303,6 +2216,30 @@ final class HeadlessACPRunner: @unchecked Sendable {
                     reason: reason,
                     statusIfTaskUpdated: statusIfUpdated
                 )
+                // 后台 ACP 流水线自动交棒：若本轮无报错且未熔断，且子 Agent 已把任务流转给另一个绑定 ACP 的角色（如 developer ⇄ reviewer），
+                // 自动在后台接力派发下一跳，无需人类在中间开 Timer 或手动传话；直到任务流回 owner 或进入终态/熔断再亮 Owner 红点。
+                if !escalated, (rpcError == nil || rpcError?.isEmpty == true),
+                   let nextRole = self.mailStore.nextAutoHandoffRole(
+                       projectID: ctx.prepared.project.id,
+                       taskID: ctx.prepared.task.taskID,
+                       previousRole: ctx.prepared.dispatch.role,
+                       baseVersion: ctx.prepared.dispatch.baseTaskVersion
+                   ) {
+                    let nextRequest = TaskDispatchRequest(
+                        project: ctx.prepared.project.id,
+                        taskID: ctx.prepared.task.taskID,
+                        role: nextRole,
+                        instruction: "上一阶段角色（\(ctx.prepared.dispatch.role)）已完成并流转给你，请先读取关联协作单与任务上下文，按职责执行并调用 update_task 回写结果。",
+                        reuseSession: true,
+                        timeoutSeconds: ctx.prepared.dispatch.timeoutSeconds,
+                        maxDurationSeconds: ctx.prepared.maxDurationSeconds
+                    )
+                    self.dispatch(nextRequest) { handoffResult in
+                        if case .failure(let err) = handoffResult {
+                            headlessACPLogger.error("Auto-handoff dispatch to \(nextRole, privacy: .public) failed: \(err.localizedDescription)")
+                        }
+                    }
+                }
             } catch {
                 headlessACPLogger.error("finalizeTaskDispatchWithFallback (turn finished) failed: \(error.localizedDescription)")
             }
@@ -1310,15 +2247,15 @@ final class HeadlessACPRunner: @unchecked Sendable {
 
         session.onUnexpectedExit = { [weak self, weak session] dispatchID, status, stderr in
             guard let self else { return }
+            self.onStreamEvent?(.sessionExited(tabID: tabID, status: status, stderr: stderr))
             if let session {
                 self.removeSessionLocked(session)
             }
-            guard let dispatchID, let ctx = self.activeDispatches.removeValue(forKey: dispatchID) else {
+            guard let dispatchID, var ctx = self.activeDispatches.removeValue(forKey: dispatchID) else {
                 self.refreshPIDSnapshotLocked()
                 return
             }
-            ctx.timeoutWork?.cancel()
-            ctx.cancelWork?.cancel()
+            ctx.cancelAllTimers()
             defer { self.refreshPIDSnapshotLocked() }
 
             if ctx.cancelledByUser || ctx.blockedByPermission {
@@ -1327,6 +2264,16 @@ final class HeadlessACPRunner: @unchecked Sendable {
 
             let detail = stderr.isEmpty ? "" : "：\(stderr)"
             let reason = "ACP 无头进程异常退出（exit \(status)）\(detail)"
+            if let session {
+                session.appendExecutionLog("💥 进程异常退出（exit \(status)）")
+                _ = try? self.mailStore.updateTaskDispatchActivity(
+                    dispatchID: dispatchID,
+                    lastToolCall: nil,
+                    executionLog: session.currentExecutionLog(),
+                    stderrTail: stderr,
+                    requireRunning: false
+                )
+            }
             do {
                 _ = try self.mailStore.finalizeTaskDispatchWithFallback(
                     projectID: ctx.prepared.project.id,
@@ -1343,13 +2290,133 @@ final class HeadlessACPRunner: @unchecked Sendable {
         }
     }
 
-    private func handleDispatchTimeoutLocked(dispatchID: String) {
-        guard let ctx = activeDispatches.removeValue(forKey: dispatchID) else { return }
-        ctx.cancelWork?.cancel()
+    private func makeIdleWatchdogWork(dispatchID: String, delay: TimeInterval) -> DispatchWorkItem {
+        let work = DispatchWorkItem { [weak self] in
+            self?.checkIdleWatchdogLocked(dispatchID: dispatchID)
+        }
+        runnerQueue.asyncAfter(deadline: .now() + max(0.01, delay), execute: work)
+        return work
+    }
+
+    private func checkIdleWatchdogLocked(dispatchID: String) {
+        guard var ctx = activeDispatches[dispatchID] else { return }
+        guard !ctx.cancelledByUser, !ctx.blockedByPermission, ctx.idleTimeoutSeconds > 0 else { return }
+
+        // 若当前正展示前台交互权限卡片，由独立的 `approvalTimeoutWork`（默认 60s）接管计时，不重复按无活性熔断
+        if ctx.session.pendingPermissionReason != nil {
+            ctx.idleWatchdogWork = makeIdleWatchdogWork(dispatchID: dispatchID, delay: ctx.idleTimeoutSeconds)
+            activeDispatches[dispatchID] = ctx
+            return
+        }
+
+        let now = nowProvider()
+        let elapsed = max(0, now - ctx.lastActivityUptime)
+        // 预留 5ms 时钟抖动容差：若期间有过流式输出或工具活动，则按剩余静默预算顺延下一次检查
+        if elapsed + 0.005 < ctx.idleTimeoutSeconds {
+            let remaining = max(0.02, ctx.idleTimeoutSeconds - elapsed)
+            ctx.idleWatchdogWork = makeIdleWatchdogWork(dispatchID: dispatchID, delay: remaining)
+            activeDispatches[dispatchID] = ctx
+            return
+        }
+
+        handleDispatchTimeoutLocked(dispatchID: dispatchID, isMaxDuration: false)
+    }
+
+    private func handlePermissionBlockedLocked(dispatchID: String, reason: String) {
+        guard var ctx = activeDispatches[dispatchID] else { return }
+        guard !ctx.cancelledByUser, !ctx.blockedByPermission else { return }
+        ctx.blockedByPermission = true
+        ctx.cancelWatchdogTimers()
+        activeDispatches[dispatchID] = ctx
+
+        _ = try? mailStore.updateTaskDispatchActivity(
+            dispatchID: dispatchID,
+            lastToolCall: "⛔ 权限拦截",
+            executionLog: ctx.session.currentExecutionLog(),
+            stderrTail: ctx.session.lastStderrSnippet,
+            requireRunning: false
+        )
+        do {
+            _ = try mailStore.escalateTaskForBlockedPermission(
+                projectID: ctx.prepared.project.id,
+                taskID: ctx.prepared.task.taskID,
+                dispatchID: dispatchID,
+                role: ctx.prepared.dispatch.role,
+                reason: reason
+            )
+        } catch {
+            headlessACPLogger.error("escalateTaskForBlockedPermission failed: \(error.localizedDescription)")
+        }
+
+        // 给子进程一个短暂机会响应 session/cancel 结束当前回合；若卡住则终止该会话
+        let sess = ctx.session
+        runnerQueue.asyncAfter(deadline: .now() + cancelGraceSeconds) { [weak self, weak sess] in
+            guard let self, let sess else { return }
+            if sess.state == .running || sess.activeDispatchID == dispatchID {
+                sess.terminate()
+                self.removeSessionLocked(sess)
+                self.onStreamEvent?(.sessionExited(tabID: sess.id, status: 0, stderr: ""))
+            }
+            self.activeDispatches.removeValue(forKey: dispatchID)
+            self.refreshPIDSnapshotLocked()
+        }
+    }
+
+    private func handleDispatchTimeoutLocked(dispatchID: String, isMaxDuration: Bool) {
+        guard var ctx = activeDispatches.removeValue(forKey: dispatchID) else { return }
+        ctx.cancelAllTimers()
         guard !ctx.cancelledByUser, !ctx.blockedByPermission else { return }
 
+        let limitSecs = isMaxDuration
+            ? max(1, Int(ctx.maxDurationSeconds.rounded()))
+            : max(1, Int(ctx.idleTimeoutSeconds.rounded()))
+        let pendingPermReason = ctx.session.pendingPermissionReason
+        let progressed = mailStore.hasTaskProgressedSinceDispatch(
+            projectID: ctx.prepared.project.id,
+            taskID: ctx.prepared.task.taskID,
+            baseVersion: ctx.prepared.dispatch.baseTaskVersion,
+            expectedRole: ctx.prepared.dispatch.role
+        )
+
+        // 若子 Agent 已经成功调用过 update_task 提交了任务进展（仅收尾总结文本未结束），绝不误报超时失败，仅发软取消让会话回到 idle 可继续复用。
+        if progressed && pendingPermReason == nil {
+            let note = isMaxDuration
+                ? "✓ 任务状态已提交，收尾达到总时长上限 \(limitSecs)s，温和收束并保留热会话"
+                : "✓ 任务状态已提交，收尾静默达 \(limitSecs)s，温和收束并保留热会话"
+            ctx.session.appendExecutionLog(note)
+            _ = try? mailStore.updateTaskDispatchActivity(
+                dispatchID: dispatchID,
+                lastToolCall: nil,
+                executionLog: ctx.session.currentExecutionLog(),
+                stderrTail: ctx.session.lastStderrSnippet,
+                requireRunning: false
+            )
+            ctx.session.sendCancelNotification()
+            _ = try? mailStore.finishTaskDispatch(dispatchID: dispatchID, status: .completed)
+            onStreamEvent?(.turnFinished(tabID: ctx.session.id, dispatchID: dispatchID, error: nil))
+            refreshPIDSnapshotLocked()
+            return
+        }
+
+        let reason: String
+        if let pendingPermReason, !pendingPermReason.isEmpty {
+            reason = "ACP 等待权限审批超时（超过 \(limitSecs) 秒未获处理）：\(pendingPermReason)"
+        } else if isMaxDuration {
+            reason = "ACP 无头执行总时长达到上限（超过 \(limitSecs) 秒未完成）"
+        } else {
+            reason = "ACP 无头执行无响应超时（连续 \(limitSecs) 秒无流式输出或工具活动）"
+        }
+        ctx.session.appendExecutionLog("⏱ \(reason)")
+        _ = try? mailStore.updateTaskDispatchActivity(
+            dispatchID: dispatchID,
+            lastToolCall: nil,
+            executionLog: ctx.session.currentExecutionLog(),
+            stderrTail: ctx.session.lastStderrSnippet,
+            requireRunning: false
+        )
+
         ctx.session.sendCancelNotification()
-        let reason = "ACP 无头执行超时（超过 \(ctx.prepared.dispatch.timeoutSeconds) 秒未完成）"
+        onStreamEvent?(.turnFinished(tabID: ctx.session.id, dispatchID: dispatchID, error: reason))
         do {
             _ = try mailStore.finalizeTaskDispatchWithFallback(
                 projectID: ctx.prepared.project.id,
@@ -1371,6 +2438,7 @@ final class HeadlessACPRunner: @unchecked Sendable {
             if session.state == .running || session.activeDispatchID == dispatchID {
                 session.terminate()
                 self.removeSessionLocked(session)
+                self.onStreamEvent?(.sessionExited(tabID: session.id, status: 0, stderr: ""))
             }
             self.refreshPIDSnapshotLocked()
         }
@@ -1386,6 +2454,7 @@ final class HeadlessACPRunner: @unchecked Sendable {
             }
         }
         refreshPIDSnapshotLocked()
+        syncIdleReapTimerLocked()
     }
 
     private func removeSessionLocked(_ target: HeadlessACPSession) {
@@ -1398,6 +2467,57 @@ final class HeadlessACPRunner: @unchecked Sendable {
             }
         }
         refreshPIDSnapshotLocked()
+        syncIdleReapTimerLocked()
+    }
+
+    /// 仅在 `sessionPool` 非空且启用了 TTL 时维持后台定时回收器，池为空时立即停止，避免无意义唤醒。
+    private func syncIdleReapTimerLocked() {
+        let shouldRun = idleSessionTTLSeconds > 0 && !sessionPool.isEmpty
+        if shouldRun {
+            guard idleReapTimer == nil else { return }
+            let interval = min(max(idleSessionTTLSeconds / 2, 0.1), 30)
+            let timer = DispatchSource.makeTimerSource(queue: runnerQueue)
+            timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(50))
+            timer.setEventHandler { [weak self] in
+                self?.reapIdleSessionsLocked(now: Date())
+            }
+            idleReapTimer = timer
+            timer.resume()
+        } else {
+            idleReapTimer?.cancel()
+            idleReapTimer = nil
+        }
+    }
+
+    private func reapIdleSessionsLocked(now: Date) {
+        guard idleSessionTTLSeconds > 0 else { return }
+        var reapedCount = 0
+        for (key, list) in sessionPool {
+            var kept: [HeadlessACPSession] = []
+            for session in list {
+                let isReferenced = activeDispatches.values.contains(where: { $0.session === session })
+                    || connectingDispatches.values.contains(where: { $0 === session })
+                if !isReferenced,
+                   session.state == .idle,
+                   now.timeIntervalSince(session.lastIdleAt) >= idleSessionTTLSeconds {
+                    session.terminate()
+                    onStreamEvent?(.sessionExited(tabID: session.id, status: 0, stderr: ""))
+                    reapedCount += 1
+                } else if session.state != .dead && (session.state == .connecting || session.isProcessAlive) {
+                    kept.append(session)
+                }
+            }
+            if kept.isEmpty {
+                sessionPool.removeValue(forKey: key)
+            } else {
+                sessionPool[key] = kept
+            }
+        }
+        if reapedCount > 0 {
+            headlessACPLogger.info("Reaped \(reapedCount) idle headless ACP session(s) exceeding TTL \(Int(self.idleSessionTTLSeconds))s")
+        }
+        refreshPIDSnapshotLocked()
+        syncIdleReapTimerLocked()
     }
 
     private func refreshPIDSnapshotLocked() {
@@ -1415,47 +2535,52 @@ final class HeadlessACPRunner: @unchecked Sendable {
     }
 }
 
-// MARK: - 6. 统一调度路由器（Phase 2 接 ACP，Phase 3 接 GUI）
+// MARK: - 6. 统一多态调度路由器（基于 AgentRegistry，消除通道硬编码分支）
 
 final class TaskDispatchRouter: TaskDispatchRouting, @unchecked Sendable {
-    let acpRunner: HeadlessACPRunner
-    let guiDispatcher: GUIDispatcher?
+    let registry: AgentRegistry
+    var acpRunner: HeadlessACPRunner { registry.sharedACPRunner }
 
-    init(acpRunner: HeadlessACPRunner, guiDispatcher: GUIDispatcher? = nil) {
-        self.acpRunner = acpRunner
-        self.guiDispatcher = guiDispatcher
+    init(registry: AgentRegistry) {
+        self.registry = registry
+    }
+
+    convenience init(acpRunner: HeadlessACPRunner) {
+        self.init(registry: AgentRegistry(
+            mailStore: acpRunner.mailStore,
+            sharedACPRunner: acpRunner
+        ))
     }
 
     func dispatchTask(
         _ request: TaskDispatchRequest,
         completion: @escaping @Sendable (Result<TaskDispatchResult, Error>) -> Void
     ) {
-        if let guiDispatcher,
-           acpRunner.mailStore.resolveDispatchChannel(
+        if let agentID = registry.mailStore.resolveBoundAgentID(
             project: request.project,
             taskID: request.taskID,
             role: request.role
-           ) == .gui {
-            guiDispatcher.dispatch(request, completion: completion)
+        ), let agent = registry.agent(for: agentID) {
+            agent.dispatch(request, completion: completion)
             return
         }
-        acpRunner.dispatch(request, completion: completion)
+        // 未解析到可执行 Agent（任务不存在 / 角色未分配 / 通道不支持 / Agent 已归档）时，
+        // 交由统一前置校验返回精确的结构化错误码。
+        registry.sharedACPRunner.dispatch(request, completion: completion)
     }
 
     func cancelDispatch(
         _ request: TaskCancelDispatchRequest,
         completion: @escaping @Sendable (Result<TaskCancelDispatchResult, Error>) -> Void
     ) {
-        if let guiDispatcher,
-           let running = try? acpRunner.mailStore.findRunningDispatch(
+        if let running = try? registry.mailStore.findRunningDispatch(
             project: request.project,
             taskID: request.taskID,
             dispatchID: request.dispatchID
-           ),
-           running.channelType == .gui {
-            guiDispatcher.cancel(request, completion: completion)
+        ), let agent = registry.agent(for: running.agentID) {
+            agent.cancel(request, completion: completion)
             return
         }
-        acpRunner.cancel(request, completion: completion)
+        registry.sharedACPRunner.cancel(request, completion: completion)
     }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // MARK: - 看板右栏：选中任务的详情
@@ -14,6 +15,7 @@ struct TaskBoardDetailPane: View, Equatable {
     let onOpenRawLogs: (String?) -> Void
     let onResume: (_ toStage: String?, _ maxRejections: Int?, _ maxTransitions: Int?) -> Void
     var onCancelDispatch: () -> Void = {}
+    var onOpenACPSession: (TaskDispatchRecord) -> Void = { _ in }
     let onDispatch: (MailMessage, MailDispatchMode) -> Void
 
     /// 比数据、不比回调。父视图重算（换了项目、看板显示着时 Raw Logs 的状态在后台同步）而选中的任务、节点、提示条都没变，
@@ -32,11 +34,12 @@ struct TaskBoardDetailPane: View, Equatable {
                     task: detail.task, resumeStages: resumeStages,
                     onOpenRawLogs: { onOpenRawLogs(detail.task.threadID) }, onResume: onResume
                 )
-                if let dispatch = selection.latestDispatch, dispatch.status == .running {
+                if let dispatch = selection.latestDispatch {
                     TaskBoardDispatchBanner(
                         dispatch: dispatch,
                         resource: selection.dispatchResource,
-                        onStop: onCancelDispatch
+                        onStop: onCancelDispatch,
+                        onOpenSession: { onOpenACPSession(dispatch) }
                     )
                     .padding(.horizontal, 12)
                     .padding(.bottom, 8)
@@ -48,7 +51,7 @@ struct TaskBoardDetailPane: View, Equatable {
                 }
                 TaskBoardGraphCard(graph: detail.graph, layout: selection.layout, selectedNodeID: $selectedNodeID)
                     .padding(.horizontal, 12)
-                    .padding(.top, (notice == nil && selection.latestDispatch?.status != .running) ? 10 : 0)
+                    .padding(.top, (notice == nil && selection.latestDispatch == nil) ? 10 : 0)
                 TaskBoardActivityList(detail: detail, selectedNodeID: selectedNodeID) { selectedNodeID = nil }
                 TaskBoardLogBar(
                     messages: detail.messages, isExpanded: isLogExpanded,
@@ -171,73 +174,241 @@ private struct TaskBoardDispatchBanner: View {
     let dispatch: TaskDispatchRecord
     let resource: HeadlessResourceUsage?
     let onStop: () -> Void
+    let onOpenSession: () -> Void
+
+    @State private var isTraceExpanded: Bool = false
+    @State private var didCopyTrace: Bool = false
+
+    private var isRunning: Bool { dispatch.status == .running }
+
+    private var hasTraceContent: Bool {
+        !dispatch.executionLog.isEmpty || !dispatch.stderrTail.isEmpty || !dispatch.errorMessage.isEmpty
+    }
+
+    private var tintColor: Color {
+        switch dispatch.status {
+        case .running, .queued:
+            return dispatch.lastToolCall.contains("待审批") ? Color.statusOrange : Color.statusGreen
+        case .completed:
+            return Color.statusGreen
+        case .needsHuman:
+            return Color.statusOrange
+        case .failed:
+            return Color.statusRed
+        case .cancelled:
+            return .secondary
+        }
+    }
+
+    private var statusTitle: String {
+        switch dispatch.status {
+        case .queued: return "排队中"
+        case .running:
+            return dispatch.lastToolCall.contains("待审批") ? "🟠 等待权限审批" : "无头 ACP 运行中"
+        case .completed: return "最近派发已完成"
+        case .needsHuman: return "派发中断 · 待人工"
+        case .failed: return "最近派发失败"
+        case .cancelled: return "派发已取消"
+        }
+    }
+
+    private var elapsedLabel: String? {
+        let endMs = dispatch.finishedAt ?? dispatch.updatedAt
+        guard endMs >= dispatch.startedAt else { return nil }
+        let secs = max(0, Int((endMs - dispatch.startedAt) / 1000))
+        if secs < 60 { return "\(secs)s" }
+        return "\(secs / 60)m\(secs % 60)s"
+    }
 
     var body: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(Color.statusGreen)
-                .frame(width: 7, height: 7)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text("无头 ACP 运行中")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.statusGreen)
-                    Text("·")
-                        .foregroundStyle(.secondary)
-                    Text("\(dispatch.role) (\(dispatch.agentID))")
-                        .font(.system(size: 10, design: .monospaced))
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(tintColor)
+                    .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(statusTitle)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(tintColor)
+                        Text("·")
+                            .foregroundStyle(.secondary)
+                        Text("\(dispatch.role) (\(dispatch.agentID))")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if dispatch.reusedSession {
+                            Text("热复用")
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundStyle(Color.statusGreen)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.statusGreen.opacity(0.12), in: Capsule())
+                        }
+                        if dispatch.permissionPolicy == .autoAll {
+                            Text("免审批")
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundStyle(Color.statusOrange)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.statusOrange.opacity(0.12), in: Capsule())
+                        }
+                        if let elapsedLabel {
+                            Text(elapsedLabel)
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        if isRunning, let resourceText = formattedResource {
+                            Text(resourceText)
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if !dispatch.errorMessage.isEmpty {
+                        Text(dispatch.errorMessage)
+                            .font(.system(size: 9.8))
+                            .foregroundStyle(tintColor)
+                            .lineLimit(2)
+                    } else if !dispatch.lastToolCall.isEmpty {
+                        Text("最近动作：\(dispatch.lastToolCall)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                Spacer(minLength: 4)
+
+                Button(action: onOpenSession) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text("ACP 会话")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3.5)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("在 ACP 工作台中打开此角色会话（支持查看实时消息流或审批权限）")
+
+                if hasTraceContent {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            isTraceExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: isTraceExpanded ? "chevron.up" : "list.bullet.rectangle")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text(isTraceExpanded ? "收起轨迹" : "执行轨迹")
+                                .font(.system(size: 10, weight: .medium))
+                        }
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if dispatch.reusedSession {
-                        Text("复用会话")
-                            .font(.system(size: 8.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3.5)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
                     }
-                    if let resourceText = formattedResource {
-                        Text(resourceText)
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
+                    .buttonStyle(.plain)
+                    .help("展开查看本次无头 ACP 派发的工具调用时间线与 stderr 输出")
                 }
-                if !dispatch.lastToolCall.isEmpty {
-                    Text("最近调用：\(dispatch.lastToolCall)")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+
+                if isRunning {
+                    Button(action: onStop) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text("停止")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.statusRed)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color.statusRed.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("向无头 ACP 子进程发送 session/cancel 并停止执行")
+                    .accessibilityLabel("停止无头 ACP 执行")
                 }
             }
-            Spacer(minLength: 4)
-            Button(action: onStop) {
-                HStack(spacing: 3) {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 8.5, weight: .bold))
-                    Text("停止")
-                        .font(.system(size: 10, weight: .semibold))
+
+            if isTraceExpanded && hasTraceContent {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("ACP 执行轨迹与标准错误（dispatch \(String(dispatch.dispatchID.prefix(8)))）")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(combinedTraceText, forType: .string)
+                            didCopyTrace = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                didCopyTrace = false
+                            }
+                        } label: {
+                            Text(didCopyTrace ? "已复制 ✓" : "复制日志")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(didCopyTrace ? Color.statusGreen : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    ScrollView {
+                        Text(combinedTraceText)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 150)
+                    .padding(7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.05))
+                    )
                 }
-                .foregroundStyle(Color.statusRed)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(Color.statusRed.opacity(0.14), in: Capsule())
+                .padding(.top, 2)
             }
-            .buttonStyle(.plain)
-            .help("向无头 ACP 子进程发送 session/cancel 并停止执行")
-            .accessibilityLabel("停止无头 ACP 执行")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.statusGreen.opacity(0.09))
+                .fill(tintColor.opacity(0.08))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.statusGreen.opacity(0.24), lineWidth: 1)
+                .strokeBorder(tintColor.opacity(0.24), lineWidth: 1)
         )
+        .onAppear {
+            if (dispatch.status == .needsHuman || dispatch.status == .failed) && hasTraceContent {
+                isTraceExpanded = true
+            }
+        }
+        .onChange(of: dispatch.dispatchID) { _, _ in
+            isTraceExpanded = (dispatch.status == .needsHuman || dispatch.status == .failed) && hasTraceContent
+        }
+    }
+
+    private var combinedTraceText: String {
+        var blocks: [String] = []
+        if !dispatch.errorMessage.isEmpty {
+            blocks.append("【异常/中断原因】\n\(dispatch.errorMessage)")
+        }
+        if !dispatch.executionLog.isEmpty {
+            blocks.append("【工具调用与事件轨迹】\n\(dispatch.executionLog)")
+        }
+        if !dispatch.stderrTail.isEmpty {
+            blocks.append("【stderr 输出尾部】\n\(dispatch.stderrTail)")
+        }
+        if blocks.isEmpty && !dispatch.lastToolCall.isEmpty {
+            blocks.append("最近动作：\(dispatch.lastToolCall)")
+        }
+        return blocks.joined(separator: "\n\n")
     }
 
     private var formattedResource: String? {

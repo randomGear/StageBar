@@ -35,10 +35,54 @@ struct TaskBoardSidebarColumn: View {
     let activeProjectID: String?
     let onSelectProject: (String) -> Void
     let agents: [AgentRecord]
+    var verifyingAgentIDs: Set<String> = []
+    var verificationReports: [String: AgentConnectivityReport] = [:]
+    var existingRolesProvider: ((String) -> [ProjectRoleRecord])? = nil
+    var onSaveRole: ((String, ProjectRoleInput) throws -> Void)? = nil
+    var onVerifyAgent: ((String) -> Void)? = nil
+    var onVerifyAllAgents: (() -> Void)? = nil
+    /// 打开全局 Agent Pool 管理弹窗；传入 `agentID` 时直接定位到该条目。
+    var onManageAgentPool: ((String?) -> Void)? = nil
+
+    @State private var showingRoleEditor = false
+
+    private var activeProject: MailProjectSummary? {
+        guard let activeProjectID else { return nil }
+        return projects.first(where: { $0.id == activeProjectID })
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            TaskBoardSectionHeader(title: "PROJECTS")
+            HStack(spacing: 4) {
+                TaskBoardSectionHeader(title: "PROJECTS")
+                if let activeProject, onSaveRole != nil {
+                    Button {
+                        showingRoleEditor = true
+                    } label: {
+                        Label("角色", systemImage: "person.badge.plus")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 10)
+                    .help("管理项目「\(activeProject.project.displayName)」的角色与 Agent Pool 分配")
+                    .popover(isPresented: $showingRoleEditor, arrowEdge: .trailing) {
+                        ProjectRoleEditorPopover(
+                            projectID: activeProject.id,
+                            projectName: activeProject.project.displayName,
+                            agents: agents,
+                            existingRoles: existingRolesProvider?(activeProject.id) ?? [],
+                            onSave: { input in
+                                try onSaveRole?(activeProject.id, input)
+                            },
+                            onClose: { showingRoleEditor = false }
+                        )
+                    }
+                }
+            }
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 2) {
                     ForEach(projects) { project in
@@ -57,11 +101,52 @@ struct TaskBoardSidebarColumn: View {
                 .padding(.horizontal, 8)
             }
             .frame(maxHeight: .infinity)
-            TaskBoardSectionHeader(title: "AGENT POOL")
+            HStack(spacing: 4) {
+                TaskBoardSectionHeader(title: "AGENT POOL")
+                if let onManageAgentPool {
+                    Button {
+                        onManageAgentPool(nil)
+                    } label: {
+                        Label("管理", systemImage: "slider.horizontal.3")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("管理全局 Agent Pool（新增自定义 Agent、设置 model_id、归档与自检）")
+                }
+                if let onVerifyAllAgents, !agents.isEmpty {
+                    Button {
+                        onVerifyAllAgents()
+                    } label: {
+                        if !verifyingAgentIDs.isEmpty {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Label("自检", systemImage: "checkmark.shield")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 10)
+                    .disabled(!verifyingAgentIDs.isEmpty)
+                    .help("对全局 Agent Pool 执行只读连通性与能力自检（不抢前台焦点）")
+                } else if onManageAgentPool != nil {
+                    Spacer().frame(width: 8)
+                }
+            }
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 2) {
                     ForEach(agents) { agent in
-                        TaskBoardAgentRow(agent: agent)
+                        TaskBoardAgentRow(
+                            agent: agent,
+                            report: verificationReports[agent.agentID],
+                            isVerifying: verifyingAgentIDs.contains(agent.agentID),
+                            onVerify: onVerifyAgent.map { verify in { verify(agent.agentID) } },
+                            onEdit: onManageAgentPool.map { manage in { manage(agent.agentID) } }
+                        )
                     }
                     if agents.isEmpty {
                         Text("Agent 池是空的")
@@ -130,33 +215,82 @@ struct TaskBoardProjectRow: View {
     }
 }
 
-/// Agent 池的一行：状态灯 + 名字 + 通道 + 状态。
+/// Agent 池的一行：状态灯 + 名字 + 已验证勾标 + 通道 + 状态；点击展开连通性自检详情弹窗。
 struct TaskBoardAgentRow: View {
     let agent: AgentRecord
+    var report: AgentConnectivityReport? = nil
+    var isVerifying: Bool = false
+    var onVerify: (() -> Void)? = nil
+    var onEdit: (() -> Void)? = nil
+
+    @State private var showingPopover = false
 
     var body: some View {
-        HStack(spacing: 7) {
-            Circle()
-                .fill(Self.lightColor(agent.status))
-                .frame(width: 7, height: 7)
-            Text(agent.displayName)
-                .font(.system(size: 11))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer(minLength: 4)
-            Text(agent.channelType.rawValue.uppercased())
-                .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.secondary)
-            Text(agent.status.rawValue)
-                .font(.system(size: 9, design: .monospaced))
-                .foregroundStyle(Self.textColor(agent.status))
-                .frame(width: 44, alignment: .trailing)
+        Button {
+            showingPopover.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Self.lightColor(agent.status))
+                    .frame(width: 7, height: 7)
+                Text(agent.displayName)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if isVerifying {
+                    ProgressView().controlSize(.mini).scaleEffect(0.75)
+                } else if agent.isConnectivityVerified {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(Color.statusGreen)
+                }
+                Spacer(minLength: 4)
+                Text(agent.channelType.rawValue.uppercased())
+                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text(agent.status.rawValue)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(Self.textColor(agent.status))
+                    .frame(width: 40, alignment: .trailing)
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 22)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 6)
-        .frame(height: 22)
+        .buttonStyle(.plain)
+        .help(helpSummary)
+        .popover(isPresented: $showingPopover, arrowEdge: .trailing) {
+            AgentVerificationPopover(
+                agent: agent,
+                report: report,
+                isVerifying: isVerifying,
+                onVerify: { onVerify?() },
+                onEdit: onEdit.map { edit in
+                    {
+                        showingPopover = false
+                        edit()
+                    }
+                }
+            )
+        }
+        .contextMenu {
+            if let onVerify {
+                Button("立即验证连通性", action: onVerify)
+            }
+            if let onEdit {
+                Button("编辑 / 管理 Agent…", action: onEdit)
+            }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(agent.displayName)，\(agent.channelType.rawValue)，\(agent.status.rawValue)")
+    }
+
+    private var helpSummary: String {
+        if !agent.verificationSummary.isEmpty {
+            return "\(agent.displayName)：\(agent.verificationSummary)（点击查看能力与自检详情）"
+        }
+        return "\(agent.displayName)（点击查看并执行连通性自检）"
     }
 
     static func lightColor(_ status: AgentPoolStatus) -> Color {

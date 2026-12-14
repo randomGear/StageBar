@@ -1,32 +1,111 @@
 import AppKit
 import SwiftUI
 
-/// 标准 `⌘,` 偏好设置窗口：通用 / 快捷键 / 工作区 / AI 协作（4 个 Tab）。
+/// 标准 `⌘,` 偏好设置窗口：通用 / 快捷键 / 工作区 / AI 协作（4 个 Tab，采用与协作台统一的无边框透明顶栏视觉语言）。
 struct SettingsView: View {
     @ObservedObject var store: StageStore
     @ObservedObject var updateChecker: UpdateChecker
 
+    private static var shortVersionText: String {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.0"
+        return "v\(v)"
+    }
+
     var body: some View {
-        // 选中的 Tab 放在 store 里：侧边栏右键「开启工作状态灯…」可以直接请求定位到「AI 协作」
-        TabView(selection: $store.selectedSettingsTab) {
-            GeneralSettingsTab(store: store, updateChecker: updateChecker)
-                .tabItem { Label("通用", systemImage: "gearshape") }
-                .tag(SettingsTab.general)
-            HotKeySettingsTab(store: store)
-                .tabItem { Label("快捷键", systemImage: "keyboard") }
-                .tag(SettingsTab.hotKeys)
-            WorkspaceSettingsTab(store: store)
-                .tabItem { Label("工作区", systemImage: "rectangle.inset.filled") }
-                .tag(SettingsTab.workspace)
-            AICollaborationSettingsTab(store: store)
-                .tabItem { Label("AI 协作", systemImage: "sparkles") }
-                .tag(SettingsTab.aiCollaboration)
+        ZStack {
+            VisualEffectBackground(material: .underWindowBackground, blendingMode: .behindWindow)
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                headerBar
+                Divider().opacity(0.20)
+                activeTabBody
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
-        .frame(width: 610, height: 540)
+        .frame(minWidth: 660, minHeight: 540)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             // 用户从「系统设置」授权回来时立即刷新辅助功能与屏幕录制状态
             store.refreshAccessibilityPermission()
             store.refreshScreenCapturePermission()
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            Spacer().frame(width: 72)
+
+            HStack(spacing: 6) {
+                StageBarBrandMark(size: 16)
+                Text("偏好设置")
+                    .font(.system(size: 13.5, weight: .semibold))
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 3) {
+                settingsTabPill(.general, title: "通用", icon: "gearshape.fill")
+                settingsTabPill(.hotKeys, title: "快捷键", icon: "keyboard.fill")
+                settingsTabPill(.workspace, title: "工作区", icon: "rectangle.inset.filled")
+                settingsTabPill(.aiCollaboration, title: "AI 协作", icon: "sparkles")
+            }
+            .padding(3)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+            )
+
+            Spacer(minLength: 8)
+
+            Text(Self.shortVersionText)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+                .padding(.trailing, 14)
+        }
+        .frame(height: 46)
+        .background(Color.contrastInk(0.14))
+    }
+
+    private func settingsTabPill(_ tab: SettingsTab, title: String, icon: String) -> some View {
+        let isSelected = store.selectedSettingsTab == tab
+        return Button {
+            withAnimation(.easeOut(duration: 0.14)) {
+                store.selectedSettingsTab = tab
+            }
+        } label: {
+            HStack(spacing: 4.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+            }
+            .foregroundStyle(isSelected ? Color.onAccent : .primary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? Color.accentFill(0.94) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var activeTabBody: some View {
+        switch store.selectedSettingsTab {
+        case .general:
+            GeneralSettingsTab(store: store, updateChecker: updateChecker)
+        case .hotKeys:
+            HotKeySettingsTab(store: store)
+        case .workspace:
+            WorkspaceSettingsTab(store: store)
+        case .aiCollaboration:
+            AICollaborationSettingsTab(store: store)
         }
     }
 }
@@ -44,6 +123,13 @@ private struct GeneralSettingsTab: View {
 
     private var menuBarDisplayMode: Binding<MenuBarDisplayMode> {
         Binding(get: { store.menuBarDisplayMode }, set: { store.setMenuBarDisplayMode($0) })
+    }
+
+    private var focusMode: Binding<Bool> {
+        Binding(
+            get: { store.focusMode },
+            set: { if $0 != store.focusMode { store.toggleFocusMode() } }
+        )
     }
 
     /// 登记可能被系统拒绝（未放入「应用程序」、ad-hoc 签名等），失败后开关回滚到系统的真实状态。
@@ -93,6 +179,15 @@ private struct GeneralSettingsTab: View {
 
     private var versionForm: some View {
         Form {
+            Section("核心功能动画导览") {
+                FeatureGuideCardView(store: store)
+            }
+            Section("专注模式") {
+                Toggle("切换应用时自动隐藏其他受管应用（单页专注模式）", isOn: focusMode)
+                Text("默认开启：切换时自动对列表中的其他受管应用执行 ⌘H 暂藏（不退出后台进程），桌面零叠窗且不会误藏微信、便签等未接管小工具。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             Section("启动") {
                 Toggle("开机自动启动", isOn: launchAtLogin)
                     .disabled(store.launchAtLogin == .unavailable)

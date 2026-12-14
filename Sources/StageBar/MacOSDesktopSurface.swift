@@ -206,7 +206,7 @@ final class MacOSDesktopSurface: DesktopSurfaceBackend, @unchecked Sendable {
                 return try await MacOSDesktopSurface.captureLive(windowID: windowID, pixelSize: pixelSize, content: content)
             },
             interactiveElements: { pid, frame, title, limit in
-                await AgentAXReader.shared.interactiveElements(
+                await DesktopAXReader.shared.interactiveElements(
                     pid: pid, windowFrame: frame, windowTitle: title, limit: limit
                 )
             }
@@ -331,5 +331,146 @@ final class ShareableContentCache: @unchecked Sendable {
         content = newContent
         updatedAt = (newContent == nil) ? .distantPast : Date()
         lock.unlock()
+    }
+}
+
+// MARK: - 桌面感知只读 AX 读取器（/desktop-mcp 的 desktop_observe 专用）
+
+private final class DesktopAXReader: @unchecked Sendable {
+    static let shared = DesktopAXReader()
+
+    private let queue = DispatchQueue(label: "com.stagebar.app.desktop-ax", qos: .userInitiated)
+    private let windowTimeout: Float = 0.6
+    private let elementTimeout: Float = 0.35
+    private static let summaryWalkTimeout: TimeInterval = 3
+
+    private init() {}
+
+    func interactiveElements(
+        pid: pid_t, windowFrame: CGRect, windowTitle: String, limit: Int
+    ) async -> DesktopSemanticSummary {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(returning: interactiveElementsSync(
+                    pid: pid, windowFrame: windowFrame, windowTitle: windowTitle, limit: limit
+                ))
+            }
+        }
+    }
+
+    private func interactiveElementsSync(
+        pid: pid_t, windowFrame: CGRect, windowTitle: String, limit: Int
+    ) -> DesktopSemanticSummary {
+        let app = appElement(pid: pid)
+        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let windows = windowElements(pid: pid)
+        var match = "frame"
+        var index = windows.firstIndex { Self.framesMatch(frame($0), windowFrame) }
+        if index == nil, !windowTitle.isEmpty {
+            match = "title"
+            index = windows.firstIndex { text($0, kAXTitleAttribute) == windowTitle }
+        }
+        guard let index else { return DesktopSemanticSummary(elements: []) }
+        var summary = DesktopAXSummaryWalk.summary(
+            of: windows[index],
+            limit: max(limit, 1),
+            deadline: Date().addingTimeInterval(Self.summaryWalkTimeout),
+            access: desktopAXAccess
+        )
+        summary.windowMatch = match
+        return summary
+    }
+
+    private static func framesMatch(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        abs(lhs.minX - rhs.minX) <= 1 && abs(lhs.minY - rhs.minY) <= 1
+            && abs(lhs.width - rhs.width) <= 1 && abs(lhs.height - rhs.height) <= 1
+    }
+
+    private var desktopAXAccess: DesktopAXAccess<AXUIElement> {
+        func timed(_ element: AXUIElement) -> AXUIElement {
+            AXUIElementSetMessagingTimeout(element, elementTimeout)
+            return element
+        }
+        return DesktopAXAccess(
+            role: { [self] in text(timed($0), kAXRoleAttribute) },
+            subrole: { [self] in text(timed($0), kAXSubroleAttribute) },
+            title: { [self] in text(timed($0), kAXTitleAttribute) },
+            description: { [self] in text(timed($0), kAXDescriptionAttribute) },
+            placeholder: { [self] in text(timed($0), kAXPlaceholderValueAttribute) },
+            identifier: { [self] in text(timed($0), kAXIdentifierAttribute) },
+            value: { [self] in plainText(timed($0), kAXValueAttribute) },
+            isEnabled: { [self] in bool(timed($0), kAXEnabledAttribute) },
+            isFocused: { [self] in bool(timed($0), kAXFocusedAttribute) },
+            actionNames: { [self] in actionNames(timed($0)) },
+            frame: { [self] in frame(timed($0)) },
+            children: { [self] in children(timed($0)) }
+        )
+    }
+
+    private func appElement(pid: pid_t) -> AXUIElement {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, windowTimeout)
+        return app
+    }
+
+    private func windowElements(pid: pid_t) -> [AXUIElement] {
+        let app = appElement(pid: pid)
+        var windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        if windows.isEmpty {
+            for name in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+                guard let window = child(app, name), !windows.contains(where: { CFEqual($0, window) }) else { continue }
+                windows.append(window)
+            }
+        }
+        return windows
+    }
+
+    private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+
+    private func text(_ element: AXUIElement, _ name: String) -> String {
+        guard let value = attribute(element, name) else { return "" }
+        if let string = value as? String { return string }
+        guard CFGetTypeID(value) == CFAttributedStringGetTypeID() else { return "" }
+        return unsafeBitCast(value, to: NSAttributedString.self).string
+    }
+
+    private func plainText(_ element: AXUIElement, _ name: String) -> String {
+        let string = text(element, name)
+        if !string.isEmpty { return string }
+        guard let number = attribute(element, name) as? NSNumber else { return "" }
+        return number.stringValue
+    }
+
+    private func bool(_ element: AXUIElement, _ name: String) -> Bool? {
+        attribute(element, name) as? Bool
+    }
+
+    private func child(_ element: AXUIElement, _ name: String) -> AXUIElement? {
+        guard let value = attribute(element, name), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(value, to: AXUIElement.self)
+    }
+
+    private func children(_ element: AXUIElement) -> [AXUIElement] {
+        attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+    }
+
+    private func actionNames(_ element: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
+        return names as? [String] ?? []
+    }
+
+    private func frame(_ element: AXUIElement) -> CGRect {
+        var rect = CGRect.zero
+        if let value = attribute(element, kAXPositionAttribute), CFGetTypeID(value) == AXValueGetTypeID() {
+            _ = AXValueGetValue(value as! AXValue, .cgPoint, &rect.origin)
+        }
+        if let value = attribute(element, kAXSizeAttribute), CFGetTypeID(value) == AXValueGetTypeID() {
+            _ = AXValueGetValue(value as! AXValue, .cgSize, &rect.size)
+        }
+        return rect
     }
 }

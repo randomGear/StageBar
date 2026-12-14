@@ -47,6 +47,8 @@ struct MailProject: Identifiable, Codable, Equatable, Hashable, Sendable {
     let id: String
     var displayName: String
     var rootPath: String?
+    /// 该项目当前识别/绑定的指挥端（Owner App）Bundle ID；支持不同项目各自对应不同的桌面软件。
+    var ownerBundleID: String = ""
     var createdAt: Int64
     var updatedAt: Int64
 }
@@ -118,19 +120,27 @@ struct MailRoleSummary: Identifiable, Equatable, Hashable, Sendable {
     let projectID: String
     let role: String
     let latestAgentName: String?
-    /// 最终生效的关联 App（Bundle ID）：手动绑定 > 会话上报 > 按 `agent_name` 推断（推断在 `StageStore` 里补）。
+    /// 最终生效的关联 App（Bundle ID）：仅从 `project_roles.agent_id → agents.bundle_id` 派生（当绑定的是 GUI Agent 时非空）。
     var bundleID: String?
     let latestSessionID: String?
     let status: MailSessionStatus
     let lastSeenAt: Int64
     let unreadCount: Int
     let sessionCount: Int
-    /// `bundleID` 是从哪儿来的。
+    /// 绑定来源（`project_roles` 是唯一真相源：已分配 = `.manual`，未分配 = `.none`）。
     var bindingSource: MailRoleBindingSource = .none
-    /// 用户手动绑定的结果。nil = 没有手动绑定；空串 = 用户明确取消关联、也不要自动推断；其余是 Bundle ID。
-    var manualBundleID: String?
-    /// 用户给这个角色指定的「匹配窗口」关键字（「去处理」按它在关联 App 里挑窗口）；空串 = 没指定，按项目名自动匹配。
+    /// 兼容保留字段（与 `bundleID` 同源）。
+    var manualBundleID: String? = nil
+    /// 用户给这个角色指定的「匹配窗口」关键字（仅 GUI Agent 生效；空串 = 按项目名自动匹配）。
     var windowTitleHint: String = ""
+    /// 统一 Agent Pool 绑定：`project_roles.agent_id`（nil = 未分配物理 Agent）。
+    var agentID: String? = nil
+    /// 绑定的物理 Agent 显示名。
+    var agentDisplayName: String? = nil
+    /// 绑定的物理 Agent 通道类型（`.acp` / `.gui` / `.cli`）。
+    var agentChannelType: AgentChannelType? = nil
+    /// 绑定的物理 Agent 是否已通过连通性验证。
+    var agentVerified: Bool = false
 
     /// 距离最近一次续期还没超过 `AgentMailLimits.sessionActiveIntervalMs` 才算在线（存储层也是按这个间隔折算状态的）。
     var isRecentlyActive: Bool {
@@ -207,10 +217,10 @@ enum MailRoleBindingSource: Equatable, Hashable, Sendable {
 
     var label: String {
         switch self {
-        case .manual: return "已关联"
-        case .session: return "已关联"
+        case .manual: return "已分配"
+        case .session: return "已分配"
         case .inferred: return "自动关联"
-        case .none: return "未绑定应用"
+        case .none: return "未分配 Agent"
         }
     }
 }
@@ -250,6 +260,11 @@ struct MailProjectSummary: Identifiable, Equatable, Hashable, Sendable {
     var rolesCount: Int = 0
     var openTasksCount: Int = 0
     var circuitBrokenTasksCount: Int = 0
+
+    /// 该项目发给 `owner` 的未收件数量（决定对应 Owner App 图标与浮层顶部的红点）。
+    var ownerUnreadCount: Int {
+        roles.first(where: { $0.role == "owner" })?.unreadCount ?? 0
+    }
 }
 
 struct MailOverviewSnapshot: Equatable, Sendable {

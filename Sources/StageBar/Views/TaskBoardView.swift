@@ -9,9 +9,10 @@ import SwiftUI
 // 这个视图不观察 `StageStore`（原因见 `AgentMailFeed` 文件头），只观察转发过来的 `feed`。读库一律走 `StageStore.loadTaskBoard`：在后台读完、把索引和布局都算好再回来，
 // 回来的结果和现在一样就不动界面。
 
-/// 协作台窗口现在显示哪一屏：任务看板，还是 Raw Logs（原来的信箱）。
+/// 协作台窗口现在显示哪一屏：任务看板、ACP 会话，还是 Raw Logs（协作信箱）。
 enum MailWindowMode: String {
     case board
+    case acp
     case rawLogs
 }
 
@@ -53,6 +54,7 @@ struct TaskBoardView: View, Equatable {
     @State private var notice: TaskBoardNotice?
     /// 读库的世代：结果回来时已经又重读了一次（或者切了项目 / 任务）就丢弃。
     @State private var loadGeneration = 0
+    @State private var editingAgentMode: AgentEditorMode? = nil
 
     /// `selectedProjectID` 可能为空、或者指向已经删掉的项目：真正在用的项目以这个为准（和信箱左栏一个规矩，取第一个）。
     private var projectID: String? {
@@ -92,7 +94,21 @@ struct TaskBoardView: View, Equatable {
                 projects: feed.projects,
                 activeProjectID: projectID,
                 onSelectProject: { selectedProjectID = $0 },
-                agents: agents
+                agents: agents.isEmpty ? feed.agents : agents,
+                verifyingAgentIDs: feed.verifyingAgentIDs,
+                verificationReports: feed.verificationReports,
+                existingRolesProvider: { pid in store.fetchProjectRoles(projectID: pid) },
+                onSaveRole: { pid, input in try store.saveProjectRole(projectID: pid, input: input) },
+                onVerifyAgent: { agentID in store.verifyAgent(id: agentID, projectID: projectID) },
+                onVerifyAllAgents: { store.verifyAllAgents(projectID: projectID) },
+                onManageAgentPool: { targetID in
+                    if let targetID {
+                        editingAgentMode = .edit(agentID: targetID)
+                    } else {
+                        // 全局 Agent Pool 统一在 `⌘,` 偏好设置 → 「AI 协作」中管理
+                        store.openAICollaborationSettings()
+                    }
+                }
             )
             .frame(width: TaskBoardMetrics.sidebarWidth)
             TaskBoardDivider()
@@ -110,6 +126,7 @@ struct TaskBoardView: View, Equatable {
                     resume(toStage: toStage, maxRejections: maxRejections, maxTransitions: maxTransitions)
                 },
                 onCancelDispatch: cancelHeadlessDispatch,
+                onOpenACPSession: { d in store.openACPSessionForDispatch(d) },
                 onDispatch: dispatch
             )
         }
@@ -133,6 +150,14 @@ struct TaskBoardView: View, Equatable {
             // 提示条停一会儿自己收起；换了一条就重新计时
             try? await Task.sleep(for: .seconds(6))
             if !Task.isCancelled { notice = nil }
+        }
+        .sheet(item: $editingAgentMode) { mode in
+            AgentEditorSheet(
+                store: store,
+                mode: mode,
+                contextProjectID: projectID,
+                onClose: { editingAgentMode = nil }
+            )
         }
     }
 

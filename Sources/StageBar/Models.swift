@@ -86,8 +86,6 @@ enum DockPosition: String, CaseIterable, Codable {
 struct HoverTooltipInfo: Equatable {
     let title: String
     let detail: String
-    /// 标题下面单独一行显示的 Agent 工作状态；没有信号时为 nil。
-    var agentSignal: AgentSignalSnapshot? = nil
 }
 
 /// 偏好设置窗口里的一个 Tab（通用 / 快捷键 / 工作区 / AI 协作）。
@@ -490,7 +488,7 @@ enum AppStorage {
     nonisolated(unsafe) static var defaults: UserDefaults = .standard
 
     private static let appsKey = "StageBar.managedApps.v1"
-    private static let focusModeKey = "StageBar.focusMode.v2"
+    private static let focusModeKey = "StageBar.focusMode.v3"
     private static let sameSpaceModeKey = "StageBar.sameSpaceMode.v1"
     private static let sortModeKey = "StageBar.sortMode.v1"
     /// 旧版布尔键，仅保留用于向 `menuBarDisplayModeKey` 迁移。
@@ -501,6 +499,7 @@ enum AppStorage {
     private static let arrowQuickSwitchSchemeKey = "StageBar.arrowQuickSwitchScheme.v1"
     private static let showSlotNumberBadgeKey = "StageBar.showSlotNumberBadge.v1"
     private static let acpDefaultDirectoryKey = "StageBar.acpDefaultDirectory.v1"
+    private static let acpDefaultPermissionPolicyKey = "StageBar.acpDefaultPermissionPolicy.v2"
     private static let showACPEntryKey = "StageBar.showACPEntry.v1"
     private static let ignoredRunningAppsKey = "StageBar.ignoredRunningApps.v1"
     private static let showRunningDrawerEntryKey = "StageBar.showRunningDrawerEntry.v1"
@@ -516,14 +515,11 @@ enum AppStorage {
     private static let activeStageIDKey = "StageBar.activeStageID.v1"
     private static let memoryAlertEnabledKey = "StageBar.memoryAlertEnabled.v1"
     private static let memoryAlertThresholdGBKey = "StageBar.memoryAlertThresholdGB.v1"
-    private static let geminiAXObservingEnabledKey = "StageBar.geminiAXObservingEnabled.v1"
     private static let agentMCPEnabledKey = "StageBar.agentMCPEnabled.v1"
     private static let agentMCPPortKey = "StageBar.agentMCPPort.v1"
     private static let agentMailViewModeKey = "StageBar.agentMailViewMode.v1"
     private static let disabledACPMailAgentsKey = "StageBar.disabledACPMailAgents.v1"
-    private static let agentMailAutoSubmitKey = "StageBar.agentMailAutoSubmit.v1"
-    private static let agentMailSubmitKeyOverridesKey = "StageBar.agentMailSubmitKeyOverrides.v1"
-    private static let agentMailSingleWindowDirectFillKey = "StageBar.agentMailSingleWindowDirectFill.v1"
+    private static let collaborationSoundEnabledKey = "StageBar.collaborationSoundEnabled.v1"
     private static let desktopMCPEnabledKey = "StageBar.desktopMCPEnabled.v1"
 
     static func todayKey() -> String {
@@ -546,9 +542,10 @@ enum AppStorage {
         }
     }
 
+    /// 单页专注模式（切换应用时自动隐藏列表中的其他受管应用，默认开启）。
     static func loadFocusMode() -> Bool {
         if defaults.object(forKey: focusModeKey) == nil {
-            return false
+            return true
         }
         return defaults.bool(forKey: focusModeKey)
     }
@@ -652,6 +649,18 @@ enum AppStorage {
 
     static func saveACPDefaultDirectory(_ path: String) {
         defaults.set(path, forKey: acpDefaultDirectoryKey)
+    }
+
+    static func loadDefaultACPPermissionPolicy() -> HeadlessPermissionPolicy {
+        guard let raw = defaults.string(forKey: acpDefaultPermissionPolicyKey),
+              let parsed = HeadlessPermissionPolicy(rawValue: raw) else {
+            return .autoSafe
+        }
+        return parsed
+    }
+
+    static func saveDefaultACPPermissionPolicy(_ policy: HeadlessPermissionPolicy) {
+        defaults.set(policy.rawValue, forKey: acpDefaultPermissionPolicyKey)
     }
 
     /// 停靠栏上是否显示 ACP AI 入口，默认开启；关闭后 `⌥1` 自动还给第一个 GUI 应用。
@@ -828,15 +837,6 @@ enum AppStorage {
         defaults.set(enabled, forKey: memoryAlertEnabledKey)
     }
 
-    /// Gemini 的只读窗口探测开关（默认关闭，需要用户明确打开）。
-    static func loadGeminiAXObservingEnabled() -> Bool {
-        defaults.bool(forKey: geminiAXObservingEnabledKey)
-    }
-
-    static func saveGeminiAXObservingEnabled(_ enabled: Bool) {
-        defaults.set(enabled, forKey: geminiAXObservingEnabledKey)
-    }
-
     /// 高内存警戒阈值（单位 GB，默认 4.0 GB，范围 1.0 ~ 16.0 GB）。
     static func loadMemoryAlertThresholdGB() -> Double {
         guard defaults.object(forKey: memoryAlertThresholdGBKey) != nil else {
@@ -893,41 +893,16 @@ enum AppStorage {
         defaults.set(mode.rawValue, forKey: agentMailViewModeKey)
     }
 
-    /// 「去处理」把指令填进目标 App 的输入框之后，要不要自动按回车发送。没存过 = 开。
-    static func loadAgentMailAutoSubmit() -> Bool {
-        if defaults.object(forKey: agentMailAutoSubmitKey) == nil {
+    /// Owner 新收件 / ACP 权限待审批的系统提示音开关（默认开启）。
+    static func loadCollaborationSoundEnabled() -> Bool {
+        if defaults.object(forKey: collaborationSoundEnabledKey) == nil {
             return true
         }
-        return defaults.bool(forKey: agentMailAutoSubmitKey)
+        return defaults.bool(forKey: collaborationSoundEnabledKey)
     }
 
-    static func saveAgentMailAutoSubmit(_ enabled: Bool) {
-        defaults.set(enabled, forKey: agentMailAutoSubmitKey)
-    }
-
-    /// 「去处理」用哪个键提交，按 App 覆盖：键是 Bundle ID，值是 `AgentSubmitKey` 的 rawValue。
-    static func loadAgentMailSubmitKeyOverrides() -> [String: String] {
-        defaults.dictionary(forKey: agentMailSubmitKeyOverridesKey) as? [String: String] ?? [:]
-    }
-
-    static func saveAgentMailSubmitKeyOverrides(_ overrides: [String: String]) {
-        if overrides.isEmpty {
-            defaults.removeObject(forKey: agentMailSubmitKeyOverridesKey)
-        } else {
-            defaults.set(overrides, forKey: agentMailSubmitKeyOverridesKey)
-        }
-    }
-
-    /// 单窗口多会话的 App 里，当前对话看不出属于哪个项目时，「去处理」要不要照样直接填入。没存过 = 关（只切过去 + 复制指令）。
-    static func loadAgentMailSingleWindowDirectFill() -> Bool {
-        if defaults.object(forKey: agentMailSingleWindowDirectFillKey) == nil {
-            return false
-        }
-        return defaults.bool(forKey: agentMailSingleWindowDirectFillKey)
-    }
-
-    static func saveAgentMailSingleWindowDirectFill(_ enabled: Bool) {
-        defaults.set(enabled, forKey: agentMailSingleWindowDirectFillKey)
+    static func saveCollaborationSoundEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: collaborationSoundEnabledKey)
     }
 
     /// `/desktop-mcp`（桌面感知，只读）的总开关。没存过 = 关。P0-A 没有设置页，

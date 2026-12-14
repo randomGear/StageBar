@@ -12,10 +12,8 @@ enum ACPAgentRunState: Equatable {
 
     var label: String {
         switch self {
-        case .disconnected: return "未连接"
-        case .connecting: return "连接中..."
-        case .ready: return "就绪"
-        case .thinking: return "运行中"
+        case .disconnected, .ready: return "空闲"
+        case .connecting, .thinking: return "运行中"
         case .needsApproval: return "待审批"
         case .error: return "异常"
         }
@@ -54,7 +52,7 @@ struct ACPChatMessage: Identifiable, Equatable {
     }
 }
 
-struct ACPPermissionOption: Identifiable, Equatable {
+struct ACPPermissionOption: Identifiable, Equatable, Sendable {
     var id: String { optionId }
     let optionId: String
     let name: String
@@ -83,12 +81,51 @@ enum ACPJSONRPCID: Hashable, Sendable {
     }
 }
 
-struct ACPPermissionRequest: Identifiable, Equatable {
+struct ACPPermissionRequest: Identifiable, Equatable, Sendable {
     let id = UUID()
     let rawRequestID: ACPJSONRPCID
     let title: String
     let detail: String
     let options: [ACPPermissionOption]
+}
+
+/// 供 `ACPSessionController` 与 `HeadlessACPRunner` 共用的 ACP `session/update` 内容提取工具。
+enum ACPContentParser {
+    static func extractContentText(from raw: Any?) -> String? {
+        if let dict = raw as? [String: Any] {
+            if let text = dict["text"] as? String { return text }
+            if let nested = dict["content"] as? [String: Any], let text = nested["text"] as? String {
+                return text
+            }
+        } else if let array = raw as? [[String: Any]] {
+            let texts = array.compactMap { $0["text"] as? String }
+            return texts.isEmpty ? nil : texts.joined()
+        }
+        return nil
+    }
+
+    static func extractToolDetail(from dict: [String: Any]) -> String {
+        if let rawInput = dict["rawInput"] as? [String: Any] {
+            if let cmd = rawInput["command"] as? String { return cmd }
+            if let path = rawInput["path"] as? String { return path }
+            if let filePath = rawInput["file_path"] as? String { return filePath }
+            if let data = try? JSONSerialization.data(withJSONObject: rawInput, options: [.sortedKeys]),
+               let str = String(data: data, encoding: .utf8) {
+                return String(str.prefix(240))
+            }
+        }
+        if let args = dict["arguments"] as? [String: Any] {
+            if let cmd = args["command"] as? String { return cmd }
+            if let data = try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys]),
+               let str = String(data: data, encoding: .utf8) {
+                return String(str.prefix(240))
+            }
+        }
+        if let rawOutput = dict["rawOutput"] as? String {
+            return String(rawOutput.prefix(200))
+        }
+        return ""
+    }
 }
 
 enum ACPFileAccessError: Error, LocalizedError, Equatable, Sendable {
@@ -150,6 +187,77 @@ enum ACPWorkspaceFileAccess {
             return .failure(.outsideWorkspace(requestedPath))
         }
         return .success(resolved)
+    }
+
+    /// 校验路径在内核级解析全部符号链接（含尚不存在子路径的最近祖先及悬空软链追踪）后，是否严格位于系统安全临时目录（`/private/tmp`、`/private/var/folders` 或 `$TMPDIR`）内。
+    /// 防止通过 `/tmp/evil_symlink -> ~/.ssh`（含目标尚不存在的悬空软链）绕过工作区隔离边界。
+    static func isAllowedTemporaryPath(_ rawPath: String) -> Bool {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.hasPrefix("/") else { return false }
+        let components = (trimmed as NSString).pathComponents
+        if components.contains("..") { return false }
+
+        guard let physicalPath = canonicalPhysicalPath(trimmed, maxSymlinkDepth: 16),
+              !physicalPath.isEmpty else {
+            return false
+        }
+
+        if physicalPath == "/private/tmp" || physicalPath.hasPrefix("/private/tmp/") {
+            return true
+        }
+        if physicalPath.hasPrefix("/private/var/folders/") {
+            return true
+        }
+        if let sysTmp = canonicalPhysicalPath(NSTemporaryDirectory(), maxSymlinkDepth: 16),
+           !sysTmp.isEmpty, sysTmp != "/",
+           (physicalPath == sysTmp || physicalPath.hasPrefix(sysTmp + "/")) {
+            return true
+        }
+        return false
+    }
+
+    /// 使用 POSIX `realpath` + 悬空符号链接显式展开，还原路径的真实内核物理位置（不会像 `NSURL.resolvingSymlinksInPath` 那样剥离 `/private` 或放过悬空软链）。
+    private static func canonicalPhysicalPath(_ rawPath: String, maxSymlinkDepth: Int) -> String? {
+        guard maxSymlinkDepth >= 0 else { return nil }
+        let fm = FileManager.default
+        var cursor = URL(fileURLWithPath: rawPath).standardizedFileURL
+        var trailingComponents: [String] = []
+
+        while true {
+            if let cResolved = realpath(cursor.path, nil) {
+                defer { free(cResolved) }
+                var base = URL(fileURLWithPath: String(cString: cResolved))
+                for comp in trailingComponents.reversed() {
+                    base.appendPathComponent(comp)
+                }
+                return base.standardizedFileURL.path
+            }
+            if isSymlink(atPath: cursor.path) {
+                guard let dest = try? fm.destinationOfSymbolicLink(atPath: cursor.path) else {
+                    return nil
+                }
+                let targetBase: URL
+                if dest.hasPrefix("/") {
+                    targetBase = URL(fileURLWithPath: dest)
+                } else {
+                    targetBase = cursor.deletingLastPathComponent().appendingPathComponent(dest)
+                }
+                var rebuilt = targetBase
+                for comp in trailingComponents.reversed() {
+                    rebuilt.appendPathComponent(comp)
+                }
+                return canonicalPhysicalPath(rebuilt.standardizedFileURL.path, maxSymlinkDepth: maxSymlinkDepth - 1)
+            }
+            if cursor.path == "/" {
+                return nil
+            }
+            trailingComponents.append(cursor.lastPathComponent)
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path {
+                return nil
+            }
+            cursor = parent
+        }
     }
 
     /// Resolves symlinks on the target path, or on the nearest existing ancestor when the target does not yet exist.
@@ -241,9 +349,23 @@ final class ACPSessionController: ObservableObject, Identifiable {
     nonisolated let id: String
 
     @Published var agent: DiscoveredACPAgent
-    @Published var runState: ACPAgentRunState = .disconnected
+    @Published var runState: ACPAgentRunState = .disconnected {
+        didSet {
+            if oldValue != runState {
+                onRunStateChanged?()
+            }
+        }
+    }
     @Published var messages: [ACPChatMessage] = []
-    @Published var pendingPermission: ACPPermissionRequest? = nil
+    /// 当前会话输入框草稿（支持 `fillOnly` 预填与多会话切换保留草稿）。
+    @Published var inputText: String = ""
+    @Published var pendingPermission: ACPPermissionRequest? = nil {
+        didSet {
+            if (oldValue == nil) != (pendingPermission == nil) {
+                onApprovalStateChanged?()
+            }
+        }
+    }
     @Published var workingDirectory: String
     @Published var sessionID: String? = nil
     @Published var childPID: pid_t? = nil
@@ -252,6 +374,71 @@ final class ACPSessionController: ObservableObject, Identifiable {
     @Published var lastStderrSnippet: String = ""
     /// 代理在 `initialize` 里是否声明支持 Streamable HTTP MCP；未声明时回退到 Stdio 桥接脚本。
     @Published var supportsHTTPMCP: Bool = false
+    /// 该 ACP 会话在 `session/new` 返回的全部可用模型列表（实时从底层 CLI 获取）。
+    @Published var availableModels: [ACPModelOption] = []
+    /// 当前会话实际生效的模型 ID。
+    @Published var currentModelID: String? = nil
+    /// 期望使用的模型 ID（来自 Agent Pool 默认模型、启动参数覆写或用户手动切换）；建立会话后自动下发。
+    @Published var desiredModelID: String? = nil
+    /// 正在向 ACP 子进程下发切换模型请求。
+    @Published var isSwitchingModel: Bool = false
+    /// 当前会话的权限策略（`ask_human` 逐次审批 / `auto_safe` 工作区安全放行 / `auto_all` 全部自动放行）。
+    @Published var permissionPolicy: HeadlessPermissionPolicy
+    /// 所属角色的读写权限边界（供 `auto_safe` 判断只读角色不得写文件）。
+    var rolePermissionMode: RolePermissionMode
+    /// 所属 Agent Pool 模板 ID（例如 `acp:claude-code-acp`、`manual:my-acp`）。
+    let poolAgentID: String
+    /// 所属项目 ID；nil 表示未登记项目的独立目录会话。
+    let projectID: String?
+    /// 所属项目展示名（供项目层级树与工作台面包屑展示）。
+    @Published var projectDisplayName: String?
+    /// 所属项目角色名（如 `developer` / `reviewer`）；普通手动交互实例为 nil。
+    @Published var roleName: String?
+    /// 同一项目下多开同类 ACP 时的实例名（如 `Claude Code #1`、`Claude Code #2`）。
+    @Published var instanceTitle: String
+    /// 后台任务派发挂载到 `ACPWorkspaceView` 时显示的「任务 · 角色名」徽标；普通交互标签为 nil。
+    @Published var dispatchedRoleTag: String? = nil
+    /// 后台派发任务标题（供标签 tooltip 与工作区头部展示）。
+    @Published var dispatchedTaskTitle: String? = nil
+    /// 当前或最近一次挂载的 `HeadlessACPRunner` 会话 ID（同项目角色再次派发时原地改绑复用，不另开僵尸标签）。
+    var dispatchedTabID: String? = nil
+
+    var isDispatchedSession: Bool { dispatchedRoleTag != nil }
+
+    /// 当前会话是否正处于等待人工权限审批态（兼容 `runState` 与暂挂 `pendingPermission`）。
+    var isAwaitingApproval: Bool {
+        runState == .needsApproval || pendingPermission != nil
+    }
+
+    /// 停靠栏状态圆点与描边使用的聚合状态（有暂挂审批时统一视为 `.needsApproval`）。
+    var effectiveSidebarRunState: ACPAgentRunState {
+        isAwaitingApproval ? .needsApproval : runState
+    }
+
+    /// 58px 精简侧边栏子项右上角微缩角标：待审批显示 `!`，有角色显示短代号（如 `DEV` / `REV`），否则显示 `ACP`。
+    var compactRoleBadgeText: String {
+        if isAwaitingApproval { return "!" }
+        guard let raw = roleName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "ACP"
+        }
+        switch raw.lowercased() {
+        case "developer", "dev", "coder", "engineer":
+            return "DEV"
+        case "reviewer", "review":
+            return "REV"
+        case "tester", "test", "qa":
+            return "QA"
+        case "planner", "plan", "pm":
+            return "PLN"
+        case "architect", "arch":
+            return "ARC"
+        default:
+            if raw.allSatisfy(\.isASCII) {
+                return String(raw.prefix(3)).uppercased()
+            }
+            return String(raw.prefix(2))
+        }
+    }
 
     /// 由 `StageStore` 注入：建立 ACP 会话（`session/new`）时动态组装要携带的 `mcpServers` 列表。
     var mcpServersProvider: ((_ supportsHTTP: Bool) -> [[String: Any]])? = nil
@@ -259,6 +446,30 @@ final class ACPSessionController: ObservableObject, Identifiable {
     /// 由 `StageStore` 注入：真实的 `initialize` 握手把这个 Agent 升级成 verified 之后回调（在主线程上）。
     /// 协作框架的 Agent 池靠它知道这个 CLI 现在在线了——握手是用户开会话时才发生的，不在启动时的探测里。
     var onAgentVerified: (() -> Void)? = nil
+    /// 由 `StageStore` 注入：`session/new` 拿到模型列表后回调，缓存到全局供设置页选择默认模型。
+    var onModelsDiscovered: ((ACPSessionModelCatalog) -> Void)? = nil
+    /// 由 `StageStore` 注入：待审批权限出现或解除时回调，驱动协作台顶栏实时更新「待审批」徽章。
+    var onApprovalStateChanged: (() -> Void)? = nil
+    var onRunStateChanged: (() -> Void)? = nil
+
+    /// 停靠栏与标题展示用的所属项目名：优先项目展示名，未绑定项目的自由目录会话取目录末级文件夹名。
+    var sidebarProjectLabel: String {
+        if let proj = projectDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !proj.isEmpty {
+            return proj
+        }
+        let leaf = URL(fileURLWithPath: workingDirectory).lastPathComponent
+        if !leaf.isEmpty && leaf != "/" {
+            return leaf
+        }
+        return instanceTitle
+    }
+
+    /// 后台派发会话桥接回调（非 nil 时所有交互控制直接驱动 `HeadlessACPRunner` 持有的真实进程）。
+    var onDispatchedSendPrompt: ((String) -> Void)? = nil
+    var onDispatchedCancel: (() -> Void)? = nil
+    var onDispatchedPermissionRespond: ((ACPPermissionOption) -> Void)? = nil
+    var onDispatchedPermissionCancel: (() -> Void)? = nil
+    var onDispatchedDisconnect: (() -> Void)? = nil
 
     private var process: Process?
     private var stdinHandle: FileHandle?
@@ -266,19 +477,63 @@ final class ACPSessionController: ObservableObject, Identifiable {
     private var pendingMethodByID: [Int: String] = [:]
     private var stdoutBuffer = Data()
     private var handshakeTimeoutTask: Task<Void, Never>?
+    /// 会话尚未完成 `session/new` 时暂存的首轮指令（`start_project_roles` 带 `prompt` 时在就绪瞬间自动发出）。
+    private var pendingInitialPrompt: String? = nil
+    private var modelSwitchMechanism: ACPModelSwitchMechanism = .setModel
+    private var modelConfigOptionID: String? = nil
+    private var pendingModelByRequestID: [Int: String] = [:]
+    /// 当前暂挂的权限请求对应的原始 `toolCall`（当用户实时放宽 `permissionPolicy` 时可立即重评放行）。
+    private var pendingPermissionToolCall: [String: Any]? = nil
     private let ioQueue = DispatchQueue(label: "com.stagebar.acp.io", qos: .userInitiated)
     private let fileIOQueue = DispatchQueue(label: "com.stagebar.acp.fileio", qos: .userInitiated)
     private static let maxStdoutBufferBytes = 8 * 1024 * 1024 // 8 MB
     private static let handshakeTimeoutSeconds: Double = 15.0
 
     nonisolated static var clientVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.9.0"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.0"
     }
 
-    init(agent: DiscoveredACPAgent, workingDirectory: String) {
-        self.id = agent.id
+    init(
+        agent: DiscoveredACPAgent,
+        workingDirectory: String,
+        idOverride: String? = nil,
+        poolAgentID: String? = nil,
+        projectID: String? = nil,
+        projectDisplayName: String? = nil,
+        roleName: String? = nil,
+        instanceTitle: String? = nil,
+        desiredModelID: String? = nil,
+        permissionPolicy: HeadlessPermissionPolicy = .askHuman,
+        rolePermissionMode: RolePermissionMode = .readWrite,
+        dispatchedRoleTag: String? = nil,
+        dispatchedTaskTitle: String? = nil
+    ) {
+        self.id = idOverride ?? agent.id
         self.agent = agent
         self.workingDirectory = workingDirectory
+        self.poolAgentID = poolAgentID ?? (agent.id.contains(":") ? agent.id : AgentID.acp(agent.id))
+        self.projectID = projectID
+        self.projectDisplayName = projectDisplayName
+        self.roleName = roleName
+        self.instanceTitle = instanceTitle ?? agent.displayName
+        let cleanModel = desiredModelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.desiredModelID = (cleanModel?.isEmpty == false) ? cleanModel : nil
+        self.permissionPolicy = permissionPolicy
+        self.rolePermissionMode = rolePermissionMode
+        self.dispatchedRoleTag = dispatchedRoleTag
+        self.dispatchedTaskTitle = dispatchedTaskTitle
+        if dispatchedRoleTag != nil {
+            self.dispatchedTabID = idOverride
+        }
+    }
+
+    var currentModelDisplayName: String? {
+        let activeID = currentModelID ?? desiredModelID
+        guard let activeID, !activeID.isEmpty else { return nil }
+        if let option = availableModels.first(where: { $0.id == activeID }) {
+            return option.name
+        }
+        return activeID
     }
 
     var formattedMemory: String {
@@ -378,7 +633,99 @@ final class ACPSessionController: ObservableObject, Identifiable {
         }
     }
 
+    /// 切换当前会话底层运行的模型（向 ACP 子进程下发 `session/set_model` 或 `session/set_config_option`）。
+    /// 若会话尚未完成 `session/new`，会先记录为 `desiredModelID` 并在建会话完成后自动下发。
+    func setModel(_ rawModelID: String) {
+        let modelID = rawModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !modelID.isEmpty else { return }
+        desiredModelID = modelID
+        guard let sid = sessionID else { return }
+        guard !isDispatchedSession else { return }
+
+        isSwitchingModel = true
+        let reqID = nextRequestID
+        pendingModelByRequestID[reqID] = modelID
+
+        let shouldUseConfigOption: Bool
+        switch modelSwitchMechanism {
+        case .setConfigOption:
+            shouldUseConfigOption = true
+        case .setModel:
+            // 若该模型不在 `models.availableModels` 里，但 `configOptions` 存在 model 项，则回退走 set_config_option
+            if !availableModels.isEmpty,
+               !availableModels.contains(where: { $0.id == modelID }),
+               modelConfigOptionID != nil {
+                shouldUseConfigOption = true
+            } else {
+                shouldUseConfigOption = false
+            }
+        }
+
+        if shouldUseConfigOption {
+            sendRequest(method: "session/set_config_option", params: [
+                "sessionId": sid,
+                "configId": modelConfigOptionID ?? "model",
+                "value": modelID
+            ])
+        } else {
+            sendRequest(method: "session/set_model", params: [
+                "sessionId": sid,
+                "modelId": modelID
+            ])
+        }
+    }
+
+    /// 若会话已就绪且未在切模型则立即发送；否则暂存并在就绪/切模型完成后自动发送。
+    func enqueuePromptWhenReady(_ prompt: String) {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if runState == .ready, sessionID != nil, !isSwitchingModel {
+            sendPrompt(trimmed)
+        } else {
+            pendingInitialPrompt = trimmed
+        }
+    }
+
+    /// 实时切换当前会话的权限策略（免重启立即生效）；若此刻正卡在审批卡片且新策略允许放行，则立刻自动放行。
+    func setPermissionPolicy(_ policy: HeadlessPermissionPolicy) {
+        permissionPolicy = policy
+        guard let req = pendingPermission else { return }
+        if policy == .autoAll {
+            if let allowOpt = HeadlessPermissionEvaluator.selectAllowOption(from: req.options, preferAlways: true) {
+                pendingPermissionToolCall = nil
+                respondToPermission(allowOpt)
+            }
+        } else if policy == .autoSafe, let toolCall = pendingPermissionToolCall {
+            let decision = HeadlessPermissionEvaluator.evaluate(
+                policy: .autoSafe,
+                rootPath: workingDirectory,
+                rolePermissionMode: rolePermissionMode,
+                toolCall: toolCall,
+                options: req.options
+            )
+            if case .allow(let optID) = decision,
+               let matched = req.options.first(where: { $0.optionId == optID }) {
+                pendingPermissionToolCall = nil
+                respondToPermission(matched)
+            }
+        }
+    }
+
     func disconnect() {
+        pendingInitialPrompt = nil
+        pendingPermissionToolCall = nil
+        pendingModelByRequestID.removeAll()
+        isSwitchingModel = false
+        if let onDispatchedDisconnect {
+            onDispatchedDisconnect()
+            pendingPermission = nil
+            childPID = nil
+            sessionID = nil
+            memoryBytes = 0
+            cpuPercent = 0
+            runState = .disconnected
+            return
+        }
         cancelHandshakeTimeout()
         dismissPendingPermissionAsCancelled()
         if let proc = process {
@@ -396,6 +743,7 @@ final class ACPSessionController: ObservableObject, Identifiable {
     }
 
     func startNewSession() {
+        guard !isDispatchedSession else { return }
         messages.removeAll()
         dismissPendingPermissionAsCancelled()
         if process?.isRunning == true {
@@ -409,11 +757,28 @@ final class ACPSessionController: ObservableObject, Identifiable {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
-        // Auto-connect if not yet connected
-        guard let sid = sessionID, process?.isRunning == true else {
-            connect()
+        // 若后台无头派发子进程仍存活，直接通过无头通道追加对话
+        if let onDispatchedSendPrompt, childPID != nil {
             messages.append(ACPChatMessage(isUser: true, text: text))
-            messages.append(ACPChatMessage(isUser: false, text: "正在建立 ACP 连接，请连接就绪后再发送一次。"))
+            messages.append(ACPChatMessage(isUser: false, text: ""))
+            runState = .thinking
+            onDispatchedSendPrompt(text)
+            return
+        }
+
+        // 若曾是后台派发会话但空闲子进程已休眠退出，原地接管唤醒为交互进程并自动发送
+        if isDispatchedSession && childPID == nil {
+            onDispatchedSendPrompt = nil
+            onDispatchedCancel = nil
+            onDispatchedPermissionRespond = nil
+            onDispatchedPermissionCancel = nil
+            onDispatchedDisconnect = nil
+        }
+
+        // 冷态自动唤醒并在握手就绪瞬间自动发出消息（无需用户重发一次）
+        guard let sid = sessionID, process?.isRunning == true else {
+            pendingInitialPrompt = text
+            connect()
             return
         }
 
@@ -434,6 +799,14 @@ final class ACPSessionController: ObservableObject, Identifiable {
     }
 
     func cancelCurrentTurn() {
+        if let onDispatchedCancel {
+            pendingPermission = nil
+            onDispatchedCancel()
+            if runState == .thinking || runState == .needsApproval {
+                runState = .ready
+            }
+            return
+        }
         guard let sid = sessionID else { return }
         dismissPendingPermissionAsCancelled()
         sendNotification(method: "session/cancel", params: ["sessionId": sid])
@@ -443,6 +816,13 @@ final class ACPSessionController: ObservableObject, Identifiable {
     }
 
     func respondToPermission(_ option: ACPPermissionOption) {
+        if let onDispatchedPermissionRespond {
+            guard pendingPermission != nil else { return }
+            pendingPermission = nil
+            runState = .thinking
+            onDispatchedPermissionRespond(option)
+            return
+        }
         guard let req = pendingPermission else { return }
         let response: [String: Any] = [
             "jsonrpc": "2.0",
@@ -460,9 +840,82 @@ final class ACPSessionController: ObservableObject, Identifiable {
     }
 
     func cancelPermission() {
+        if let onDispatchedPermissionCancel {
+            guard pendingPermission != nil else { return }
+            pendingPermission = nil
+            runState = .thinking
+            onDispatchedPermissionCancel()
+            return
+        }
         guard pendingPermission != nil else { return }
         dismissPendingPermissionAsCancelled()
         runState = .thinking
+    }
+
+    // MARK: - Dispatched Session Stream Ingestion (ACPWorkspaceView 实时同步)
+
+    func ingestDispatchedReady(cwd: String, pid: pid_t?, acpSessionID: String, supportsHTTP: Bool, taskTitle: String) {
+        workingDirectory = cwd
+        childPID = pid
+        sessionID = acpSessionID
+        supportsHTTPMCP = supportsHTTP
+        dispatchedTaskTitle = taskTitle
+        if runState == .disconnected || runState == .connecting {
+            runState = .ready
+        }
+    }
+
+    func ingestDispatchedTurnStart(prompt: String, taskTitle: String) {
+        dispatchedTaskTitle = taskTitle
+        messages.append(ACPChatMessage(isUser: true, text: prompt))
+        messages.append(ACPChatMessage(isUser: false, text: ""))
+        pendingPermission = nil
+        runState = .thinking
+    }
+
+    func ingestDispatchedMessageChunk(_ text: String) {
+        appendAssistantText(text)
+    }
+
+    func ingestDispatchedThoughtChunk(_ text: String) {
+        appendAssistantThought(text)
+    }
+
+    func ingestDispatchedToolCall(id: String, title: String, status: String, detail: String) {
+        upsertToolCall(ACPToolCallEntry(id: id, title: title, status: status, detail: detail))
+    }
+
+    func ingestDispatchedPermission(_ request: ACPPermissionRequest) {
+        runState = .needsApproval
+        pendingPermission = request
+    }
+
+    func ingestDispatchedTurnFinish(error: String?) {
+        pendingPermission = nil
+        if let error, !error.isEmpty {
+            appendAssistantText("\n\n[错误] \(error)")
+        }
+        if case .error = runState {
+            // keep explicit error
+        } else {
+            runState = .ready
+        }
+    }
+
+    func ingestDispatchedExit(status: Int32, stderr: String) {
+        pendingPermission = nil
+        childPID = nil
+        sessionID = nil
+        memoryBytes = 0
+        cpuPercent = 0
+        if !stderr.isEmpty {
+            lastStderrSnippet = stderr
+        }
+        if status != 0 && !stderr.isEmpty {
+            runState = .error(stderr)
+        } else {
+            runState = .disconnected
+        }
     }
 
     private func dismissPendingPermissionAsCancelled() {
@@ -610,10 +1063,20 @@ final class ACPSessionController: ObservableObject, Identifiable {
 
         // 3. Response to our earlier request (no method, has id)
         if let intID = rawID as? Int, let origMethod = pendingMethodByID.removeValue(forKey: intID) {
+            let requestedModel = pendingModelByRequestID.removeValue(forKey: intID)
             if let err = msg["error"] as? [String: Any] {
                 let errMsg = (err["message"] as? String) ?? "ACP 请求失败 (\(origMethod))"
                 if origMethod == "initialize" || origMethod == "session/new" {
                     cancelHandshakeTimeout()
+                }
+                if origMethod == "session/set_model" || origMethod == "session/set_config_option" {
+                    isSwitchingModel = false
+                    appendAssistantText("\n\n[提示] 切换模型（\(requestedModel ?? "")）未生效：\(errMsg)")
+                    if let queued = pendingInitialPrompt {
+                        pendingInitialPrompt = nil
+                        sendPrompt(queued)
+                    }
+                    return
                 }
                 if origMethod == "session/prompt" {
                     appendAssistantText("\n\n[错误] \(errMsg)")
@@ -625,11 +1088,11 @@ final class ACPSessionController: ObservableObject, Identifiable {
             }
 
             let result = msg["result"] as? [String: Any] ?? [:]
-            handleResponse(for: origMethod, result: result)
+            handleResponse(for: origMethod, result: result, requestedModel: requestedModel)
         }
     }
 
-    private func handleResponse(for method: String, result: [String: Any]) {
+    private func handleResponse(for method: String, result: [String: Any], requestedModel: String? = nil) {
         switch method {
         case "initialize":
             cancelHandshakeTimeout()
@@ -649,14 +1112,52 @@ final class ACPSessionController: ObservableObject, Identifiable {
             cancelHandshakeTimeout()
             if let sid = result["sessionId"] as? String {
                 self.sessionID = sid
+                let catalog = ACPDiscovery.parseSessionCapabilities(from: result)
+                self.availableModels = catalog.availableModels
+                self.currentModelID = catalog.currentModelID
+                self.modelSwitchMechanism = catalog.mechanism
+                self.modelConfigOptionID = catalog.configOptionID
+                if !catalog.availableModels.isEmpty {
+                    onModelsDiscovered?(catalog)
+                }
                 self.runState = .ready
+
+                // 若配置了默认模型或启动时指定了模型，且与当前会话默认模型不同，先下发切换模型，再发出待发指令
+                if let target = desiredModelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !target.isEmpty,
+                   target != currentModelID {
+                    setModel(target)
+                } else if let queued = pendingInitialPrompt {
+                    pendingInitialPrompt = nil
+                    sendPrompt(queued)
+                }
             } else {
                 self.runState = .error("未收到有效的 ACP sessionId")
+            }
+
+        case "session/set_model", "session/set_config_option":
+            isSwitchingModel = false
+            let updatedCatalog = ACPDiscovery.parseSessionCapabilities(from: result)
+            if !updatedCatalog.availableModels.isEmpty {
+                self.availableModels = updatedCatalog.availableModels
+            }
+            if let confirmed = updatedCatalog.currentModelID, !confirmed.isEmpty {
+                self.currentModelID = confirmed
+            } else if let requestedModel, !requestedModel.isEmpty {
+                self.currentModelID = requestedModel
+            }
+            if let queued = pendingInitialPrompt {
+                pendingInitialPrompt = nil
+                sendPrompt(queued)
             }
 
         case "session/prompt":
             self.pendingPermission = nil
             self.runState = .ready
+            if let queued = pendingInitialPrompt {
+                pendingInitialPrompt = nil
+                sendPrompt(queued)
+            }
 
         default:
             break
@@ -717,13 +1218,49 @@ final class ACPSessionController: ObservableObject, Identifiable {
                 ]
             }
 
+            let decision = HeadlessPermissionEvaluator.evaluate(
+                policy: permissionPolicy,
+                rootPath: workingDirectory,
+                rolePermissionMode: rolePermissionMode,
+                toolCall: toolCall,
+                options: options
+            )
+            if case .allow(let optionID) = decision {
+                pendingPermissionToolCall = nil
+                writeJSON([
+                    "jsonrpc": "2.0",
+                    "id": id.jsonValue,
+                    "result": [
+                        "outcome": [
+                            "outcome": "selected",
+                            "optionId": optionID
+                        ]
+                    ]
+                ])
+                let tag = permissionPolicy == .autoAll ? "已自动放行（全放行）" : "已自动放行（工作区安全）"
+                upsertToolCall(ACPToolCallEntry(
+                    id: "perm-\(UUID().uuidString.prefix(8))",
+                    title: "\(title) · \(tag)",
+                    status: "completed",
+                    detail: detail
+                ))
+                return
+            }
+
+            let blockDetail: String
+            if case .block(let reason) = decision, permissionPolicy != .askHuman {
+                blockDetail = detail.isEmpty ? reason : "\(detail)\n（\(reason)）"
+            } else {
+                blockDetail = detail
+            }
+            pendingPermissionToolCall = toolCall
+            runState = .needsApproval
             pendingPermission = ACPPermissionRequest(
                 rawRequestID: id,
                 title: title,
-                detail: detail,
+                detail: blockDetail,
                 options: options
             )
-            runState = .needsApproval
 
         case "fs/read_text_file":
             let path = (params["path"] as? String) ?? ""
@@ -823,38 +1360,10 @@ final class ACPSessionController: ObservableObject, Identifiable {
     }
 
     private func extractContentText(from raw: Any?) -> String? {
-        if let dict = raw as? [String: Any] {
-            if let text = dict["text"] as? String { return text }
-            if let nested = dict["content"] as? [String: Any], let text = nested["text"] as? String {
-                return text
-            }
-        } else if let array = raw as? [[String: Any]] {
-            let texts = array.compactMap { $0["text"] as? String }
-            return texts.isEmpty ? nil : texts.joined()
-        }
-        return nil
+        ACPContentParser.extractContentText(from: raw)
     }
 
     private func extractToolDetail(from dict: [String: Any]) -> String {
-        if let rawInput = dict["rawInput"] as? [String: Any] {
-            if let cmd = rawInput["command"] as? String { return cmd }
-            if let path = rawInput["path"] as? String { return path }
-            if let filePath = rawInput["file_path"] as? String { return filePath }
-            if let data = try? JSONSerialization.data(withJSONObject: rawInput, options: [.sortedKeys]),
-               let str = String(data: data, encoding: .utf8) {
-                return String(str.prefix(240))
-            }
-        }
-        if let args = dict["arguments"] as? [String: Any] {
-            if let cmd = args["command"] as? String { return cmd }
-            if let data = try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys]),
-               let str = String(data: data, encoding: .utf8) {
-                return String(str.prefix(240))
-            }
-        }
-        if let rawOutput = dict["rawOutput"] as? String {
-            return String(rawOutput.prefix(200))
-        }
-        return ""
+        ACPContentParser.extractToolDetail(from: dict)
     }
 }

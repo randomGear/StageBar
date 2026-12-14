@@ -1,7 +1,7 @@
 # StageBar 开发路线图与任务清单（v0.8.0+）
 
-> **当前基线**：`v0.9.0`（Build `16`：在 `v0.8.0` 基础上完成了 GUI 体验与效率全面升级——四向小人拖入过场、停靠栏弹簧滑块、可隐藏 ACP 入口、`⇧+点击` 双窗并排分屏、多舞台场景分组、高内存扛 RAM 砖块小人提醒与一键礼貌重启减负）  
-> **当前策略**：**先开源打磨口碑**，持续打磨高频 GUI 切换效率与细节手感，视社区反馈推进后续 P1/P2 与公证分发。
+> **当前基线**：`v0.10.0`（Build `18`，SQLite `PRAGMA user_version = 9`：在 `v0.9.0` 的 GUI 切换与糯米小人交互基础上，完整落地了**多 Agent 协作工作台与本地 17 工具 MCP 总线**、**执行驱动 DAG 任务看板**、**纯 ACP 无头多会话执行池与后台自动接力**、**多项目多 Owner App 端口溯源未读红点与提示音**、**全局角色分工模板与 `start_stagebar_mode`**、**单 Agent 独立权限策略**、**方向键松开即切**、**通用页五幕微缩动画导览剧场**，以及 **`/desktop-mcp` 只读桌面感知底座**）  
+> **当前策略**：**先开源打磨口碑**，持续打磨多 Agent 研发闭环与高频 GUI 窗口切换手感，视社区反馈推进后续 P1/P2 与公证分发。
 
 ---
 
@@ -138,22 +138,31 @@
   - 点击抽屉外部或按 `Esc` 立即收起，不抢占或意外触发桌面切换。
 
 - **P1-1：首次启动 2 步极简引导（Onboarding）**
-  - 第 1 步：勾选想托管的常用 App（默认高亮已探测到的本机 ACP Agent）。
-  - 第 2 步：白话透明说明「辅助功能」仅用于自动贴合窗口、不读取键盘也不上传数据，提供「立即开启」与「暂不需要，跳过」。
-- **P1-2：ACP 工作台体验升级**
-  - 消息区支持基础 Markdown 渲染（标题、粗体、行内代码、代码块高亮样式 + 一键复制按钮）。
-  - 设置页「ACP 代理」Tab 支持用户手动添加自定义 ACP CLI（名称、可执行路径、启动参数），持久化至 `UserDefaults`。
-  - 支持会话切换快捷键与清空当前会话记录。
+  - **已部分由「通用页五幕原生微缩动画剧场」（`FeatureGuideView.swift`）覆盖**；后续可按需补充首次启动弹窗向导（勾选常用托管 App + 辅助功能透明授权说明）。
+- **P1-2：ACP 工作台体验升级（大部分已在 `v0.10.0` 落地）**
+  - ✅ 分层 ACP Agent Pool 支持手动添加自定义 ACP CLI（名称、可执行路径、启动参数），持久化至 SQLite `agents` 表（`v5`）。
+  - ✅ 支持按项目层级树组织会话、在线探测并热切换模型、全局与单 Agent 独立免审批策略。
+  - 待深化：消息区代码块语法高亮与一键复制按钮。
 - **P1-3：系统无障碍偏好尊重**
-  - 监听 `NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency`（降透明时改实色背景）与 `accessibilityDisplayShouldReduceMotion`（减弱动效时关闭位移动画）。
+  - ✅ 过场动画、停靠栏切换与五幕功能动画均已适配 `accessibilityDisplayShouldReduceMotion`；待补充 `accessibilityDisplayShouldReduceTransparency` 实色背景兜底。
 - **P1-4：多显示器策略**
   - 支持选择停靠栏「始终在主显示器」或「跟随当前活跃/鼠标所在屏幕」，并在 `NSApplication.didChangeScreenParametersNotification` 时优雅重排。
 - **P1-5：Homebrew Tap 分发**
-  - 建立 `randomGear/homebrew-tap` 仓库并提供 `Casks/stagebar.rb`，支持 `brew install --cask randomGear/tap/stagebar`（配合 `postflight` 处理未公证属性或待公证后移除）。
+  - 建立 `randomGear/homebrew-tap` 仓库并提供 `Casks/stagebar.rb`，支持 `brew install --cask randomGear/tap/stagebar`。
 
 ---
 
-## Milestone 3：v1.0.0 — 国际化、守护提醒与生态成熟（P2）
+## Milestone 3：v0.10.0 — 多 Agent 协作中枢、DAG 任务看板与纯 ACP 无头接力（已落地）
+
+> **状态（2026-12-14）：已完成并在真机多项目实战打通（Build 18，SQLite `user_version = 9`）**
+> - **本地 17 工具 MCP 总线（`127.0.0.1:18421/mcp`）**：涵盖信箱通信（`register_session` / `send_mail` / `check_inbox` / `read_thread` / `ack_mail` / `list_project_status`）、台账与 DAG（`update_task` / `query_tasks`）、Agent 池与模型（`list_agents` / `verify_agent` / `list_agent_models`）、无头调度（`dispatch_task` / `cancel_dispatch`）与一键编排（`configure_project` / `start_project_roles` / `manage_role_templates` / `start_stagebar_mode`）。
+> - **指挥端（Owner App）+ 100% 纯 ACP 执行池**：移除脆弱的 GUI 模拟粘贴 Worker，通过 `OwnerAppResolver`（`libproc` 回环端口溯源）自动识别多项目多 Owner App 并点亮未读红点与系统提示音（`check_inbox` 自动消红点）；后台无头 ACP 会话支持 30 分钟热保活、跨角色自动接力、执行轨迹与 `stderr` 落盘，以及单 Agent 独立权限策略（如单独为 `Claude Code` 开启 `⚡ 免审批`）。
+> - **三合一统一协作台与精简侧边栏精修**：合并 `任务看板（DAG 执行图）`、`ACP 会话` 与 `协作信箱` 为单一自适应窗口，自动贴合 `remainingWorkspaceRect()` 绝不与停靠栏自遮挡；侧边栏 `ACP 工作台` 仅展示活跃实例，并结合方向感知 AX 窗口缩放实现 `58px ↔ 232px` 双向丝滑自动伸缩。
+> - **实验性桌面感知只读底座（`/desktop-mcp` P0-A）**：独立 `0600` Bearer Token 鉴权、隐私黑名单、`ScreenCaptureKit` 无阴影后台窗口截屏与无障碍可交互元素摘要。
+
+---
+
+## Milestone 4：v1.0.0 — 国际化、守护提醒与生态成熟（P2）
 
 - **P2-1：中 / 英双语国际化（`.xcstrings`）**
   - 将硬编码中文抽取为 `String(localized:)`，面向海外社区（`r/macapps`、Hacker News、Product Hunt）。

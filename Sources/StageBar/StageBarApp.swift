@@ -521,7 +521,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let screen = activeScreen()
         let targetFrame = frameForCurrentDockPosition(on: screen, anchorToStatusBar: true)
-        panel.setFrame(targetFrame, display: true, animate: animated)
+        let workspaceRect = remainingWorkspaceRect()
+        let shouldAnimate = animated
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && panel.isVisible
+
+        if shouldAnimate {
+            // 使用非阻塞的 NSAnimationContext 并发驱动停靠栏与协作台窗口缩放，
+            // 避免 AppKit `setFrame(..., animate: true)` 阻塞主 RunLoop 拖慢外部前台窗口的 AX 同步伸缩。
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                panel.animator().setFrame(targetFrame, display: true)
+                if let acpWin = acpWorkspaceWindow, acpWin.isVisible {
+                    acpWin.animator().setFrame(workspaceRect, display: true)
+                }
+                if let collabWin = agentMailWindow, collabWin.isVisible {
+                    collabWin.animator().setFrame(workspaceRect, display: true)
+                }
+            }
+        } else {
+            panel.setFrame(targetFrame, display: true)
+            if let acpWin = acpWorkspaceWindow, acpWin.isVisible {
+                acpWin.setFrame(workspaceRect, display: true)
+            }
+            if let collabWin = agentMailWindow, collabWin.isVisible {
+                collabWin.setFrame(workspaceRect, display: true)
+            }
+        }
 
         if isEdge {
             panel.orderFrontRegardless()
@@ -530,8 +557,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.makeKeyAndOrderFront(nil)
         }
 
-        if let acpWin = acpWorkspaceWindow, acpWin.isVisible {
-            acpWin.setFrame(remainingWorkspaceRect(), display: true, animate: animated)
+        if let setWin = settingsWindow, setWin.isVisible {
+            clampWindowInsideWorkspace(setWin, workspace: workspaceRect, animated: shouldAnimate)
+        }
+        if let addWin = addAppWindow, addWin.isVisible {
+            clampWindowInsideWorkspace(addWin, workspace: workspaceRect, animated: shouldAnimate)
         }
 
         if store.isRunningDrawerOpen {
@@ -696,53 +726,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return true
     }
 
+    func windowWillClose(_ notification: Notification) {
+        if (notification.object as? NSWindow) === agentMailWindow {
+            store.setCollabWindowOpen(false)
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        if (notification.object as? NSWindow) === agentMailWindow {
+            store.setCollabWindowOpen(false)
+        }
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        if (notification.object as? NSWindow) === agentMailWindow {
+            store.setCollabWindowOpen(true)
+        }
+    }
+
     // MARK: - Native ACP Workspace Window
 
     private func openACPWorkspaceWindow() {
-        tooltipController.update(with: nil)
-        let targetRect = remainingWorkspaceRect()
-        let generation = nextACPWindowFadeGeneration()
-
-        if let existing = acpWorkspaceWindow {
-            // 淡出途中又被打开：从当前透明度淡回 1，旧的淡出完成回调因 generation 过期而作废
-            let needsFadeIn = !store.isACPWorkspaceVisible
-            if needsFadeIn, !existing.isVisible {
-                existing.alphaValue = 0
-            }
-            existing.setFrame(targetRect, display: true)
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate()
-            if needsFadeIn {
-                animateACPWorkspaceWindow(existing, toAlpha: 1, generation: generation)
-            } else {
-                existing.alphaValue = 1
-            }
-            store.isACPWorkspaceVisible = true
-            return
+        // ACP 已整合进统一「AI 协作台」单窗口的「ACP 会话」页签：不再另弹第二窗口，避免来回切换与遗漏权限审批
+        if let pendingApproval = store.acpSessions.first(where: { $0.runState == .needsApproval }) {
+            store.activeACPSessionID = pendingApproval.id
         }
-
-        let hosting = NSHostingController(rootView: ACPWorkspaceView(store: store))
-        let window = NSWindow(contentViewController: hosting)
-        window.delegate = self
-        window.title = "StageBar · ACP AI 工作台"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        window.isReleasedWhenClosed = false
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.minSize = NSSize(width: 680, height: 480)
-        window.setFrame(targetRect, display: true)
-        window.alphaValue = 0
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
-        animateACPWorkspaceWindow(window, toAlpha: 1, generation: generation)
-
-        self.acpWorkspaceWindow = window
-        store.isACPWorkspaceVisible = true
+        store.pendingMailWindowMode = .acp
+        openAgentMailWindow(focus: nil)
     }
 
     private func hideACPWorkspaceWindow() {
+        if let collabWin = agentMailWindow, collabWin.isVisible, store.isACPWorkspaceVisible {
+            collabWin.orderOut(nil)
+            store.setCollabWindowOpen(false)
+        }
         guard let window = acpWorkspaceWindow, window.isVisible else {
             store.isACPWorkspaceVisible = false
             return
@@ -889,7 +906,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func menuOpenACP() { store.openDefaultACPWorkspace() }
     @objc private func menuOpenAgentMail() { openAgentMailWindow() }
     @objc private func menuToggleCompact() { store.toggleCompactEdge() }
-    @objc private func menuRealignAll() { store.realignAllVisibleApps() }
+    @objc private func menuRealignAll() { store.realignAllVisibleApps(force: true) }
     @objc private func menuDockLeft() { store.setDockPosition(.left) }
     @objc private func menuDockRight() { store.setDockPosition(.right) }
     @objc private func menuDockTop() { store.setDockPosition(.top) }
@@ -980,14 +997,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         if let existing = agentMailWindow {
             existing.appearance = store.appearanceMode.nsAppearance
+            existing.setFrame(remainingWorkspaceRect(), display: true)
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate()
+            store.setCollabWindowOpen(true)
             publishMailFocus(focus)
             return
         }
 
         let hosting = NSHostingController(rootView: AgentMailWindowView(store: store))
         let window = NSWindow(contentViewController: hosting)
+        window.delegate = self
         window.title = "StageBar · 协作台"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -997,12 +1017,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.backgroundColor = .clear
         window.collectionBehavior = [.moveToActiveSpace]
         window.appearance = store.appearanceMode.nsAppearance
-        window.minSize = NSSize(width: 880, height: 560)
-        window.setContentSize(NSSize(width: 1060, height: 660))
-        window.center()
+        window.minSize = NSSize(width: 820, height: 540)
+        window.setFrame(remainingWorkspaceRect(), display: true)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
         self.agentMailWindow = window
+        store.setCollabWindowOpen(true)
         publishMailFocus(focus)
     }
 
@@ -1020,6 +1040,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.refreshAccessibilityPermission()
 
         if let existing = settingsWindow {
+            existing.appearance = store.appearanceMode.nsAppearance
+            clampWindowInsideWorkspace(existing, workspace: remainingWorkspaceRect(), animated: false)
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate()
             return
@@ -1028,11 +1050,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let hosting = NSHostingController(rootView: SettingsView(store: store, updateChecker: updateChecker))
         let window = NSWindow(contentViewController: hosting)
         window.title = "StageBar 偏好设置"
-        window.styleMask = [.titled, .closable]
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.isReleasedWhenClosed = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.collectionBehavior = [.moveToActiveSpace]
         window.appearance = store.appearanceMode.nsAppearance
-        window.center()
+        window.minSize = NSSize(width: 660, height: 540)
+        window.setContentSize(NSSize(width: 700, height: 620))
+        centerWindowInsideWorkspace(window)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
         settingsWindow = window
@@ -1043,6 +1071,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func openAddAppWindow() {
         tooltipController.update(with: nil)
         if let existing = addAppWindow, existing.isVisible {
+            clampWindowInsideWorkspace(existing, workspace: remainingWorkspaceRect(), animated: false)
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate()
             return
@@ -1056,10 +1085,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 在别的桌面再次打开时把窗口带到当前桌面，而不是滑回它原来所在的桌面
         window.collectionBehavior = [.moveToActiveSpace]
         window.level = .floating
-        window.center()
+        centerWindowInsideWorkspace(window)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
         self.addAppWindow = window
+    }
+
+    /// 将浮窗/设置窗口居中在 StageBar 以外的剩余工作区（绝不落到停靠栏底下被自己遮住）。
+    private func centerWindowInsideWorkspace(_ window: NSWindow) {
+        let ws = remainingWorkspaceRect()
+        let size = window.frame.size
+        let w = min(size.width, ws.width)
+        let h = min(size.height, ws.height)
+        let x = (ws.midX - w * 0.5).rounded()
+        let y = (ws.midY - h * 0.5 + 12).rounded()
+        let clampedX = min(max(x, ws.minX), ws.maxX - w)
+        let clampedY = min(max(y, ws.minY), ws.maxY - h)
+        window.setFrame(NSRect(x: clampedX, y: clampedY, width: w, height: h), display: false)
+    }
+
+    /// 当停靠栏展开（58px → 232px）或换边时，把打开的设置/添加窗口推入剩余工作区，防止被 HUDPanel 遮盖。
+    private func clampWindowInsideWorkspace(_ window: NSWindow, workspace ws: NSRect, animated: Bool) {
+        var frame = window.frame
+        if frame.width > ws.width { frame.size.width = ws.width }
+        if frame.height > ws.height { frame.size.height = ws.height }
+        if frame.minX < ws.minX { frame.origin.x = ws.minX + 8 }
+        if frame.maxX > ws.maxX { frame.origin.x = max(ws.minX, ws.maxX - frame.width - 8) }
+        if frame.minY < ws.minY { frame.origin.y = ws.minY + 8 }
+        if frame.maxY > ws.maxY { frame.origin.y = max(ws.minY, ws.maxY - frame.height - 8) }
+        if frame != window.frame {
+            window.setFrame(frame, display: true, animate: animated)
+        }
     }
 
     // MARK: - Running Apps Drawer（全桌面运行中 · 未接管应用）

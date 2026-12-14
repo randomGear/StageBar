@@ -375,7 +375,7 @@ final class DesktopMCPService: @unchecked Sendable {
         switch method {
         case "initialize":
             let requestedVersion = params["protocolVersion"] as? String
-            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.9.0"
+            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.0"
             return AgentMCPServer.jsonRPCResult(id: id, result: [
                 "protocolVersion": (requestedVersion == "2024-11-05") ? "2024-11-05" : "2025-03-26",
                 "capabilities": ["tools": ["listChanged": false]],

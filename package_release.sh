@@ -8,7 +8,7 @@ APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 
 VERSION="${1:-}"
 if [[ -z "$VERSION" ]]; then
-  PLIST_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "0.7.1")
+  PLIST_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "0.10.0")
   VERSION="v${PLIST_VER}"
 fi
 

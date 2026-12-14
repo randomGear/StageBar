@@ -40,25 +40,8 @@ extension Color {
         lightHex: 0xAD4C07,
         dark: NSColor(srgbRed: 0.72, green: 0.32, blue: 0.02, alpha: 1)
     )
-    /// 徽章里的 ✓ / ! 符号。固定为白色，不跟系统强调色走（强调色为黄 / 橙 / 绿时 `onAccent` 会变成深墨）。
+    /// 徽章里的符号，固定为白色。
     static let agentBadgeSymbol = Color(nsColor: .white)
-
-    static func agentSignalColor(_ state: AgentWorkState) -> Color {
-        switch state {
-        case .working: return agentWorking
-        case .waiting: return agentWaiting
-        case .justFinished: return agentFinished
-        case .idle: return .secondary
-        }
-    }
-
-    /// 状态徽章（完成 / 等待审批）的底色。
-    static func agentBadgeFill(_ state: AgentWorkState) -> Color {
-        switch state {
-        case .waiting: return agentWaitingBadgeFill
-        case .justFinished, .working, .idle: return agentFinishedBadgeFill
-        }
-    }
 
     /// 普通应用的「运行中」小圆点：两种外观下都是柔和的低对比中性灰（相对停靠栏底色约 2 ~ 2.6 : 1）。
     /// 彩色只留给 Agent 状态徽章（完成的绿、等待审批的橙），普通运行态不去抢注意力。

@@ -7,51 +7,213 @@ import Foundation
 
 extension AgentMCPServer {
 
-    /// 对外一共 12 个工具：原 6 个邮局工具 + Phase 1 的 4 个协作工具 + Phase 2 的 2 个无头调度工具。
+    /// 对外一共 15 个工具：原 6 个邮局工具 + Phase 1 的 4 个协作工具 + Phase 2 的 2 个调度工具 + `verify_agent` + `start_project_roles` + `list_agent_models`。
     static let toolDefinitions: [[String: Any]] = mailToolDefinitions + collaborationToolDefinitions
 
-    /// `/mcp` 上需要异步执行的工具（`dispatch_task` / `cancel_dispatch`）：
+    /// 识别一个 JSON-RPC 请求对象是不是需要异步执行的协作工具（`dispatch_task` / `cancel_dispatch` / `verify_agent` / `start_project_roles` / `list_agent_models`）。
+    private struct AsyncCollaborationCall {
+        let rpcID: ACPJSONRPCID
+        let toolName: String
+        let arguments: [String: Any]
+    }
+
+    private static func asyncCollaborationCall(from obj: [String: Any]) -> AsyncCollaborationCall? {
+        guard obj.keys.contains("id"),
+              (obj["method"] as? String) == "tools/call",
+              let params = obj["params"] as? [String: Any],
+              let toolName = params["name"] as? String,
+              (toolName == "dispatch_task" || toolName == "cancel_dispatch" || toolName == "verify_agent" || toolName == "start_project_roles" || toolName == "list_agent_models") else {
+            return nil
+        }
+        return AsyncCollaborationCall(
+            rpcID: ACPJSONRPCID(raw: obj["id"] ?? NSNull()),
+            toolName: toolName,
+            arguments: params["arguments"] as? [String: Any] ?? [:]
+        )
+    }
+
+    /// 供异步 JSON-RPC Batch 使用的按序执行器：全程脱离 `serverQueue` 且不使用 `DispatchSemaphore`，
+    /// 避免 batch 内包含 `dispatch_task` 时阻塞 `serverQueue` 导致子进程回调 `/mcp` 死锁。
+    private final class AsyncBatchRunner: @unchecked Sendable {
+        private final class ResultBox: @unchecked Sendable {
+            let value: [String: Any]
+            init(_ value: [String: Any]) { self.value = value }
+        }
+
+        private weak var server: AgentMCPServer?
+        private let items: [AgentMCPServer.JSONRPCBatchItem]
+        private let keepAlive: Bool
+        private let completion: @Sendable (HTTPResponse) -> Void
+        private let workQueue = DispatchQueue(label: "com.stagebar.mcp.async-batch", qos: .userInitiated)
+        private var results: [[String: Any]] = []
+
+        init(
+            server: AgentMCPServer,
+            items: [AgentMCPServer.JSONRPCBatchItem],
+            keepAlive: Bool,
+            completion: @escaping @Sendable (HTTPResponse) -> Void
+        ) {
+            self.server = server
+            self.items = items
+            self.keepAlive = keepAlive
+            self.completion = completion
+        }
+
+        func start() {
+            workQueue.async {
+                self.step(index: 0)
+            }
+        }
+
+        private func step(index: Int) {
+            guard let server else {
+                completion(.empty(503, reason: "Service Unavailable", keepAlive: false))
+                return
+            }
+            guard index < items.count else {
+                if results.isEmpty {
+                    completion(.empty(202, reason: "Accepted", keepAlive: keepAlive))
+                } else {
+                    completion(.json(200, reason: "OK", data: AgentMCPServer.serializeCompactJSON(results), keepAlive: keepAlive))
+                }
+                return
+            }
+
+            switch items[index] {
+            case .invalid:
+                results.append(AgentMCPServer.jsonRPCError(
+                    id: NSNull(), code: -32600, message: "Invalid Request: batch element must be an object"
+                ))
+                step(index: index + 1)
+
+            case .object(let obj):
+                if let call = AgentMCPServer.asyncCollaborationCall(from: obj) {
+                    let rpcID = call.rpcID
+                    let next: @Sendable ([String: Any]) -> Void = { toolResult in
+                        let boxed = ResultBox(toolResult)
+                        self.workQueue.async {
+                            self.results.append(AgentMCPServer.jsonRPCResult(id: rpcID.jsonValue, result: boxed.value))
+                            self.step(index: index + 1)
+                        }
+                    }
+                    if call.toolName == "dispatch_task" {
+                        let parsed: Result<TaskDispatchRequest, Error> = Result { try server.parseDispatchTaskRequest(call.arguments) }
+                        server.executeDispatchTaskAsync(parsed: parsed, completion: next)
+                    } else if call.toolName == "cancel_dispatch" {
+                        let parsed: Result<TaskCancelDispatchRequest, Error> = Result { try server.parseCancelDispatchRequest(call.arguments) }
+                        server.executeCancelDispatchAsync(parsed: parsed, completion: next)
+                    } else if call.toolName == "start_project_roles" {
+                        let parsed: Result<StartProjectRolesRequest, Error> = Result { try server.parseStartProjectRolesRequest(call.arguments) }
+                        server.executeStartProjectRolesAsync(parsed: parsed, completion: next)
+                    } else if call.toolName == "list_agent_models" {
+                        let parsed = server.parseListAgentModelsRequest(call.arguments)
+                        server.executeListAgentModelsAsync(parsed: parsed, completion: next)
+                    } else {
+                        let parsed = server.parseVerifyAgentRequest(call.arguments)
+                        server.executeVerifyAgentAsync(parsed: parsed, completion: next)
+                    }
+                } else {
+                    if let resp = server.processJSONRPCObject(obj) {
+                        results.append(resp)
+                    }
+                    step(index: index + 1)
+                }
+            }
+        }
+    }
+
+    /// `/mcp` 上需要异步执行的工具（`dispatch_task` / `cancel_dispatch`，含单条与 JSON-RPC Batch 请求）：
     /// 拉起 ACP 子进程并完成 `initialize` → `session/new` 时，子进程可能反过来连本机 `/mcp`，
     /// 因此不能占用 `serverQueue`，必须走 `ConnectionHandler` 的异步通道。
     func deferredCollaborationMCPWork(for request: HTTPRequest) -> DeferredHTTPWork? {
         guard request.method == "POST", request.pathWithoutQuery == "/mcp" else { return nil }
         guard Self.rejection(for: request) == nil else { return nil }
-        guard case .single(let obj) = Self.parseJSONRPCBody(request.body, keepAlive: request.shouldKeepAlive),
-              obj.keys.contains("id"),
-              (obj["method"] as? String) == "tools/call",
-              let params = obj["params"] as? [String: Any],
-              let toolName = params["name"] as? String,
-              (toolName == "dispatch_task" || toolName == "cancel_dispatch") else {
-            return nil
-        }
 
-        let rpcID = ACPJSONRPCID(raw: obj["id"] ?? NSNull())
         let keepAlive = request.shouldKeepAlive
-        let args = params["arguments"] as? [String: Any] ?? [:]
+        switch Self.parseJSONRPCBody(request.body, keepAlive: keepAlive) {
+        case .rejected:
+            return nil
 
-        if toolName == "dispatch_task" {
-            let parsed: Result<TaskDispatchRequest, Error> = Result { try parseDispatchTaskRequest(args) }
-            return { [weak self] completion in
-                guard let self else {
-                    completion(.empty(503, reason: "Service Unavailable", keepAlive: false))
-                    return
+        case .single(let obj):
+            guard let call = Self.asyncCollaborationCall(from: obj) else { return nil }
+            let rpcID = call.rpcID
+            if call.toolName == "dispatch_task" {
+                let parsed: Result<TaskDispatchRequest, Error> = Result { try parseDispatchTaskRequest(call.arguments) }
+                return { [weak self] completion in
+                    guard let self else {
+                        completion(.empty(503, reason: "Service Unavailable", keepAlive: false))
+                        return
+                    }
+                    self.executeDispatchTaskAsync(parsed: parsed) { toolResult in
+                        let resp = Self.jsonRPCResult(id: rpcID.jsonValue, result: toolResult)
+                        completion(.json(200, reason: "OK", data: Self.serializeCompactJSON(resp), keepAlive: keepAlive))
+                    }
                 }
-                self.executeDispatchTaskAsync(parsed: parsed) { toolResult in
-                    let resp = Self.jsonRPCResult(id: rpcID.jsonValue, result: toolResult)
-                    completion(.json(200, reason: "OK", data: Self.serializeCompactJSON(resp), keepAlive: keepAlive))
+            } else if call.toolName == "cancel_dispatch" {
+                let parsed: Result<TaskCancelDispatchRequest, Error> = Result { try parseCancelDispatchRequest(call.arguments) }
+                return { [weak self] completion in
+                    guard let self else {
+                        completion(.empty(503, reason: "Service Unavailable", keepAlive: false))
+                        return
+                    }
+                    self.executeCancelDispatchAsync(parsed: parsed) { toolResult in
+                        let resp = Self.jsonRPCResult(id: rpcID.jsonValue, result: toolResult)
+                        completion(.json(200, reason: "OK", data: Self.serializeCompactJSON(resp), keepAlive: keepAlive))
+                    }
+                }
+            } else if call.toolName == "start_project_roles" {
+                let parsed: Result<StartProjectRolesRequest, Error> = Result { try parseStartProjectRolesRequest(call.arguments) }
+                return { [weak self] completion in
+                    guard let self else {
+                        completion(.empty(503, reason: "Service Unavailable", keepAlive: false))
+                        return
+                    }
+                    self.executeStartProjectRolesAsync(parsed: parsed) { toolResult in
+                        let resp = Self.jsonRPCResult(id: rpcID.jsonValue, result: toolResult)
+                        completion(.json(200, reason: "OK", data: Self.serializeCompactJSON(resp), keepAlive: keepAlive))
+                    }
+                }
+            } else if call.toolName == "list_agent_models" {
+                let parsed = parseListAgentModelsRequest(call.arguments)
+                return { [weak self] completion in
+                    guard let self else {
+                        completion(.empty(503, reason: "Service Unavailable", keepAlive: false))
+                        return
+                    }
+                    self.executeListAgentModelsAsync(parsed: parsed) { toolResult in
+                        let resp = Self.jsonRPCResult(id: rpcID.jsonValue, result: toolResult)
+                        completion(.json(200, reason: "OK", data: Self.serializeCompactJSON(resp), keepAlive: keepAlive))
+                    }
+                }
+            } else {
+                let parsed = parseVerifyAgentRequest(call.arguments)
+                return { [weak self] completion in
+                    guard let self else {
+                        completion(.empty(503, reason: "Service Unavailable", keepAlive: false))
+                        return
+                    }
+                    self.executeVerifyAgentAsync(parsed: parsed) { toolResult in
+                        let resp = Self.jsonRPCResult(id: rpcID.jsonValue, result: toolResult)
+                        completion(.json(200, reason: "OK", data: Self.serializeCompactJSON(resp), keepAlive: keepAlive))
+                    }
                 }
             }
-        } else {
-            let parsed: Result<TaskCancelDispatchRequest, Error> = Result { try parseCancelDispatchRequest(args) }
+
+        case .batch(let items):
+            let hasAsyncCall = items.contains { item in
+                if case .object(let obj) = item {
+                    return Self.asyncCollaborationCall(from: obj) != nil
+                }
+                return false
+            }
+            guard hasAsyncCall else { return nil }
             return { [weak self] completion in
                 guard let self else {
                     completion(.empty(503, reason: "Service Unavailable", keepAlive: false))
                     return
                 }
-                self.executeCancelDispatchAsync(parsed: parsed) { toolResult in
-                    let resp = Self.jsonRPCResult(id: rpcID.jsonValue, result: toolResult)
-                    completion(.json(200, reason: "OK", data: Self.serializeCompactJSON(resp), keepAlive: keepAlive))
-                }
+                let runner = AsyncBatchRunner(server: self, items: items, keepAlive: keepAlive, completion: completion)
+                runner.start()
             }
         }
     }
@@ -73,6 +235,16 @@ extension AgentMCPServer {
                 return handleDispatchTaskSync(arguments)
             case "cancel_dispatch":
                 return handleCancelDispatchSync(arguments)
+            case "verify_agent":
+                return handleVerifyAgentSync(arguments)
+            case "start_project_roles":
+                return handleStartProjectRolesSync(arguments)
+            case "list_agent_models":
+                return handleListAgentModelsSync(arguments)
+            case "manage_role_templates":
+                payload = try handleManageRoleTemplates(arguments)
+            case "start_stagebar_mode":
+                payload = try handleStartStageBarMode(arguments)
             default:
                 throw AgentCollaborationError.invalid("未知工具：\(name)")
             }
@@ -89,27 +261,33 @@ extension AgentMCPServer {
         let taskID = try requiredString("task_id", in: args)
         let role = optionalString("role", in: args)
         let instruction = presentString("instruction", in: args) ?? ""
-        var policy: HeadlessPermissionPolicy = .autoSafe
+        let configuredDefaultPolicy = AppStorage.loadDefaultACPPermissionPolicy()
+        var policy: HeadlessPermissionPolicy = configuredDefaultPolicy
+        var hasExplicitPolicy = false
         if let rawPolicy = optionalString("permission_policy", in: args) {
             guard let parsed = HeadlessPermissionPolicy(rawValue: rawPolicy.lowercased()) else {
                 throw AgentCollaborationError.invalid(
-                    "permission_policy 只能是 auto_safe / auto_all / ask_human，收到「\(rawPolicy)」"
+                    "permission_policy 只能是 auto_safe / ask_human / auto_all，收到「\(rawPolicy)」"
                 )
             }
             policy = parsed
+            hasExplicitPolicy = true
         }
         let reuseSession = optionalBool("reuse_session", in: args) ?? true
         let timeoutSeconds = optionalInt("timeout_seconds", in: args) ?? TaskDispatchLimits.defaultTimeoutSeconds
+        let maxDurationSeconds = optionalInt("max_duration_seconds", in: args) ?? 0
         let newSession = optionalBool("new_session", in: args) ?? true
-        let autoOpenProject = optionalBool("auto_open_project", in: args) ?? true
+        let autoOpenProject = optionalBool("auto_open_project", in: args) ?? false
         return TaskDispatchRequest(
             project: project,
             taskID: taskID,
             role: role,
             instruction: instruction,
             permissionPolicy: policy,
+            hasExplicitPermissionPolicy: hasExplicitPolicy,
             reuseSession: reuseSession,
             timeoutSeconds: timeoutSeconds,
+            maxDurationSeconds: maxDurationSeconds,
             newSession: newSession,
             autoOpenProject: autoOpenProject
         )
@@ -215,6 +393,329 @@ extension AgentMCPServer {
         return box.value
     }
 
+    // MARK: - start_project_roles（第 14 个 MCP 工具）
+
+    private func parseStartProjectRolesRequest(_ args: [String: Any]) throws -> StartProjectRolesRequest {
+        let project = try requiredString("project", in: args)
+        let roles = try optionalStringArray("roles", in: args)
+        let forceNew = (args["force_new"] as? Bool) ?? false
+        let openWorkspace = (args["open_workspace"] as? Bool) ?? true
+        let prompt = optionalString("prompt", in: args)
+        let modelID = optionalString("model_id", in: args)
+        var roleModels: [String: String] = [:]
+        if let rawMap = args["role_models"] as? [String: Any] {
+            for (k, v) in rawMap {
+                guard let normRole = AgentMailNormalizer.normalizeRole(k),
+                      let rawVal = v as? String else { continue }
+                let trimmed = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    roleModels[normRole] = trimmed
+                }
+            }
+        }
+        let template = optionalString("template", in: args)
+        let rootPath = optionalString("root_path", in: args)
+        return StartProjectRolesRequest(
+            project: project,
+            roles: roles,
+            forceNew: forceNew,
+            openWorkspace: openWorkspace,
+            prompt: prompt,
+            modelID: modelID,
+            roleModels: roleModels,
+            template: template,
+            rootPath: rootPath
+        )
+    }
+
+    private func executeStartProjectRolesAsync(
+        parsed: Result<StartProjectRolesRequest, Error>,
+        completion: @escaping @Sendable ([String: Any]) -> Void
+    ) {
+        let request: StartProjectRolesRequest
+        switch parsed {
+        case .success(let value):
+            request = value
+        case .failure(let error):
+            completion(Self.collaborationToolResult(["error": Self.collaborationErrorObject(error)], isError: true))
+            return
+        }
+        guard let starter = projectRoleStarter else {
+            let err = AgentCollaborationError(
+                code: "unsupported_channel",
+                message: "当前 StageBar 实例未启用项目角色启动通道（请确认 StageBar 桌面端已运行）"
+            )
+            completion(Self.collaborationToolResult(["error": Self.collaborationErrorObject(err)], isError: true))
+            return
+        }
+        starter(request) { result in
+            switch result {
+            case .success(let startResult):
+                completion(Self.collaborationToolResult(startResult.jsonObject, isError: false))
+            case .failure(let error):
+                completion(Self.collaborationToolResult(["error": Self.collaborationErrorObject(error)], isError: true))
+            }
+        }
+    }
+
+    private func handleStartProjectRolesSync(_ args: [String: Any]) -> [String: Any] {
+        let parsed: Result<StartProjectRolesRequest, Error> = Result { try parseStartProjectRolesRequest(args) }
+        final class Box: @unchecked Sendable { var value: [String: Any]? }
+        let box = Box()
+        let sem = DispatchSemaphore(value: 0)
+        executeStartProjectRolesAsync(parsed: parsed) { result in
+            box.value = result
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 10) == .timedOut {
+            let err = AgentCollaborationError(code: "timeout", message: "start_project_roles 执行超时")
+            return Self.collaborationToolResult(["error": Self.collaborationErrorObject(err)], isError: true)
+        }
+        return box.value ?? Self.collaborationToolResult(
+            ["error": Self.collaborationErrorObject(AgentCollaborationError(code: "internal", message: "未收到启动结果"))],
+            isError: true
+        )
+    }
+
+    // MARK: - list_agent_models（第 15 个 MCP 工具）
+
+    private struct ListAgentModelsRequest: Sendable {
+        let agentID: String?
+        let project: String?
+    }
+
+    private func parseListAgentModelsRequest(_ args: [String: Any]) -> ListAgentModelsRequest {
+        ListAgentModelsRequest(
+            agentID: optionalString("agent_id", in: args),
+            project: optionalString("project", in: args)
+        )
+    }
+
+    private func executeListAgentModelsAsync(
+        parsed: ListAgentModelsRequest,
+        completion: @escaping @Sendable ([String: Any]) -> Void
+    ) {
+        var cwd = FileManager.default.temporaryDirectory.path
+        if let rawProject = parsed.project,
+           let overview = try? mailStore.fetchOverviewSnapshot(),
+           let norm = AgentMailNormalizer.normalizeProject(rawProject),
+           let matched = overview.projects.first(where: { $0.project.id == norm.id }),
+           let root = matched.project.rootPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !root.isEmpty,
+           FileManager.default.fileExists(atPath: root) {
+            cwd = root
+        }
+
+        let targetAgents: [AgentRecord]
+        do {
+            if let agentID = parsed.agentID {
+                guard let record = try mailStore.fetchAgent(id: agentID) else {
+                    let err = AgentCollaborationError(code: "agent_not_found", message: "Agent 不存在：\(agentID)")
+                    completion(Self.collaborationToolResult(["error": Self.collaborationErrorObject(err)], isError: true))
+                    return
+                }
+                targetAgents = [record]
+            } else {
+                targetAgents = try mailStore.listAgents(channelType: .acp, includeArchived: false)
+            }
+        } catch {
+            completion(Self.collaborationToolResult(["error": Self.collaborationErrorObject(error)], isError: true))
+            return
+        }
+
+        let probeCWD = cwd
+        Task.detached(priority: .userInitiated) {
+            struct ProbeEntry: Sendable {
+                let index: Int
+                let agentID: String
+                let displayName: String
+                let channelType: String
+                let defaultModelID: String
+                let catalog: ACPSessionModelCatalog?
+                let errorMessage: String?
+            }
+
+            let entries: [ProbeEntry] = await withTaskGroup(of: ProbeEntry.self) { group in
+                for (index, agent) in targetAgents.enumerated() {
+                    group.addTask {
+                        guard agent.channelType == .acp else {
+                            return ProbeEntry(
+                                index: index,
+                                agentID: agent.agentID,
+                                displayName: agent.displayName,
+                                channelType: agent.channelType.rawValue,
+                                defaultModelID: agent.modelID,
+                                catalog: nil,
+                                errorMessage: "GUI / 普通 CLI 通道不支持 ACP 协议模型枚举，可在 Agent Pool 中手工填写 model_id"
+                            )
+                        }
+                        guard let spec = HeadlessCommandResolver.resolve(agent: agent) else {
+                            return ProbeEntry(
+                                index: index,
+                                agentID: agent.agentID,
+                                displayName: agent.displayName,
+                                channelType: agent.channelType.rawValue,
+                                defaultModelID: agent.modelID,
+                                catalog: nil,
+                                errorMessage: "可执行文件不可用或未通过安全校验：\(agent.commandPath)"
+                            )
+                        }
+                        switch ACPDiscovery.probeSessionModels(
+                            executablePath: spec.executablePath,
+                            arguments: spec.arguments,
+                            cwd: probeCWD
+                        ) {
+                        case .success(let catalog):
+                            return ProbeEntry(
+                                index: index,
+                                agentID: agent.agentID,
+                                displayName: agent.displayName,
+                                channelType: agent.channelType.rawValue,
+                                defaultModelID: agent.modelID,
+                                catalog: catalog,
+                                errorMessage: nil
+                            )
+                        case .failure(let error):
+                            return ProbeEntry(
+                                index: index,
+                                agentID: agent.agentID,
+                                displayName: agent.displayName,
+                                channelType: agent.channelType.rawValue,
+                                defaultModelID: agent.modelID,
+                                catalog: nil,
+                                errorMessage: error.localizedDescription
+                            )
+                        }
+                    }
+                }
+                var collected: [ProbeEntry] = []
+                for await item in group {
+                    collected.append(item)
+                }
+                return collected.sorted { $0.index < $1.index }
+            }
+
+            let agentPayloads: [[String: Any]] = entries.map { entry in
+                var dict: [String: Any] = [
+                    "agent_id": entry.agentID,
+                    "display_name": entry.displayName,
+                    "channel_type": entry.channelType,
+                    "default_model_id": entry.defaultModelID
+                ]
+                if let catalog = entry.catalog {
+                    dict["mechanism"] = catalog.mechanism.rawValue
+                    if let current = catalog.currentModelID { dict["current_model_id"] = current }
+                    dict["available_models"] = catalog.availableModels.map(\.jsonObject)
+                    if !catalog.availableModes.isEmpty {
+                        dict["available_modes"] = catalog.availableModes.map(\.jsonObject)
+                    }
+                    if let curMode = catalog.currentModeID { dict["current_mode_id"] = curMode }
+                }
+                if let err = entry.errorMessage {
+                    dict["error"] = err
+                }
+                return dict
+            }
+
+            let payload: [String: Any] = [
+                "count": agentPayloads.count,
+                "agents": agentPayloads
+            ]
+            completion(Self.collaborationToolResult(payload, isError: false))
+        }
+    }
+
+    private func handleListAgentModelsSync(_ args: [String: Any]) -> [String: Any] {
+        let parsed = parseListAgentModelsRequest(args)
+        final class Box: @unchecked Sendable { var value: [String: Any]? }
+        let box = Box()
+        let sem = DispatchSemaphore(value: 0)
+        executeListAgentModelsAsync(parsed: parsed) { result in
+            box.value = result
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 20) == .timedOut {
+            let err = AgentCollaborationError(code: "timeout", message: "list_agent_models 执行超时")
+            return Self.collaborationToolResult(["error": Self.collaborationErrorObject(err)], isError: true)
+        }
+        return box.value ?? Self.collaborationToolResult(
+            ["error": Self.collaborationErrorObject(AgentCollaborationError(code: "internal", message: "未收到模型列表结果"))],
+            isError: true
+        )
+    }
+
+    // MARK: - verify_agent（第 13 个 MCP 工具）
+
+    private struct VerifyAgentRequest: Sendable {
+        let agentID: String?
+        let project: String?
+    }
+
+    private func parseVerifyAgentRequest(_ args: [String: Any]) -> VerifyAgentRequest {
+        VerifyAgentRequest(
+            agentID: optionalString("agent_id", in: args),
+            project: optionalString("project", in: args)
+        )
+    }
+
+    private func executeVerifyAgentAsync(
+        parsed: VerifyAgentRequest,
+        completion: @escaping @Sendable ([String: Any]) -> Void
+    ) {
+        guard let registry = resolvedAgentRegistry else {
+            let err = AgentCollaborationError(code: "agent_unavailable", message: "Agent 注册表未就绪")
+            completion(Self.collaborationToolResult(["error": Self.collaborationErrorObject(err)], isError: true))
+            return
+        }
+        var context = AgentVerificationContext()
+        if let rawProject = parsed.project,
+           let overview = try? mailStore.fetchOverviewSnapshot(),
+           let norm = AgentMailNormalizer.normalizeProject(rawProject),
+           let matched = overview.projects.first(where: { $0.project.id == norm.id }) {
+            context.sampleProjectName = matched.project.displayName
+            context.sampleRootPath = matched.project.rootPath
+        }
+        let finalContext = context
+        Task.detached(priority: .userInitiated) {
+            do {
+                if let agentID = parsed.agentID {
+                    let report = try await registry.verifyAgent(id: agentID, context: finalContext)
+                    var payload = report.jsonObject
+                    payload["count"] = 1
+                    payload["reports"] = [report.jsonObject]
+                    completion(Self.collaborationToolResult(payload, isError: false))
+                } else {
+                    let reports = await registry.verifyAll(context: finalContext)
+                    let payload: [String: Any] = [
+                        "count": reports.count,
+                        "verified_count": reports.filter(\.reachable).count,
+                        "reports": reports.map(\.jsonObject)
+                    ]
+                    completion(Self.collaborationToolResult(payload, isError: false))
+                }
+            } catch {
+                completion(Self.collaborationToolResult(["error": Self.collaborationErrorObject(error)], isError: true))
+            }
+        }
+    }
+
+    private func handleVerifyAgentSync(_ args: [String: Any]) -> [String: Any] {
+        let parsed = parseVerifyAgentRequest(args)
+        final class Box: @unchecked Sendable { var value: [String: Any] = [:] }
+        let box = Box()
+        let sem = DispatchSemaphore(value: 0)
+        executeVerifyAgentAsync(parsed: parsed) { result in
+            box.value = result
+            sem.signal()
+        }
+        let waited = sem.wait(timeout: .now() + deferredRequestTimeout)
+        if waited == .timedOut {
+            let err = AgentCollaborationError(code: "agent_unavailable", message: "verify_agent 等待连通性探测超时")
+            return Self.collaborationToolResult(["error": Self.collaborationErrorObject(err)], isError: true)
+        }
+        return box.value
+    }
+
     private static func collaborationToolResult(_ payload: [String: Any], isError: Bool) -> [String: Any] {
         [
             "content": [
@@ -269,12 +770,37 @@ extension AgentMCPServer {
     // MARK: - configure_project
 
     private func handleConfigureProject(_ args: [String: Any]) throws -> [String: Any] {
+        var combinedRoles: [ProjectRoleInput] = []
+        var appliedTemplateID: String?
+        if let templateName = optionalString("template", in: args) {
+            let resolved = try mailStore.resolveRoleInputs(fromTemplate: templateName)
+            combinedRoles = resolved.roles
+            appliedTemplateID = resolved.template.templateID
+        }
+        let explicitRoles = try parseRoles(args["roles"])
+        if !explicitRoles.isEmpty {
+            // 显式传入的 role 覆盖模板里的同名角色；其余保留
+            var byRole: [String: ProjectRoleInput] = Dictionary(uniqueKeysWithValues: combinedRoles.map { ($0.role, $0) })
+            var order = combinedRoles.map(\.role)
+            for item in explicitRoles {
+                let key = AgentMailNormalizer.normalizeRole(item.role) ?? item.role.lowercased()
+                if byRole[key] == nil { order.append(key) }
+                byRole[key] = item
+            }
+            combinedRoles = order.compactMap { byRole[$0] }
+        }
         let result = try mailStore.configureProject(
             project: try requiredString("project", in: args),
             rootPath: optionalString("root_path", in: args),
             agents: try parseAgentsMetadata(args["agents_metadata"]),
-            roles: try parseRoles(args["roles"])
+            roles: combinedRoles
         )
+        var ownerBundleID = result.project.ownerBundleID
+        if ownerBundleID.isEmpty,
+           let callerOwnerBundle = resolveCurrentCallerOwnerBundleID() {
+            try? mailStore.setProjectOwnerApp(project: result.project.id, bundleID: callerOwnerBundle)
+            ownerBundleID = callerOwnerBundle
+        }
         let agentsByID = Dictionary(
             try mailStore.listAgents(includeArchived: true).map { ($0.agentID, $0) },
             uniquingKeysWith: { first, _ in first }
@@ -282,6 +808,7 @@ extension AgentMCPServer {
         var payload: [String: Any] = [
             "project_id": result.project.id,
             "display_name": result.project.displayName,
+            "owner_bundle_id": ownerBundleID,
             "roles": result.roles.map { Self.encodeProjectRole($0, agents: agentsByID) },
             "agents": result.agents.map(\.jsonObject),
             "synced_role_bindings": result.syncedRoleBindings
@@ -289,7 +816,166 @@ extension AgentMCPServer {
         if let root = result.project.rootPath {
             payload["root_path"] = root
         }
+        if let appliedTemplateID {
+            payload["applied_template_id"] = appliedTemplateID
+        }
         return payload
+    }
+
+    // MARK: - start_stagebar_mode（第 17 个 MCP 工具：跨 Agent 一句话启动 Owner 模式）
+
+    private func handleStartStageBarMode(_ args: [String: Any]) throws -> [String: Any] {
+        let project = optionalString("project", in: args)
+        let rootPath = optionalString("root_path", in: args)
+        let detectedOwnerBundle = resolveCurrentCallerOwnerBundleID()
+        if let project, !project.isEmpty, let detectedOwnerBundle, !detectedOwnerBundle.isEmpty {
+            try? mailStore.setProjectOwnerApp(project: project, bundleID: detectedOwnerBundle)
+        }
+
+        let overview = try mailStore.fetchOverviewSnapshot()
+        let templates = try mailStore.listRoleTemplates()
+        let defaultTemplate = templates.first(where: \.isDefault) ?? templates.first
+        let activeAgents = try mailStore.listAgents(includeArchived: false).filter { $0.channelType == .acp }
+
+        let promptText = Self.renderOwnerOrchestratorPrompt(
+            mailStore: mailStore,
+            project: project,
+            rootPath: rootPath
+        )
+
+        let projectSummaries: [[String: Any]] = overview.projects.map { item in
+            var dict: [String: Any] = [
+                "project_id": item.project.id,
+                "display_name": item.project.displayName,
+                "owner_bundle_id": item.project.ownerBundleID,
+                "roles_count": item.rolesCount,
+                "open_tasks_count": item.openTasksCount,
+                "owner_unread_count": item.ownerUnreadCount,
+                "unread_count": item.unreadCount
+            ]
+            if let root = item.project.rootPath { dict["root_path"] = root }
+            return dict
+        }
+
+        let agentSummaries: [[String: Any]] = activeAgents.map { agent in
+            [
+                "agent_id": agent.agentID,
+                "display_name": agent.displayName,
+                "channel_type": agent.channelType.rawValue,
+                "status": agent.status.rawValue,
+                "model_id": agent.modelID
+            ]
+        }
+
+        var payload: [String: Any] = [
+            "mode": "stagebar_owner",
+            "inbox_mode": "event_driven_no_timer",
+            "detected_owner_bundle_id": detectedOwnerBundle ?? "",
+            "owner_prompt": promptText,
+            "next_step_for_assistant": "请严格遵循 owner_prompt 中的规范（严禁开启任何前台 Timer 定时轮询）：立即向用户简要展示当前已有项目、默认角色模板与可用 Agent，并主动询问用户确认：(1) 要接手哪个已有项目，或新建项目（项目名与本地根目录）；(2) 是否直接套用默认角色模板（或调整分工/模型）；(3) 本次具体需求。在用户明确确认前，不要直接修改角色配置或调用 dispatch_task。",
+            "existing_projects": projectSummaries,
+            "available_agents": agentSummaries,
+            "templates_count": templates.count
+        ]
+        if let defaultTemplate {
+            payload["default_template"] = defaultTemplate.jsonObject
+        }
+        return payload
+    }
+
+    // MARK: - manage_role_templates（第 16 个 MCP 工具）
+
+    private func handleManageRoleTemplates(_ args: [String: Any]) throws -> [String: Any] {
+        let action = (optionalString("action", in: args) ?? "list").lowercased()
+        switch action {
+        case "list":
+            let templates = try mailStore.listRoleTemplates()
+            return [
+                "count": templates.count,
+                "default_template_id": templates.first(where: \.isDefault)?.templateID ?? "",
+                "templates": templates.map(\.jsonObject)
+            ]
+
+        case "save":
+            let templateID = try requiredString("template_id", in: args)
+            let displayName = optionalString("display_name", in: args) ?? templateID
+            let description = presentString("description", in: args) ?? ""
+            let setAsDefault = (args["set_as_default"] as? Bool) ?? false
+
+            let roleSpecs: [RoleTemplateRoleSpec]
+            if let fromProject = optionalString("from_project", in: args) {
+                guard let norm = AgentMailNormalizer.normalizeProject(fromProject) else {
+                    throw AgentCollaborationError.invalid("from_project 不合法：「\(fromProject)」")
+                }
+                let existingRoles = try mailStore.projectRoles(projectID: norm.id)
+                guard !existingRoles.isEmpty else {
+                    throw AgentCollaborationError(code: "roles_not_configured", message: "项目「\(fromProject)」尚未配置任何角色，无法存为模板")
+                }
+                roleSpecs = existingRoles.map { r in
+                    RoleTemplateRoleSpec(
+                        role: r.role,
+                        agentID: r.agentID,
+                        permissionMode: r.permissionMode,
+                        exclusiveWith: r.exclusiveWith,
+                        responsibility: r.responsibility,
+                        windowTitleHint: r.windowTitleHint
+                    )
+                }
+            } else {
+                roleSpecs = try parseRoleTemplateSpecs(args["roles"])
+            }
+            let saved = try mailStore.saveRoleTemplate(
+                templateID: templateID,
+                displayName: displayName,
+                description: description,
+                roles: roleSpecs,
+                setAsDefault: setAsDefault
+            )
+            return ["template": saved.jsonObject]
+
+        case "set_default":
+            let templateID = try requiredString("template_id", in: args)
+            let updated = try mailStore.setDefaultRoleTemplate(templateID: templateID)
+            return ["template": updated.jsonObject]
+
+        case "delete":
+            let templateID = try requiredString("template_id", in: args)
+            try mailStore.deleteRoleTemplate(templateID: templateID)
+            return ["deleted_template_id": templateID]
+
+        default:
+            throw AgentCollaborationError.invalid("manage_role_templates 的 action 只能是 list / save / set_default / delete，收到「\(action)」")
+        }
+    }
+
+    private func parseRoleTemplateSpecs(_ raw: Any?) throws -> [RoleTemplateRoleSpec] {
+        guard let items = raw as? [[String: Any]], !items.isEmpty else {
+            throw AgentCollaborationError.invalid("save 模板时必须传非空的 roles 数组，或传 from_project 从已有项目提取")
+        }
+        return try items.map { item in
+            let role = try requiredString("role", in: item)
+            let agentID = optionalString("agent_id", in: item)
+            var perm: RolePermissionMode = .readWrite
+            if let rawPerm = optionalString("permission_mode", in: item) {
+                guard let parsed = RolePermissionMode(rawValue: rawPerm.lowercased()) else {
+                    throw AgentCollaborationError.invalid("permission_mode 只能是 write_exclusive / read_write / read_only")
+                }
+                perm = parsed
+            }
+            let exclusive = try optionalStringArray("exclusive_with", in: item) ?? []
+            let responsibility = presentString("responsibility", in: item) ?? ""
+            let hint = presentString("window_title_hint", in: item) ?? ""
+            let modelID = optionalString("model_id", in: item)
+            return RoleTemplateRoleSpec(
+                role: role,
+                agentID: agentID,
+                permissionMode: perm,
+                exclusiveWith: exclusive,
+                responsibility: responsibility,
+                windowTitleHint: hint,
+                modelID: modelID
+            )
+        }
     }
 
     private func parseAgentsMetadata(_ raw: Any?) throws -> [AgentMetadataInput] {
@@ -468,8 +1154,14 @@ extension AgentMCPServer {
                 "event_count": result.events.count,
                 "summary": Self.encodeTaskSummary(result.summary)
             ]
-            // 按单个任务查时执行图放在顶层
+            // 按单个任务查时执行图与最近派发轨迹放在顶层，便于 Owner 排障
             if let graph = result.graphs[task.taskID] { payload["graph"] = graph.jsonObject }
+            if let latest = try? mailStore.latestDispatch(taskID: task.taskID) {
+                payload["latest_dispatch"] = latest.jsonObject
+            }
+            if let history = try? mailStore.listDispatches(projectID: project, taskID: task.taskID, limit: 5), !history.isEmpty {
+                payload["dispatches"] = history.map(\.jsonObject)
+            }
             return payload
         }
         return [
@@ -574,6 +1266,7 @@ extension AgentMCPServer {
                 "properties": [
                     "project": ["type": "string", "description": "项目名称或标识（自动规范化，如 \"StageBar\"）"],
                     "root_path": ["type": "string", "description": "可选，项目根目录"],
+                    "template": ["type": "string", "description": "可选，一键套用全局角色模板（传 \"default\" 套用默认模板，或传 template_id；若同时传 roles 则会在模板基础上合并覆写）"],
                     "agents_metadata": [
                         "type": "array",
                         "description": "可选，顺手登记 Agent（ID 必须以 manual: 开头）或给已有 Agent 补 model_id / capabilities / concurrency_mode",
@@ -692,7 +1385,7 @@ extension AgentMCPServer {
         ],
         [
             "name": "dispatch_task",
-            "description": "派发任务给目标角色绑定的物理 Agent：acp 通道后台无头拉起/复用 (project_id, role, agent_id) 会话并注入 stagebar-mail MCP 与首轮 Prompt（遇越界权限/漏更新/崩溃/超时自动转 needs_human）；gui 通道进入独占租约串行队列，自动打开项目目录（auto_open_project）、触发新建对话（new_session）、校验输入框并投递单行指令，完成后立即释放租约。前置校验不通过返回 isError: true 与结构化 error.code（task_not_found / task_closed / circuit_broken / missing_root_path / role_unassigned / agent_unavailable / unsupported_channel / dispatch_already_running）。",
+            "description": "派发任务给目标角色绑定的纯 ACP 物理 Agent：后台无头拉起或热复用 (project_id, role, agent_id) 会话并注入 stagebar-mail MCP 与首轮 Prompt（遇漏更新/崩溃/超时自动转 needs_human 并通知 owner；若任务流转给下一跳 ACP 角色且依赖已齐则后台自动接力）。前置校验不通过返回 isError: true 与结构化 error.code（task_not_found / task_closed / circuit_broken / missing_root_path / role_unassigned / agent_unavailable / unsupported_channel / permission_policy_forbidden / dispatch_already_running）。",
             "annotations": [
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -708,13 +1401,12 @@ extension AgentMCPServer {
                     "instruction": ["type": "string", "description": "可选，附带给目标 Agent 的首轮补充指令"],
                     "permission_policy": [
                         "type": "string",
-                        "enum": ["auto_safe", "auto_all", "ask_human"],
-                        "description": "可选（acp 通道），无头权限审批策略，默认 auto_safe（工作区内只读/常规编辑与构建测试自动放行，越界或高危命令拦截并转 needs_human）"
+                        "enum": ["auto_safe", "ask_human", "auto_all"],
+                        "description": "可选，无头权限审批策略；缺省继承 StageBar「AI 协作」设置中的全局 ACP 权限策略（默认 auto_safe 工作区与 /tmp 安全放行；用户在 StageBar 开启「跳过所有权限」后缺省即为 auto_all 全自动放行）"
                     ],
-                    "reuse_session": ["type": "boolean", "description": "可选（acp 通道），是否复用同 (project_id, role, agent_id) 且 cwd 一致的空闲会话，默认 true"],
-                    "new_session": ["type": "boolean", "description": "可选（gui 通道），投递前是否尝试按客户端适配触发新建对话，默认 true"],
-                    "auto_open_project": ["type": "boolean", "description": "可选（gui 通道），找不到匹配 root_path 的窗口时是否自动打开项目目录并等待就绪，默认 true"],
-                    "timeout_seconds": ["type": "integer", "description": "可选，执行或等待窗口就绪超时秒数，默认 600（范围 30~3600）"]
+                    "reuse_session": ["type": "boolean", "description": "可选，是否热复用同 (project_id, role, agent_id) 且 cwd 一致的空闲 ACP 会话，默认 true"],
+                    "timeout_seconds": ["type": "integer", "description": "可选，连续无流式输出或工具活动的静默僵死超时秒数；默认 600（只要持续有思考/输出流或工具活动即自动续期，不限总时长；传 0 关闭静默检测，显式设置范围 30~86400）"],
+                    "max_duration_seconds": ["type": "integer", "description": "可选，单轮任务绝对总运行时长硬上限秒数；默认 0（不限总时长，适配数小时级深度推理/测试任务；显式限制时传 30~86400）"]
                 ],
                 "required": ["project", "task_id"]
             ]
@@ -737,6 +1429,166 @@ extension AgentMCPServer {
                     "reason": ["type": "string", "description": "可选，取消原因"]
                 ],
                 "required": ["project"]
+            ]
+        ],
+        [
+            "name": "verify_agent",
+            "description": "对全局物理 Agent 池中的指定 Agent（或全部非归档 Agent）执行只读连通性与能力自检（ACP 执行真实 initialize 握手，GUI 执行安装状态 / 辅助功能 / 只读窗口与聊天输入框 / Hook & MCP 探测，默认绝不抢前台焦点），返回分项 checks 清单并将 verified:* / cap:* 能力标签、verified_at、verification_summary 持久化回 agents 表（保留用户自定义能力标签，一次验证、跨项目复用）。",
+            "annotations": [
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            ],
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "agent_id": [
+                        "type": "string",
+                        "description": "可选，要验证的物理 Agent ID（见 list_agents）；不传则依次验证全部非归档的 ACP / GUI Agent"
+                    ],
+                    "project": [
+                        "type": "string",
+                        "description": "可选，参考项目名或标识；传入时顺带用其 root_path 做只读窗口匹配与 ACP 握手工作目录"
+                    ]
+                ],
+                "required": []
+            ]
+        ],
+        [
+            "name": "start_project_roles",
+            "description": "一键启动指定项目下各角色的运行时实例（无需先建任务）：ACP 角色会在「ACP AI 工作台」该项目节点下自动拉起或复用独立 ACP 会话进程（cwd 锁定为项目 root_path，自动携带 stagebar-mail MCP，自动应用 Agent Pool 默认模型），GUI 角色会拉起对应桌面应用；可传 roles 仅启动指定角色、force_new: true 同项目多开同类副本、model_id / role_models 覆写本次会话模型、prompt 在会话就绪后自动发出首轮唤醒/收件指令。",
+            "annotations": [
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            ],
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "project": ["type": "string", "description": "项目名称或标识（如 \"StageBar\"）"],
+                    "roles": [
+                        "type": "array",
+                        "items": ["type": "string"],
+                        "description": "可选，要启动的角色名数组（如 [\"developer\", \"reviewer\"]）；省略或空数组表示启动该项目下全部已绑定 Agent 的角色"
+                    ],
+                    "force_new": [
+                        "type": "boolean",
+                        "description": "可选，是否即使该角色已有活跃 ACP 实例也强制新建并行副本（如 Claude Code #2），默认 false"
+                    ],
+                    "open_workspace": [
+                        "type": "boolean",
+                        "description": "可选，启动 ACP 实例后是否自动打开「ACP AI 工作台」窗口，默认 true"
+                    ],
+                    "model_id": [
+                        "type": "string",
+                        "description": "可选，统一覆写本次启动的所有 ACP 角色模型 ID（可用模型见 list_agent_models）；省略时自动使用 Agent Pool 配置的默认模型"
+                    ],
+                    "role_models": [
+                        "type": "object",
+                        "additionalProperties": ["type": "string"],
+                        "description": "可选，按角色名分别覆写模型 ID，例如 {\"developer\": \"gemini-4-neon-xhigh\", \"reviewer\": \"opus\"}（优先级高于 model_id 与默认模型）"
+                    ],
+                    "prompt": [
+                        "type": "string",
+                        "description": "可选，ACP 会话就绪（并切完模型）后自动发送的首轮指令（如让角色先调用 register_session / check_inbox 待命）"
+                    ],
+                    "template": [
+                        "type": "string",
+                        "description": "可选，当项目尚未配置角色时按该模板（如 \"default\" 或 template_id）自动初始化角色并立即启动；省略且项目无角色时自动尝试默认模板"
+                    ],
+                    "root_path": [
+                        "type": "string",
+                        "description": "可选，当项目尚不存在或缺少根目录时一并设置的项目路径"
+                    ]
+                ],
+                "required": ["project"]
+            ]
+        ],
+        [
+            "name": "list_agent_models",
+            "description": "实时探测全局 Agent Pool 中指定 ACP Agent（或全部非归档 ACP Agent）实际支持的模型列表（available_models）、当前默认模型（default_model_id / current_model_id）、切模型协议方式与可用模式（available_modes），便于配置默认模型或在启动会话时指定不同模型。",
+            "annotations": [
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            ],
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "agent_id": [
+                        "type": "string",
+                        "description": "可选，指定单个 ACP Agent ID（如 \"acp:claude-code-acp\"）；不传则并发探测池内全部非归档 ACP Agent"
+                    ],
+                    "project": [
+                        "type": "string",
+                        "description": "可选，参考项目名或标识（传入时以其 root_path 作为探测工作目录）"
+                    ]
+                ],
+                "required": []
+            ]
+        ],
+        [
+            "name": "manage_role_templates",
+            "description": "管理全局角色协作模板（支持 list 查看全部模板、save 新建或更新模板、set_default 设为默认模板、delete 删除模板）。保存时可直接传 roles 数组，或传 from_project 从某个已配置好的项目一键提取为模板；新建项目或调用 start_project_roles 时可直接套用默认模板。",
+            "annotations": [
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            ],
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["list", "save", "set_default", "delete"],
+                        "description": "操作类型，默认 list"
+                    ],
+                    "template_id": ["type": "string", "description": "save / set_default / delete 必填，模板唯一标识（如 \"antigravity-dev-cc-review\"）"],
+                    "display_name": ["type": "string", "description": "save 可选，模板显示名称"],
+                    "description": ["type": "string", "description": "save 可选，模板说明"],
+                    "set_as_default": ["type": "boolean", "description": "save 可选，是否同时设为全局默认模板"],
+                    "from_project": ["type": "string", "description": "save 可选，从已有项目一键提取角色配置作为模板内容（传入后无需再手写 roles）"],
+                    "roles": [
+                        "type": "array",
+                        "description": "save 时若不传 from_project 则必填：角色模板数组",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "role": ["type": "string"],
+                                "agent_id": ["type": "string"],
+                                "permission_mode": ["type": "string", "enum": ["write_exclusive", "read_write", "read_only"]],
+                                "exclusive_with": ["type": "array", "items": ["type": "string"]],
+                                "responsibility": ["type": "string"],
+                                "window_title_hint": ["type": "string"],
+                                "model_id": ["type": "string"]
+                            ],
+                            "required": ["role"]
+                        ]
+                    ]
+                ],
+                "required": []
+            ]
+        ],
+        [
+            "name": "start_stagebar_mode",
+            "description": "当用户说「启动 StageBar 模式」「进入 StageBar 模式」「开启 StageBar 协作模式」时立即调用本工具（跨任意 MCP 客户端通用）！一次性返回完整的 Owner 协调者固定提示词（owner_prompt，事件驱动收件、无前台轮询）、当前全局默认角色模板、已有项目列表与可用 Agent 池，并要求你在用户确认项目初始化与角色分工前不要擅自派发任务。",
+            "annotations": [
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            ],
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "project": ["type": "string", "description": "可选，若用户同时提到了具体项目名则传入"],
+                    "root_path": ["type": "string", "description": "可选，若用户同时提到了本地目录路径则传入"]
+                ],
+                "required": []
             ]
         ]
     ]

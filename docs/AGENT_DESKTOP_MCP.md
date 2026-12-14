@@ -1,7 +1,6 @@
 # StageBar 桌面感知与模拟点击 MCP 架构设计（v1.0 定稿）
 
-> 状态：已通过 `planner`（Gemini）与 `developer`（Antigravity）联合评审并定稿  
-> 适用工作树：`.worktrees/agent-mail`（基于现有 `AgentMCPServer.swift`、`AgentAXReader`、`AgentMailDispatchService` 底座演进）
+> 状态：**P0-A（只读桌面感知底座：`/desktop-mcp` 异步隔离路由 + `0600` Bearer Token + `DesktopSurfaceBackend.swift` + `MacOSDesktopSurface.swift` + `DesktopMCPService.swift`）已在 `main` 分支落地**；P0-B（云端视觉定位与准星预览）与 P0-C（模拟点击执行闭环与急停护栏）作为后续可选扩展保留本规范。
 
 ---
 

@@ -107,6 +107,8 @@ struct AgentRecord: Equatable, Sendable, Identifiable {
     var bundleID: String
     /// ACP / CLI 通道的可执行文件路径；其余为空串。
     var commandPath: String
+    /// ACP / CLI 通道的自定义/桥接启动参数（例如 `["-y", "@agentclientprotocol/claude-agent-acp"]`）；空数组表示按默认规格解析。
+    var commandArgs: [String] = []
     var concurrencyMode: AgentConcurrencyMode
     var source: AgentSource
     var status: AgentPoolStatus
@@ -114,6 +116,17 @@ struct AgentRecord: Equatable, Sendable, Identifiable {
     var createdAt: Int64
     var updatedAt: Int64
     var capabilities: [String]
+    /// 上次连通性验证毫秒时间戳；nil = 从未验证。
+    var verifiedAt: Int64? = nil
+    /// 最近一次连通性验证的简洁结论。
+    var verificationSummary: String = ""
+    /// 单个 Agent 独立的无头/交互权限审批策略覆写；nil 表示跟随全局默认策略（`AppStorage.loadDefaultACPPermissionPolicy()`）。
+    var permissionPolicyOverride: HeadlessPermissionPolicy? = nil
+
+    /// 是否已通过至少一次连通性验证（`verified_at` 非空或包含 `verified:*` 能力标签）。
+    var isConnectivityVerified: Bool {
+        verifiedAt != nil || capabilities.contains(where: { $0.hasPrefix("verified:") })
+    }
 
     /// 显示名还是自动写入的占位（就是 Bundle ID、命令路径或 ID 本身）。只有占位名字允许被之后的自动发现换成正经标签；
     /// 人或 MCP 起的名字一律不动。
@@ -124,7 +137,7 @@ struct AgentRecord: Equatable, Sendable, Identifiable {
     }
 
     var jsonObject: [String: Any] {
-        [
+        var dict: [String: Any] = [
             "agent_id": agentID,
             "display_name": displayName,
             "channel_type": channelType.rawValue,
@@ -136,8 +149,13 @@ struct AgentRecord: Equatable, Sendable, Identifiable {
             "status": status.rawValue,
             "archived": archived,
             "capabilities": capabilities,
+            "verification_summary": verificationSummary,
             "updated_at": updatedAt
         ]
+        if !commandArgs.isEmpty { dict["command_args"] = commandArgs }
+        if let verifiedAt { dict["verified_at"] = verifiedAt }
+        dict["permission_policy"] = permissionPolicyOverride?.rawValue ?? "inherit"
+        return dict
     }
 }
 
@@ -265,6 +283,132 @@ struct TaskEventRecord: Equatable, Sendable, Identifiable {
     }
 }
 
+// MARK: - 启动项目角色实例（`start_project_roles` MCP 工具入参 / 出参）
+
+struct StartProjectRolesRequest: Equatable, Sendable {
+    var project: String
+    /// 要启动的角色列表；nil 或空数组表示启动该项目下所有已绑定 Agent 的角色。
+    var roles: [String]? = nil
+    /// true = 即使已有该角色的活跃 ACP 实例，也强制新建一个并行副本（如 `Claude Code #2`）。
+    var forceNew: Bool = false
+    /// 启动 ACP 实例后是否自动打开/聚焦「AI 协作台」ACP 会话视图，默认 true。
+    var openWorkspace: Bool = true
+    /// 可选：会话就绪后自动发送的首轮指令（如让角色先 `register_session` 并检查收件箱待命）。
+    var prompt: String? = nil
+    /// 可选：统一覆写本次启动的所有 ACP 角色模型 ID（优先级低于 `roleModels[role]`，高于 Agent Pool 默认模型）。
+    var modelID: String? = nil
+    /// 可选：按角色名分别覆写模型 ID（例如 `["developer": "gemini-4-neon-xhigh", "reviewer": "opus"]`）。
+    var roleModels: [String: String] = [:]
+    /// 可选：当项目尚未配置角色时，按指定模板 ID（或 `"default"`）自动初始化角色再启动；省略且项目无角色时自动尝试默认模板。
+    var template: String? = nil
+    /// 可选：当项目尚不存在或未设 `root_path` 时一并写入的项目根目录。
+    var rootPath: String? = nil
+}
+
+// MARK: - 全局角色协作模板（Role Templates）
+
+struct RoleTemplateRoleSpec: Codable, Equatable, Sendable {
+    var role: String
+    var agentID: String? = nil
+    var permissionMode: RolePermissionMode = .readWrite
+    var exclusiveWith: [String] = []
+    var responsibility: String = ""
+    var windowTitleHint: String = ""
+    var modelID: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case role
+        case agentID = "agent_id"
+        case permissionMode = "permission_mode"
+        case exclusiveWith = "exclusive_with"
+        case responsibility
+        case windowTitleHint = "window_title_hint"
+        case modelID = "model_id"
+    }
+
+    var jsonObject: [String: Any] {
+        var dict: [String: Any] = [
+            "role": role,
+            "permission_mode": permissionMode.rawValue,
+            "exclusive_with": exclusiveWith,
+            "responsibility": responsibility
+        ]
+        if let agentID, !agentID.isEmpty { dict["agent_id"] = agentID }
+        if !windowTitleHint.isEmpty { dict["window_title_hint"] = windowTitleHint }
+        if let modelID, !modelID.isEmpty { dict["model_id"] = modelID }
+        return dict
+    }
+}
+
+struct RoleTemplateRecord: Identifiable, Equatable, Sendable {
+    var id: String { templateID }
+    let templateID: String
+    var displayName: String
+    var description: String
+    var isDefault: Bool
+    var roles: [RoleTemplateRoleSpec]
+    let createdAt: Int64
+    var updatedAt: Int64
+
+    var jsonObject: [String: Any] {
+        [
+            "template_id": templateID,
+            "display_name": displayName,
+            "description": description,
+            "is_default": isDefault,
+            "roles": roles.map(\.jsonObject),
+            "created_at": createdAt,
+            "updated_at": updatedAt
+        ]
+    }
+}
+
+struct StartProjectRoleOutcome: Equatable, Sendable {
+    let role: String
+    let agentID: String?
+    let displayName: String
+    let channelType: String
+    /// `"started"` | `"reused"` | `"launched_app"` | `"already_running"` | `"skipped"` | `"error"`
+    let state: String
+    let sessionID: String?
+    let instanceTitle: String?
+    let modelID: String?
+    let detail: String
+
+    var jsonObject: [String: Any] {
+        var dict: [String: Any] = [
+            "role": role,
+            "display_name": displayName,
+            "channel_type": channelType,
+            "state": state,
+            "detail": detail
+        ]
+        if let agentID { dict["agent_id"] = agentID }
+        if let sessionID { dict["session_id"] = sessionID }
+        if let instanceTitle { dict["instance_title"] = instanceTitle }
+        if let modelID, !modelID.isEmpty { dict["model_id"] = modelID }
+        return dict
+    }
+}
+
+struct StartProjectRolesResult: Equatable, Sendable {
+    let projectID: String
+    let projectName: String
+    let rootPath: String
+    let outcomes: [StartProjectRoleOutcome]
+
+    var jsonObject: [String: Any] {
+        [
+            "project_id": projectID,
+            "project_name": projectName,
+            "root_path": rootPath,
+            "started_count": outcomes.filter { $0.state == "started" || $0.state == "launched_app" }.count,
+            "reused_count": outcomes.filter { $0.state == "reused" || $0.state == "already_running" }.count,
+            "outcomes": outcomes.map(\.jsonObject)
+        ]
+    }
+}
+
 // MARK: - 标识与上限
 
 enum AgentID {
@@ -322,6 +466,84 @@ enum AgentCollaborationLimits {
     static let dependsOn = 32
     static let agentsPerConfigure = 64
     static let rolesPerConfigure = 64
+}
+
+/// 校验 `manual:*` 及无头 ACP/CLI 的 `command_path`，防止本地免鉴权 MCP 被滥用拉起通用 Shell / 解释器 / 高危系统工具。
+enum AgentCommandPathGuard {
+    static let blockedExecutables: Set<String> = [
+        "sh", "bash", "zsh", "dash", "csh", "tcsh", "fish", "ksh", "rksh", "mksh", "ash",
+        "env", "sudo", "su", "doas", "osascript", "open",
+        "python", "python2", "python3", "perl", "ruby", "node", "nodejs", "deno", "bun", "php", "lua",
+        "pwsh", "powershell", "tclsh", "expect", "awk", "gawk", "mawk", "sed", "xargs",
+        "curl", "wget", "nc", "ncat", "netcat", "socat", "ssh", "scp", "sftp", "rsync",
+        "rm", "rmdir", "dd", "mkfs", "diskutil", "launchctl", "kill", "killall", "pkill",
+        "chmod", "chown", "chgrp", "eval", "exec", "nohup", "screen", "tmux", "at", "crontab",
+        "security", "defaults", "plutil", "sqlite3", "base64", "xxd", "tar", "zip", "unzip"
+    ]
+
+    /// 校验 `command_path`：
+    /// 1. 必须是绝对路径（以 `/` 开头），不含控制字符、换行或 `..` 路径段；
+    /// 2. 路径本身的文件名及（若文件存在）符号链接解析后的真实文件名不得命中通用 Shell / 解释器 / 高危系统工具黑名单。
+    @discardableResult
+    static func validate(_ rawPath: String) throws -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw AgentCollaborationError(code: "invalid_command_path", message: "command_path 不能为空")
+        }
+        guard trimmed.hasPrefix("/") else {
+            throw AgentCollaborationError(code: "invalid_command_path", message: "command_path 必须是绝对路径：\(trimmed)")
+        }
+        guard !trimmed.contains("\0"), !trimmed.contains("\n"), !trimmed.contains("\r") else {
+            throw AgentCollaborationError(code: "invalid_command_path", message: "command_path 不能包含控制字符或换行")
+        }
+        let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.contains("..") else {
+            throw AgentCollaborationError(code: "invalid_command_path", message: "command_path 不能包含上级目录跳转（..）：\(trimmed)")
+        }
+
+        let rawName = URL(fileURLWithPath: trimmed).lastPathComponent.lowercased()
+        guard !rawName.isEmpty, rawName != "/" else {
+            throw AgentCollaborationError(code: "invalid_command_path", message: "command_path 必须指向具体的可执行文件：\(trimmed)")
+        }
+        if isBlockedExecutableName(rawName) {
+            throw AgentCollaborationError(
+                code: "invalid_command_path",
+                message: "出于安全限制，command_path 不允许指向通用 Shell、解释器或系统危险工具（\(rawName)）"
+            )
+        }
+
+        if FileManager.default.fileExists(atPath: trimmed) {
+            let resolvedName = URL(fileURLWithPath: trimmed)
+                .resolvingSymlinksInPath()
+                .lastPathComponent
+                .lowercased()
+            if isBlockedExecutableName(resolvedName) {
+                throw AgentCollaborationError(
+                    code: "invalid_command_path",
+                    message: "出于安全限制，command_path 解析符号链接后指向通用 Shell、解释器或系统危险工具（\(resolvedName)）"
+                )
+            }
+        }
+
+        return trimmed
+    }
+
+    static func isBlockedExecutableName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if blockedExecutables.contains(lower) {
+            return true
+        }
+        let versionedPrefixes = ["python", "perl", "ruby", "php", "lua", "node"]
+        for prefix in versionedPrefixes where lower.hasPrefix(prefix) && lower.count > prefix.count {
+            let suffix = lower.dropFirst(prefix.count)
+            if let first = suffix.first, first.isNumber || first == "." || first == "-" {
+                if suffix.allSatisfy({ $0.isNumber || $0 == "." || $0 == "-" }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - 错误

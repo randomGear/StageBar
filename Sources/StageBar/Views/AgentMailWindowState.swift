@@ -30,6 +30,19 @@ final class AgentMailFeed: ObservableObject {
     @Published private(set) var managedAppPaths: [String: String]
     /// 邮局里有人写过一次就加一（见 `StageStore.mailStoreDidChange`）：任务看板跟着重读。
     @Published private(set) var collaborationTick: UInt64
+    /// 全局物理 Agent 池（非归档，供统一角色选型用）。
+    @Published private(set) var agents: [AgentRecord] = []
+    /// 全局物理 Agent 池（含已归档，供 Agent Pool 管理弹窗用）。
+    @Published private(set) var allAgents: [AgentRecord] = []
+    /// 正在执行连通性自检的 `agent_id` 集合。
+    @Published private(set) var verifyingAgentIDs: Set<String> = []
+    /// 最近一次连通性自检分项明细报告。
+    @Published private(set) var verificationReports: [String: AgentConnectivityReport] = [:]
+    /// 外部切视图请求（如 `⌥1` / `start_project_roles` 直达 `.acp`）。
+    @Published private(set) var pendingWindowMode: MailWindowMode? = nil
+    /// 协作台顶栏「ACP 会话」徽章计数（实例总数与待审批数）。
+    @Published private(set) var acpSessionCount: Int = 0
+    @Published private(set) var acpApprovalCount: Int = 0
 
     init(store: StageStore) {
         self.store = store
@@ -39,6 +52,13 @@ final class AgentMailFeed: ObservableObject {
         totalUnread = store.totalUnreadMailCount
         managedAppPaths = Self.paths(of: store.managedApps)
         collaborationTick = store.agentCollaborationTick
+        agents = store.agentPoolRecords
+        allAgents = store.allAgentPoolRecords
+        verifyingAgentIDs = store.verifyingAgentIDs
+        verificationReports = store.agentVerificationReports
+        pendingWindowMode = store.pendingMailWindowMode
+        acpSessionCount = store.runningSidebarACPSessions.count
+        acpApprovalCount = store.acpApprovalCount
 
         // 订阅一开始会把现在的值各发一遍，所以放在属性都有了初值之后（值一样，不会再发出去）
         store.$mailProjects.sink { [weak self] projects in self?.replace(\.projects, with: projects) }
@@ -57,6 +77,26 @@ final class AgentMailFeed: ObservableObject {
             .store(in: &subscriptions)
         store.$agentCollaborationTick.sink { [weak self] tick in self?.replace(\.collaborationTick, with: tick) }
             .store(in: &subscriptions)
+        store.$agentPoolRecords.sink { [weak self] pool in self?.replace(\.agents, with: pool) }
+            .store(in: &subscriptions)
+        store.$allAgentPoolRecords.sink { [weak self] pool in self?.replace(\.allAgents, with: pool) }
+            .store(in: &subscriptions)
+        store.$verifyingAgentIDs.sink { [weak self] ids in self?.replace(\.verifyingAgentIDs, with: ids) }
+            .store(in: &subscriptions)
+        store.$agentVerificationReports.sink { [weak self] reports in self?.replace(\.verificationReports, with: reports) }
+            .store(in: &subscriptions)
+        store.$pendingMailWindowMode.sink { [weak self] mode in self?.replace(\.pendingWindowMode, with: mode) }
+            .store(in: &subscriptions)
+        store.$acpSessions.sink { [weak self] _ in
+            guard let self else { return }
+            self.replace(\.acpSessionCount, with: self.store.runningSidebarACPSessions.count)
+            self.replace(\.acpApprovalCount, with: self.store.acpApprovalCount)
+        }.store(in: &subscriptions)
+        store.$acpOverviewTick.sink { [weak self] _ in
+            guard let self else { return }
+            self.replace(\.acpSessionCount, with: self.store.runningSidebarACPSessions.count)
+            self.replace(\.acpApprovalCount, with: self.store.acpApprovalCount)
+        }.store(in: &subscriptions)
     }
 
     /// 中栏「单封 | 主题」的切换：照旧写回 `StageStore`（由它记住），发布器会把新值带回来。

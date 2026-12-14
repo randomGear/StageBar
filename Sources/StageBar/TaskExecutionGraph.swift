@@ -810,7 +810,20 @@ enum TaskBoardText {
         case .close:
             return event.toStage == TaskStage.cancelled ? "取消任务" : "结单"
         case .circuitBreak:
-            return "打回 / 流转到了次数上限，熔断 · 交给人工处理"
+            let note = event.deviationNote
+            if note.contains("超时") {
+                return "无头执行超时，熔断 · 交给人工处理"
+            }
+            if note.contains("权限") || note.contains("拦截") {
+                return "权限策略拦截，熔断 · 交给人工处理"
+            }
+            if note.contains("崩溃") || note.contains("退出") || note.contains("未调用") || note.contains("未更新") || note.contains("异常") {
+                return "无头执行异常，熔断 · 交给人工处理"
+            }
+            if note.isEmpty || note.contains("上限") || note.contains("打回") || note.contains("流转") {
+                return "打回 / 流转到了次数上限，熔断 · 交给人工处理"
+            }
+            return "执行熔断 · 交给人工处理"
         }
     }
 

@@ -60,15 +60,6 @@ struct FloatingTooltipBubbleView: View {
             Text(info.title)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.primary)
-            if let signal = info.agentSignal {
-                // Agent 工作状态单独占一行：小尺寸状态标记 + 「工作中 · PreToolUse: bash」
-                HStack(spacing: 4) {
-                    AgentWorkStateMark(state: signal.state)
-                    Text(signal.tooltipLine)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color.agentSignalColor(signal.state))
-                }
-            }
             if !info.detail.isEmpty {
                 Text(info.detail)
                     .font(.system(size: 11))
@@ -156,22 +147,8 @@ struct MonitorPanelView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
         )
-        .environment(\.agentSignalContext, agentSignalContext)
         .environment(\.slotNumberBadge, slotNumberBadgeContext)
         .environment(\.quickSwitchTargetID, store.quickSwitchPreviewApp?.bundleIdentifier)
-    }
-
-    /// 三种行视图都通过环境读取 Agent 信号，不用给它们各自的构造函数再加一组参数。
-    private var agentSignalContext: AgentSignalContext {
-        let enabledBundleIDs = SupportedAgentKind.allCases
-            .filter { store.agentHookStates[$0]?.isInstalled == true }
-            .flatMap(\.bundleIDs)
-        return AgentSignalContext(
-            signals: store.agentSignals,
-            hookEnabledBundleIDs: Set(enabledBundleIDs),
-            geminiAXEnabled: store.isGeminiAXObservingEnabled,
-            openSettings: { store.openAgentSignalSettings() }
-        )
     }
 
     /// 左下角的槽位序号是快捷键槽位号（`⌥N` 的 N）：换舞台、拖拽排序、显示 / 隐藏 ACP 入口都会改变它。
@@ -334,8 +311,8 @@ struct MonitorPanelView: View {
                                 onTooltip: { store.showTooltip($0) }
                             )
 
-                            if store.isACPExpanded {
-                                ForEach(store.acpSessions) { session in
+                            if store.isACPExpanded && !store.runningSidebarACPSessions.isEmpty {
+                                ForEach(store.runningSidebarACPSessions) { session in
                                     ACPHorizontalChip(
                                         session: session,
                                         isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
@@ -368,6 +345,7 @@ struct MonitorPanelView: View {
                                 canMoveUp: store.managedApps.first != app,
                                 canMoveDown: store.managedApps.last != app,
                                 onSelect: { store.handleAppClick(app) },
+                                onSelectAndFill: { store.selectAppAndFillWorkspace(app) },
                                 onSplit: { store.splitWithApp(app, ratio: $0) },
                                 onExitSplit: { store.exitSplitMode() },
                                 onCopyToStage: { store.addApp(app, toStageID: $0) },
@@ -415,7 +393,6 @@ struct MonitorPanelView: View {
 
                 dockPositionMenuButton
                 sameSpaceButton
-                focusModeButton
                 agentMailButton
                 settingsButton
                 addButton
@@ -461,7 +438,6 @@ struct MonitorPanelView: View {
 
                     dockPositionMenuButton
                     sameSpaceButton
-                    focusModeButton
                     agentMailButton
                     settingsButton
                 }
@@ -488,7 +464,6 @@ struct MonitorPanelView: View {
                         )
                         dockPositionMenuButton
                         sameSpaceButton
-                        focusModeButton
                     }
 
                     StagePresetRibbonView(store: store, onOpenSettings: onOpenSettings)
@@ -661,7 +636,7 @@ struct MonitorPanelView: View {
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 6) {
+                    VStack(spacing: 6) {
                         if store.hasACPSlot {
                             if compact {
                                 ACPCompactHubTile(
@@ -670,17 +645,7 @@ struct MonitorPanelView: View {
                                     onToggleExpand: { store.toggleACPExpanded() },
                                     onTooltip: { store.showTooltip($0) }
                                 )
-
-                                if store.isACPExpanded {
-                                    ForEach(store.acpSessions) { session in
-                                        ACPCompactEdgeTile(
-                                            session: session,
-                                            isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
-                                            onSelect: { store.selectACPSession(session.id) },
-                                            onTooltip: { store.showTooltip($0) }
-                                        )
-                                    }
-                                }
+                                .id("acp-hub-compact")
                             } else {
                                 ACPExpandedHubCard(
                                     store: store,
@@ -689,9 +654,21 @@ struct MonitorPanelView: View {
                                     onToggleExpand: { store.toggleACPExpanded() },
                                     onTooltip: { store.showTooltip($0) }
                                 )
+                                .id("acp-hub-expanded")
+                            }
 
-                                if store.isACPExpanded {
-                                    ForEach(store.acpSessions) { session in
+                            if store.isACPExpanded && !store.runningSidebarACPSessions.isEmpty {
+                                ForEach(store.runningSidebarACPSessions) { session in
+                                    if compact {
+                                        ACPCompactEdgeTile(
+                                            session: session,
+                                            dockPosition: store.dockPosition,
+                                            isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
+                                            onSelect: { store.selectACPSession(session.id) },
+                                            onTooltip: { store.showTooltip($0) }
+                                        )
+                                        .id("\(session.id)-compact")
+                                    } else {
                                         ACPExpandedEdgeRow(
                                             session: session,
                                             isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
@@ -699,6 +676,7 @@ struct MonitorPanelView: View {
                                             onTooltip: { store.showTooltip($0) }
                                         )
                                         .padding(.leading, 8)
+                                        .id("\(session.id)-expanded")
                                     }
                                 }
                             }
@@ -728,6 +706,7 @@ struct MonitorPanelView: View {
                                     canMoveUp: store.managedApps.first != app,
                                     canMoveDown: store.managedApps.last != app,
                                     onSelect: { store.handleAppClick(app) },
+                                    onSelectAndFill: { store.selectAppAndFillWorkspace(app) },
                                     onSplit: { store.splitWithApp(app, ratio: $0) },
                                     onExitSplit: { store.exitSplitMode() },
                                     onCopyToStage: { store.addApp(app, toStageID: $0) },
@@ -761,6 +740,7 @@ struct MonitorPanelView: View {
                                     canMoveUp: store.managedApps.first != app,
                                     canMoveDown: store.managedApps.last != app,
                                     onSelect: { store.handleAppClick(app) },
+                                    onSelectAndFill: { store.selectAppAndFillWorkspace(app) },
                                     onSplit: { store.splitWithApp(app, ratio: $0) },
                                     onExitSplit: { store.exitSplitMode() },
                                     onCopyToStage: { store.addApp(app, toStageID: $0) },
@@ -895,7 +875,6 @@ struct MonitorPanelView: View {
                 HStack(spacing: 3) {
                     dockPositionMenuButton
                     sameSpaceButton
-                    focusModeButton
                     agentMailButton
                     menuBarStatsButton
                     pinButton
@@ -960,6 +939,7 @@ struct MonitorPanelView: View {
                                     canMoveUp: store.managedApps.first != app,
                                     canMoveDown: store.managedApps.last != app,
                                     onSelect: { store.handleAppClick(app) },
+                                    onSelectAndFill: { store.selectAppAndFillWorkspace(app) },
                                     onSplit: { store.splitWithApp(app, ratio: $0) },
                                     onExitSplit: { store.exitSplitMode() },
                                     onCopyToStage: { store.addApp(app, toStageID: $0) },
@@ -1057,9 +1037,9 @@ struct MonitorPanelView: View {
                 onTooltip: { store.showTooltip($0) }
             )
 
-            if store.isACPExpanded {
+            if store.isACPExpanded && !store.runningSidebarACPSessions.isEmpty {
                 VStack(spacing: 5) {
-                    ForEach(store.acpSessions) { session in
+                    ForEach(store.runningSidebarACPSessions) { session in
                         ACPExpandedEdgeRow(
                             session: session,
                             isActive: store.isACPWorkspaceVisible && store.activeACPSessionID == session.id,
@@ -1083,27 +1063,16 @@ struct MonitorPanelView: View {
 
     private var sameSpaceButton: some View {
         HUDIconButton(
-            systemName: "rectangle.inset.filled",
+            systemName: store.sameSpaceMode ? "rectangle.inset.filled" : "rectangle.dashed",
             isActive: store.sameSpaceMode,
             tooltip: HoverTooltipInfo(
-                title: store.sameSpaceMode ? "自动占满剩余工作区（已开启）" : "自动占满剩余工作区（已关闭）",
-                detail: "切换应用时自动退出系统全屏，并将应用贴合到 StageBar 以外的剩余屏幕空间，零滑屏切换。"
+                title: store.sameSpaceMode ? "自动铺满与随栏伸缩：已开启" : "自动铺满与随栏伸缩：已关闭（点击开启）",
+                detail: store.sameSpaceMode
+                    ? "切换应用或切换精简/列表模式时，窗口自动贴合剩余工作区并随侧边栏宽度自动伸缩。"
+                    : "当前不会自动缩放应用窗口。点击开启后，前台窗口将立即铺满剩余空间并随精简/列表模式自动伸缩。"
             ),
             onHoverChanged: { store.showTooltip($0) },
             action: { store.toggleSameSpaceMode() }
-        )
-    }
-
-    private var focusModeButton: some View {
-        HUDIconButton(
-            systemName: store.focusMode ? "eye.slash.fill" : "eye.slash",
-            isActive: store.focusMode,
-            tooltip: HoverTooltipInfo(
-                title: store.focusMode ? "专注隐藏（已开启）" : "专注隐藏（已关闭）",
-                detail: "切换到某个应用时，自动隐藏列表里的其他受管应用，保持桌面清爽。"
-            ),
-            onHoverChanged: { store.showTooltip($0) },
-            action: { store.toggleFocusMode() }
         )
     }
 
@@ -1135,26 +1104,50 @@ struct MonitorPanelView: View {
 
     private var agentMailButton: some View {
         let unread = store.totalUnreadMailCount
+        let approvals = store.acpApprovalCount
+        let titleText: String = {
+            if approvals > 0 && unread > 0 {
+                return "AI 协作速览（\(approvals) 个待审批 · \(unread) 条待收件）"
+            } else if approvals > 0 {
+                return "AI 协作速览（\(approvals) 个 ACP 待审批）"
+            } else if unread > 0 {
+                return "AI 协作速览（\(unread) 条 Owner 待收件）"
+            }
+            return "AI 协作速览"
+        }()
         return ZStack(alignment: .topTrailing) {
             HUDIconButton(
-                systemName: unread > 0 ? "tray.full.fill" : "tray.full",
-                isActive: unread > 0,
+                systemName: (unread > 0 || approvals > 0) ? "tray.full.fill" : "tray.full",
+                isActive: unread > 0 || approvals > 0,
                 tooltip: HoverTooltipInfo(
-                    title: unread > 0 ? "AI 协作速览（\(unread) 条待处理）" : "AI 协作速览",
-                    detail: "点击查看当前项目的 AI 协作角色与待处理协作；右键直接打开协作台 · \(store.agentMCPStatus.shortLabel)"
+                    title: titleText,
+                    detail: "点击查看 Owner 待收件与 ACP 角色运行状态；右键打开协作台 · \(store.agentMCPStatus.shortLabel)"
                 ),
                 onHoverChanged: { store.showTooltip($0) },
                 action: onOpenAgentOverview
             )
-            // 左键是轻量速览浮层；右键直达完整邮局
             .contextMenu {
+                if approvals > 0 {
+                    Button("处理 \(approvals) 个待审批 ACP 会话…") {
+                        store.openCollabACPView()
+                    }
+                    Divider()
+                }
                 Button("打开协作台") {
                     store.openAgentMailWindow()
                 }
             }
 
-            // 未读数与应用图标右上角、速览浮层的角色行用同一种红底角标：红 = 未读邮件，不跟系统强调色走
-            if unread > 0 {
+            if approvals > 0 {
+                Text("!")
+                    .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color.unreadBadgeText)
+                    .frame(minWidth: 11, minHeight: 11)
+                    .background(Capsule().fill(Color.statusOrange))
+                    .overlay(Capsule().strokeBorder(Color.contrastInk(0.45), lineWidth: 0.6))
+                    .offset(x: 4, y: -3)
+                    .allowsHitTesting(false)
+            } else if unread > 0 {
                 UnreadMailBadge(count: unread)
                     .offset(x: 4, y: -3)
                     .allowsHitTesting(false)
@@ -1345,7 +1338,6 @@ struct MonitorPanelView: View {
 // MARK: - Horizontal App Chip (Top / Bottom Dock Strip)
 
 private struct HorizontalAppChip: View {
-    @Environment(\.agentSignalContext) private var agentSignals
     @Environment(\.slotNumberBadge) private var slotNumberBadge
     @Environment(\.quickSwitchTargetID) private var quickSwitchTargetID
 
@@ -1364,6 +1356,7 @@ private struct HorizontalAppChip: View {
     let canMoveDown: Bool
 
     let onSelect: () -> Void
+    let onSelectAndFill: () -> Void
     let onSplit: (SplitRatio) -> Void
     let onExitSplit: () -> Void
     let onCopyToStage: (String) -> Void
@@ -1428,12 +1421,11 @@ private struct HorizontalAppChip: View {
         let shortcutStr = slotBadge.map { " (\($0))" } ?? ""
         var detail = detailParts.joined(separator: " · ") + "（⇧+点击并排分屏，右键可重启/退出）"
         if unreadMailCount > 0 {
-            detail += "\n有 \(unreadMailCount) 条待处理的协作动态（右键可直达）"
+            detail += "\nOwner 有 \(unreadMailCount) 条待收件协作动态（右键可直达）"
         }
         return HoverTooltipInfo(
             title: "\(app.name)\(shortcutStr)",
-            detail: detail,
-            agentSignal: agentSignals.signal(for: app.bundleIdentifier)
+            detail: detail
         )
     }
 
@@ -1466,16 +1458,6 @@ private struct HorizontalAppChip: View {
                         }
                         .matchedGeometryEffect(id: "activeAppHighlight", in: activeNamespace)
                 }
-                // Agent 状态的容器装饰画在内容之下；前台时底边被强调色胶囊占着，流光 / 状态线让到顶边。
-                // 精简芯片的左下角有槽位序号：呼吸竖条贴着图标顶端对齐，够不到序号
-                AgentWorkStateDecoration(
-                    state: agentSignals.signal(for: app.bundleIdentifier)?.state,
-                    isFrontmost: metrics.isFrontmost,
-                    cornerRadius: 9,
-                    pulseEdge: .leading,
-                    pulseTopInset: isCompact ? 6 : nil,
-                    lineEdge: metrics.isFrontmost ? .top : .bottom
-                )
             }
         }
         // 底色本身就是圆角矩形，不再对内容整体 clipShape：探到图标外面的未读角标不能被切掉一角
@@ -1490,13 +1472,8 @@ private struct HorizontalAppChip: View {
             isHovered = hovering
             onTooltip(hovering ? buildTooltip() : nil)
         }
-        // 指针停着不动时 Agent 状态变了（开始工作 / 等待确认），气泡里那一行也要跟着变
-        .onChange(of: agentSignals.signal(for: app.bundleIdentifier)) { _, _ in
-            if isHovered { onTooltip(buildTooltip()) }
-        }
         .contextMenu {
             chipContextMenu
-                .environment(\.agentSignalContext, agentSignals)
         }
         // 预览高亮在条目之间淡入淡出地移动（预览结束时状态清空，同一个修饰符让描边随即消失，不拖尾）
         .animation(.easeOut(duration: 0.12), value: isQuickSwitchTarget)
@@ -1566,7 +1543,7 @@ private struct HorizontalAppChip: View {
 
     @ViewBuilder
     private var chipContextMenu: some View {
-        Button("切换到前台并铺满剩余区域", action: onSelect)
+        Button("切换到前台并铺满剩余区域", action: onSelectAndFill)
         if unreadMailCount > 0 {
             Button("查看该应用的待处理协作", action: onShowUnreadMail)
         }
@@ -1590,9 +1567,6 @@ private struct HorizontalAppChip: View {
                     }
                 }
             }
-        }
-        if let enableSignals = agentSignals.enableAction(for: app.bundleIdentifier) {
-            Button("开启工作状态灯…", action: enableSignals)
         }
         if metrics.isRunning {
             Divider()
@@ -1620,7 +1594,6 @@ private struct HorizontalAppChip: View {
 // MARK: - Compact Vertical Edge Tile (68px Left/Right Mode)
 
 private struct CompactEdgeAppTile: View {
-    @Environment(\.agentSignalContext) private var agentSignals
     @Environment(\.slotNumberBadge) private var slotNumberBadge
     @Environment(\.quickSwitchTargetID) private var quickSwitchTargetID
 
@@ -1639,6 +1612,7 @@ private struct CompactEdgeAppTile: View {
     let canMoveDown: Bool
 
     let onSelect: () -> Void
+    let onSelectAndFill: () -> Void
     let onSplit: (SplitRatio) -> Void
     let onExitSplit: () -> Void
     let onCopyToStage: (String) -> Void
@@ -1669,25 +1643,6 @@ private struct CompactEdgeAppTile: View {
     /// 方向键快速切换预览态里正在高亮的应用。
     private var isQuickSwitchTarget: Bool {
         quickSwitchTargetID == app.bundleIdentifier
-    }
-
-    /// 等待确认的呼吸竖条放哪一侧：平时与前台标识同侧（贴屏幕边缘的那一侧），在前台时让到另一侧。
-    private var waitingPulseEdge: HorizontalEdge {
-        let markerEdge: HorizontalEdge = dockPosition == .right ? .trailing : .leading
-        if metrics.isFrontmost {
-            return markerEdge == .leading ? .trailing : .leading
-        }
-        return markerEdge
-    }
-
-    /// 呼吸竖条顶端离格子顶边的距离。平时贴着图标顶端（7pt）；在前台时竖条让到右侧，
-    /// 那一角上面有探出图标外缘的未读角标、下面有状态徽章，竖条改从 14pt 起只留 14pt 长，从两者之间穿过。
-    private var waitingPulseTopInset: CGFloat {
-        metrics.isFrontmost ? 14 : 7
-    }
-
-    private var waitingPulseHeight: CGFloat {
-        metrics.isFrontmost ? 14 : 18
     }
 
     private var baseTileBackground: Color {
@@ -1731,12 +1686,11 @@ private struct CompactEdgeAppTile: View {
         parts.append("⇧+点击并排分屏")
         var detail = parts.joined(separator: " · ")
         if unreadMailCount > 0 {
-            detail += "\n有 \(unreadMailCount) 条待处理的协作动态（右键可直达）"
+            detail += "\nOwner 有 \(unreadMailCount) 条待收件协作动态（右键可直达）"
         }
         return HoverTooltipInfo(
             title: "\(app.name)\(shortcutStr)",
-            detail: detail,
-            agentSignal: agentSignals.signal(for: app.bundleIdentifier)
+            detail: detail
         )
     }
 
@@ -1749,13 +1703,8 @@ private struct CompactEdgeAppTile: View {
             isHovered = hovering
             onTooltip(hovering ? buildTooltip() : nil)
         }
-        // 指针停着不动时 Agent 状态变了（开始工作 / 等待确认），气泡里那一行也要跟着变
-        .onChange(of: agentSignals.signal(for: app.bundleIdentifier)) { _, _ in
-            if isHovered { onTooltip(buildTooltip()) }
-        }
         .contextMenu {
             tileContextMenu
-                .environment(\.agentSignalContext, agentSignals)
         }
         // 预览高亮在条目之间淡入淡出地移动（预览结束时状态清空，同一个修饰符让描边随即消失，不拖尾）
         .animation(.easeOut(duration: 0.12), value: isQuickSwitchTarget)
@@ -1804,17 +1753,6 @@ private struct CompactEdgeAppTile: View {
                         }
                         .matchedGeometryEffect(id: "activeAppHighlight", in: activeNamespace)
                 }
-                // Agent 状态的容器装饰画在内容之下；前台标识是贴边一侧的竖胶囊，呼吸条让到另一侧。
-                // 左下角有槽位序号：呼吸竖条贴着图标顶端对齐，够不到序号
-                AgentWorkStateDecoration(
-                    state: agentSignals.signal(for: app.bundleIdentifier)?.state,
-                    isFrontmost: metrics.isFrontmost,
-                    cornerRadius: 10,
-                    pulseEdge: waitingPulseEdge,
-                    pulseTopInset: waitingPulseTopInset,
-                    pulseHeight: waitingPulseHeight,
-                    lineEdge: .bottom
-                )
             }
         }
         // 底色本身就是圆角矩形，不再对内容整体 clipShape：探到图标外面的未读角标不能被切掉一角
@@ -1829,7 +1767,7 @@ private struct CompactEdgeAppTile: View {
 
     @ViewBuilder
     private var tileContextMenu: some View {
-        Button("切换到前台并铺满剩余区域", action: onSelect)
+        Button("切换到前台并铺满剩余区域", action: onSelectAndFill)
         if unreadMailCount > 0 {
             Button("查看该应用的待处理协作", action: onShowUnreadMail)
         }
@@ -1853,9 +1791,6 @@ private struct CompactEdgeAppTile: View {
                     }
                 }
             }
-        }
-        if let enableSignals = agentSignals.enableAction(for: app.bundleIdentifier) {
-            Button("开启工作状态灯…", action: enableSignals)
         }
         if metrics.isRunning {
             Divider()
@@ -1883,7 +1818,6 @@ private struct CompactEdgeAppTile: View {
 // MARK: - Full Vertical App Card (Expanded Left/Right & Popover)
 
 private struct MonitorAppCard: View {
-    @Environment(\.agentSignalContext) private var agentSignals
     @Environment(\.quickSwitchTargetID) private var quickSwitchTargetID
 
     let app: ManagedApp
@@ -1903,6 +1837,7 @@ private struct MonitorAppCard: View {
     let canMoveDown: Bool
 
     let onSelect: () -> Void
+    let onSelectAndFill: () -> Void
     let onSplit: (SplitRatio) -> Void
     let onExitSplit: () -> Void
     let onCopyToStage: (String) -> Void
@@ -1959,14 +1894,6 @@ private struct MonitorAppCard: View {
                         )
                         .matchedGeometryEffect(id: "activeAppHighlight", in: activeNamespace)
                 }
-                // Agent 状态的容器装饰画在内容之下；前台时左侧被前台蓝条占着，呼吸条让到右侧
-                AgentWorkStateDecoration(
-                    state: agentSignals.signal(for: app.bundleIdentifier)?.state,
-                    isFrontmost: metrics.isFrontmost,
-                    cornerRadius: 10,
-                    pulseEdge: metrics.isFrontmost ? .trailing : .leading,
-                    lineEdge: .bottom
-                )
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1993,8 +1920,7 @@ private struct MonitorAppCard: View {
             if hovering && unreadMailCount > 0 {
                 onTooltip(HoverTooltipInfo(
                     title: app.name,
-                    detail: "有 \(unreadMailCount) 条待处理的协作动态",
-                    agentSignal: agentSignals.signal(for: app.bundleIdentifier)
+                    detail: "Owner 有 \(unreadMailCount) 条待收件协作动态"
                 ))
             } else if !hovering {
                 onTooltip(nil)
@@ -2002,7 +1928,6 @@ private struct MonitorAppCard: View {
         }
         .contextMenu {
             contextMenuContent
-                .environment(\.agentSignalContext, agentSignals)
         }
         // 预览高亮在条目之间淡入淡出地移动（预览结束时状态清空，同一个修饰符让描边随即消失，不拖尾）
         .animation(.easeOut(duration: 0.12), value: isQuickSwitchTarget)
@@ -2011,7 +1936,7 @@ private struct MonitorAppCard: View {
 
     @ViewBuilder
     private var contextMenuContent: some View {
-        Button("切换到前台并铺满剩余区域", action: onSelect)
+        Button("切换到前台并铺满剩余区域", action: onSelectAndFill)
         if unreadMailCount > 0 {
             Button("查看该应用的待处理协作", action: onShowUnreadMail)
         }
@@ -2035,9 +1960,6 @@ private struct MonitorAppCard: View {
                     }
                 }
             }
-        }
-        if let enableSignals = agentSignals.enableAction(for: app.bundleIdentifier) {
-            Button("开启工作状态灯…", action: enableSignals)
         }
         if metrics.isRunning {
             Divider()
@@ -2103,10 +2025,6 @@ private struct MonitorAppCard: View {
 
             if !isNarrow {
                 statusBadge
-            }
-
-            if let signal = agentSignals.signal(for: app.bundleIdentifier) {
-                AgentStatePill(state: signal.state)
             }
 
             Spacer(minLength: 2)
@@ -2293,10 +2211,14 @@ private struct HUDIconButton: View {
                 .frame(width: 24, height: 24)
                 .background(
                     isActive
-                        ? Color.accentColor.opacity(0.18)
+                        ? Color.accentColor.opacity(0.22)
                         : (hovered ? Color.primary.opacity(0.10) : Color.clear)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(isActive ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 0.9)
+                )
         }
         .buttonStyle(.plain)
         .onHover { isHovering in
@@ -2422,71 +2344,94 @@ private func acpTooltip(for session: ACPSessionController) -> HoverTooltipInfo {
         parts.append("内存 \(session.formattedMemory) · CPU \(session.formattedCPU)")
     }
     parts.append("点击打开内置 ACP 工作台")
-    return HoverTooltipInfo(title: "\(session.agent.displayName) (ACP Agent)", detail: parts.joined(separator: " · "))
+    let titlePrefix = session.projectDisplayName.map { "\($0) · " } ?? ""
+    return HoverTooltipInfo(title: "\(titlePrefix)\(session.instanceTitle) (ACP)", detail: parts.joined(separator: " · "))
 }
 
 private struct ACPCompactEdgeTile: View {
     @ObservedObject var session: ACPSessionController
+    let dockPosition: DockPosition
     let isActive: Bool
     let onSelect: () -> Void
     let onTooltip: (HoverTooltipInfo?) -> Void
 
     @State private var isHovered = false
 
+    private var awaitingApproval: Bool {
+        session.isAwaitingApproval
+    }
+
     private var tileBG: Color {
         if isActive { return Color.accentColor.opacity(0.24) }
-        return isHovered ? Color.primary.opacity(0.11) : Color.accentColor.opacity(0.08)
+        if awaitingApproval { return Color.statusOrange.opacity(0.12) }
+        return isHovered ? Color.primary.opacity(0.11) : Color.accentColor.opacity(0.07)
     }
 
     private var tileBorder: Color {
         if isActive { return Color.accentColor.opacity(0.85) }
-        if session.runState == .needsApproval { return Color.statusOrange.opacity(0.8) }
+        if awaitingApproval { return Color.statusOrange.opacity(0.82) }
         return Color.primary.opacity(isHovered ? 0.22 : 0.10)
     }
 
     var body: some View {
         Button(action: onSelect) {
-            VStack(spacing: 2) {
+            VStack(spacing: 2.5) {
                 ZStack(alignment: .bottomTrailing) {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: session.agent.symbolName)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 28, height: 28)
-                            .background(Color.accentColor.opacity(0.16))
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(awaitingApproval ? Color.statusOrange : Color.accentColor)
+                            .frame(width: 26, height: 26)
+                            .background(
+                                (awaitingApproval ? Color.statusOrange : Color.accentColor).opacity(0.16)
+                            )
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-                        Text("ACP")
+                        Text(session.compactRoleBadgeText)
                             .font(.system(size: 6.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(Color.onAccent)
+                            .foregroundStyle(awaitingApproval ? Color.unreadBadgeText : Color.onAccent)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 2.5)
                             .padding(.vertical, 0.5)
-                            .background(Color.accentFill(0.9))
+                            .background(
+                                awaitingApproval ? Color.statusOrange : Color.accentFill(0.9)
+                            )
                             .clipShape(Capsule())
                             .offset(x: 4, y: -3)
                     }
 
                     Circle()
-                        .fill(acpDotColor(for: session.runState))
-                        .frame(width: 7.5, height: 7.5)
+                        .fill(acpDotColor(for: session.effectiveSidebarRunState))
+                        .frame(width: 7, height: 7)
                         .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
                 }
 
-                Text(session.runState == .needsApproval ? "审批" : (session.childPID != nil ? session.formattedMemory.replacingOccurrences(of: " ", with: "") : "ACP"))
-                    .font(.system(size: 8, weight: .medium, design: .rounded))
-                    .foregroundStyle(session.runState == .needsApproval ? Color.statusOrange : Color.secondary)
+                Text(awaitingApproval ? "待审批" : session.sidebarProjectLabel)
+                    .font(.system(size: 8, weight: awaitingApproval ? .semibold : .medium, design: .rounded))
+                    .foregroundStyle(awaitingApproval ? Color.statusOrange : Color.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .minimumScaleFactor(0.85)
+                    .padding(.horizontal, 3)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
+            .padding(.top, 6)
+            .padding(.bottom, 5)
             .background(tileBG)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .strokeBorder(tileBorder, lineWidth: isActive ? 1.4 : 0.8)
             )
+            .overlay(alignment: dockPosition == .right ? .trailing : .leading) {
+                Capsule()
+                    .fill((awaitingApproval ? Color.statusOrange : Color.accentColor).opacity(isActive ? 0.9 : 0.38))
+                    .frame(width: 2.2, height: 14)
+                    .padding(dockPosition == .right ? .trailing : .leading, 1.5)
+            }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StageBarTactileButtonStyle())
         .onHover { hovering in
             isHovered = hovering
             onTooltip(hovering ? acpTooltip(for: session) : nil)
@@ -2502,16 +2447,19 @@ private struct ACPExpandedEdgeRow: View {
 
     @State private var isHovered = false
 
-    /// 绿 = 已完成 ACP 握手验证，蓝 = 未验证；固定语义色，避免与绿色强调色下的「已验证」混淆。
-    private var badgeColor: Color {
-        session.agent.isVerified ? Color.statusGreen : Color.blue
+    private var awaitingApproval: Bool {
+        session.isAwaitingApproval
     }
 
     private var subtitleText: String {
-        if session.childPID != nil {
-            return "\(session.runState.label) · \(session.formattedMemory) · \(session.formattedCPU)"
+        let agentName = session.agent.displayName
+        if awaitingApproval {
+            return "待审批 · \(agentName)"
         }
-        return "\(session.runState.label) · 点击打开对话"
+        if session.childPID != nil && session.memoryBytes > 0 {
+            return "\(agentName) · \(session.runState.label) · \(session.formattedMemory)"
+        }
+        return "\(agentName) · \(session.runState.label)"
     }
 
     private var rowBackground: Color {
@@ -2521,7 +2469,7 @@ private struct ACPExpandedEdgeRow: View {
 
     private var rowBorder: Color {
         if isActive { return Color.accentColor.opacity(0.8) }
-        if session.runState == .needsApproval { return Color.statusOrange.opacity(0.75) }
+        if awaitingApproval { return Color.statusOrange.opacity(0.75) }
         return Color.primary.opacity(0.08)
     }
 
@@ -2540,38 +2488,45 @@ private struct ACPExpandedEdgeRow: View {
         HStack(spacing: 8) {
             ZStack(alignment: .bottomTrailing) {
                 Image(systemName: session.agent.symbolName)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
                     .frame(width: 28, height: 28)
                     .background(Color.accentColor.opacity(0.16))
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
                 Circle()
-                    .fill(acpDotColor(for: session.runState))
+                    .fill(acpDotColor(for: session.effectiveSidebarRunState))
                     .frame(width: 7.5, height: 7.5)
                     .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
             }
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    Text(session.agent.displayName)
-                        .font(.system(size: 12.5, weight: isActive ? .semibold : .medium))
+                    Text(session.sidebarProjectLabel)
+                        .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                     Spacer(minLength: 2)
-                    Text(session.agent.badgeText)
-                        .font(.system(size: 9, weight: .semibold, design: .rounded))
-                        .foregroundStyle(badgeColor)
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1)
-                        .background(badgeColor.opacity(0.16))
-                        .clipShape(Capsule())
+                    if let role = session.roleName, !role.isEmpty {
+                        Text(role)
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Color.accentColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
                 }
 
                 Text(subtitleText)
                     .font(.system(size: 10, design: .rounded))
-                    .foregroundStyle(session.runState == .needsApproval ? Color.statusOrange : Color.secondary)
+                    .foregroundStyle(awaitingApproval ? Color.statusOrange : Color.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
@@ -2593,6 +2548,10 @@ private struct ACPHorizontalChip: View {
 
     @State private var isHovered = false
 
+    private var awaitingApproval: Bool {
+        session.isAwaitingApproval
+    }
+
     private var chipBG: Color {
         if isActive { return Color.accentColor.opacity(0.24) }
         return isHovered ? Color.primary.opacity(0.12) : Color.accentColor.opacity(0.08)
@@ -2600,7 +2559,7 @@ private struct ACPHorizontalChip: View {
 
     private var chipBorder: Color {
         if isActive { return Color.accentColor.opacity(0.85) }
-        if session.runState == .needsApproval { return Color.statusOrange.opacity(0.75) }
+        if awaitingApproval { return Color.statusOrange.opacity(0.75) }
         return Color.accentColor.opacity(0.25)
     }
 
@@ -2626,7 +2585,7 @@ private struct ACPHorizontalChip: View {
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
                 Circle()
-                    .fill(acpDotColor(for: session.runState))
+                    .fill(acpDotColor(for: session.effectiveSidebarRunState))
                     .frame(width: 7, height: 7)
                     .overlay(Circle().stroke(Color.contrastInk(0.65), lineWidth: 1))
             }
@@ -2634,16 +2593,21 @@ private struct ACPHorizontalChip: View {
             if !isCompact {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 4) {
-                        Text(session.agent.displayName)
+                        Text(session.sidebarProjectLabel)
                             .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
                             .lineLimit(1)
-                        Text("ACP")
-                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(Color.accentColor)
+                        if let role = session.roleName, !role.isEmpty {
+                            Text(role)
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
-                    Text(session.runState.label)
+                    Text("\(session.agent.displayName) · \(awaitingApproval ? "待审批" : session.runState.label)")
                         .font(.system(size: 9.5, design: .rounded))
-                        .foregroundStyle(session.runState == .needsApproval ? Color.statusOrange : Color.secondary)
+                        .foregroundStyle(awaitingApproval ? Color.statusOrange : Color.secondary)
+                        .lineLimit(1)
                 }
             }
         }
@@ -2662,14 +2626,20 @@ private struct ACPHorizontalChip: View {
 
 @MainActor
 private func acpHubTooltip(for store: StageStore) -> HoverTooltipInfo {
-    let names = store.acpSessions.map(\.agent.displayName).joined(separator: " / ")
+    let running = store.runningSidebarACPSessions
     let slotBadge = store.hotKeyScheme.slotBadge(1)
-    var detail = "共 \(store.acpSessions.count) 个 ACP 代理（\(names)）"
+    var detail: String
+    if running.isEmpty {
+        detail = "当前无运行中的 ACP 会话"
+    } else {
+        let items = running.map { "\($0.sidebarProjectLabel) (\($0.agent.displayName))" }.joined(separator: " / ")
+        detail = "\(running.count) 个运行中：\(items)"
+    }
     if let slotBadge {
-        detail += " · 按 \(slotBadge) 秒切内置 ACP 工作台"
+        detail += " · 按 \(slotBadge) 打开内置 ACP 工作台"
     }
     if store.acpApprovalCount > 0 {
-        detail = "\(store.acpApprovalCount) 个代理等待审批 · " + detail
+        detail = "\(store.acpApprovalCount) 个待审批 · " + detail
     }
     return HoverTooltipInfo(title: slotBadge.map { "ACP AI 工作台 (\($0))" } ?? "ACP AI 工作台", detail: detail)
 }
@@ -2738,24 +2708,26 @@ private struct ACPCompactHubTile: View {
             }
             .buttonStyle(.plain)
 
-            Button(action: onToggleExpand) {
-                HStack(spacing: 2) {
-                    Image(systemName: store.isACPExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 7.5, weight: .bold))
-                    Text("\(store.acpSessions.count)")
-                        .font(.system(size: 8, weight: .semibold, design: .rounded))
+            if !store.runningSidebarACPSessions.isEmpty {
+                Button(action: onToggleExpand) {
+                    HStack(spacing: 2) {
+                        Image(systemName: store.isACPExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 7.5, weight: .bold))
+                        Text("\(store.runningSidebarACPSessions.count)")
+                            .font(.system(size: 8, weight: .semibold, design: .rounded))
+                    }
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 2.5)
+                    .background(Color.primary.opacity(0.06))
                 }
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 2.5)
-                .background(Color.primary.opacity(0.06))
-            }
-            .buttonStyle(.plain)
-            .onHover { hovering in
-                onTooltip(hovering ? HoverTooltipInfo(
-                    title: store.isACPExpanded ? "折叠 ACP 代理列表" : "展开 ACP 代理列表",
-                    detail: "展开后可单独查看并直达每个 ACP Agent（共 \(store.acpSessions.count) 个）。"
-                ) : nil)
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    onTooltip(hovering ? HoverTooltipInfo(
+                        title: store.isACPExpanded ? "折叠运行中列表" : "展开运行中列表",
+                        detail: "查看正在运行的 \(store.runningSidebarACPSessions.count) 个项目 ACP 会话。"
+                    ) : nil)
+                }
             }
         }
         .background(tileBG)
@@ -2783,11 +2755,17 @@ private struct ACPExpandedHubCard: View {
     private var aggState: ACPAgentRunState { store.aggregateACPState }
     private var isActive: Bool { store.isACPWorkspaceVisible }
 
+    private var runningCount: Int { store.runningSidebarACPSessions.count }
+
     private var subtitleText: String {
         if store.acpApprovalCount > 0 {
-            return "\(store.acpApprovalCount) 个待审批 · \(store.acpSessions.count) 代理"
+            return "\(store.acpApprovalCount) 个待审批 · \(runningCount) 运行中"
         }
-        return "\(store.acpSessions.count) 个代理 · \(store.acpCompactMemory)"
+        if runningCount > 0 {
+            let mem = store.acpRunningCompactMemory
+            return mem.isEmpty ? "\(runningCount) 个运行中" : "\(runningCount) 个运行中 · \(mem)"
+        }
+        return "暂无运行中 · 点击打开"
     }
 
     private var cardBG: Color {
@@ -2846,20 +2824,22 @@ private struct ACPExpandedHubCard: View {
             }
             .buttonStyle(.plain)
 
-            Button(action: onToggleExpand) {
-                Image(systemName: store.isACPExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 26)
-                    .background(Color.primary.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-            .buttonStyle(.plain)
-            .onHover { hovering in
-                onTooltip(hovering ? HoverTooltipInfo(
-                    title: store.isACPExpanded ? "折叠 ACP 代理列表" : "展开 ACP 代理列表",
-                    detail: "点击展开或收起各个本地 ACP Agent 子项。"
-                ) : nil)
+            if runningCount > 0 {
+                Button(action: onToggleExpand) {
+                    Image(systemName: store.isACPExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 26)
+                        .background(Color.primary.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    onTooltip(hovering ? HoverTooltipInfo(
+                        title: store.isACPExpanded ? "折叠运行中列表" : "展开运行中列表",
+                        detail: "展开或收起当前正在运行的项目 ACP 会话。"
+                    ) : nil)
+                }
             }
         }
         .padding(.horizontal, isNarrow ? 8 : 10)
@@ -2933,7 +2913,11 @@ private struct ACPHorizontalHubChip: View {
                                         .clipShape(RoundedRectangle(cornerRadius: 3.5))
                                 }
                             }
-                            Text(store.acpApprovalCount > 0 ? "\(store.acpApprovalCount) 待审批" : "\(store.acpSessions.count) 代理")
+                            Text(
+                                store.acpApprovalCount > 0
+                                    ? "\(store.acpApprovalCount) 待审批"
+                                    : (store.runningSidebarACPSessions.isEmpty ? "空闲" : "\(store.runningSidebarACPSessions.count) 运行中")
+                            )
                                 .font(.system(size: 9.5, design: .rounded))
                                 .foregroundStyle(store.acpApprovalCount > 0 ? Color.statusOrange : Color.secondary)
                         }
@@ -2942,20 +2926,22 @@ private struct ACPHorizontalHubChip: View {
             }
             .buttonStyle(.plain)
 
-            Button(action: onToggleExpand) {
-                Image(systemName: store.isACPExpanded ? "chevron.left" : "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18, height: 24)
-                    .background(Color.primary.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
-            }
-            .buttonStyle(.plain)
-            .onHover { hovering in
-                onTooltip(hovering ? HoverTooltipInfo(
-                    title: store.isACPExpanded ? "折叠 ACP 代理" : "展开 ACP 代理",
-                    detail: "点击展开或收起各个本地 ACP Agent。"
-                ) : nil)
+            if !store.runningSidebarACPSessions.isEmpty {
+                Button(action: onToggleExpand) {
+                    Image(systemName: store.isACPExpanded ? "chevron.left" : "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 24)
+                        .background(Color.primary.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    onTooltip(hovering ? HoverTooltipInfo(
+                        title: store.isACPExpanded ? "折叠运行中会话" : "展开运行中会话",
+                        detail: "点击展开或收起当前运行中的项目 ACP 会话。"
+                    ) : nil)
+                }
             }
         }
         .padding(.leading, isCompact ? 5 : 8)
